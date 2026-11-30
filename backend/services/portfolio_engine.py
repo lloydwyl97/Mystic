@@ -13176,9 +13176,13 @@ class PortfolioEngine:
 
             cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(portfolio_engine_positions)")}
             if "thesis_json" in cols:
+                thesis_payload = {"adaptive_decision": adaptive_decision}
+                full_setup = str(adaptive_decision.get("setup") or "").strip()
+                if full_setup:
+                    thesis_payload["entry_thesis"] = full_setup
                 conn.execute(
                     "UPDATE portfolio_engine_positions SET thesis_json=? WHERE trade_id=? AND engine_id=?",
-                    (_json.dumps({"adaptive_decision": adaptive_decision}, separators=(",", ":")), trade_id, SCALP_V2_ENGINE_ID),
+                    (_json.dumps(thesis_payload, separators=(",", ":")), trade_id, SCALP_V2_ENGINE_ID),
                 )
 
     def _scalp_v2_record_fill_provenance_sync(

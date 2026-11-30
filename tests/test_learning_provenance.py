@@ -169,6 +169,25 @@ def test_live_close_writer_stamps_scalp_provenance(tmp_path, monkeypatch):
     assert [r[0] for r in conn.execute("SELECT strategy_id FROM ai_outcome_training_rows")] == ["scalp"]
 
 
+def test_scalp_full_setup_survives_opportunity_family_prefix(tmp_path):
+    from backend.services.learning_provenance import resolve_setup
+
+    db = str(tmp_path / "p.db")
+    c = sqlite3.connect(db)
+    c.execute("CREATE TABLE scalp_v2_opportunities (id INTEGER PRIMARY KEY, opportunity_id TEXT, setup_family TEXT)")
+    c.execute("INSERT INTO scalp_v2_opportunities (opportunity_id, setup_family) VALUES ('opp1', 'BTC')")
+    c.commit()
+    c.close()
+    pos = SimpleNamespace(
+        engine_id="SCALP_V2",
+        trade_id="sc1",
+        scalp_opportunity_id="opp1",
+        entry_thesis="BTC",
+        adaptive_decision={"setup": "BTC_LEAD_LAG_SCALP", "verified_alpha": True},
+    )
+    assert resolve_setup(db, pos, {}) == "BTC_LEAD_LAG_SCALP"
+
+
 def test_promotion_holdout_rows_are_excluded_from_training(monkeypatch):
     import backend.ai_training_pipeline as tp
     import backend.services.ai_model_promotion_holdout as hold

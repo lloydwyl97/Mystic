@@ -122,6 +122,14 @@ def resolve_setup(db_path: str, position: Any, explain: dict | None = None) -> s
         )
 
     own = str(getattr(position, "entry_thesis", "") or "").strip()
+    adapt = getattr(position, "adaptive_decision", None)
+    adapt_setup = str(adapt.get("setup") or "").strip() if isinstance(adapt, dict) else ""
+    # The SCALP opportunity id stores only the first token of the setup
+    # (``BTC_LEAD_LAG_SCALP`` -> ``BTC``). A restart reloads that token as
+    # entry_thesis when the buy row saved the full name only on
+    # adaptive_decision. Keep the full setup for learning.
+    if adapt_setup and (not own or adapt_setup.startswith(own + "_")):
+        own = adapt_setup
     explained = next((str(v).strip() for v in (ex.get("setup_type_canonical"), ex.get("setup_type"), ex.get("setup_name")) if str(v or "").strip()), "")
     # SCALP owns its setup record; DAY explainability is not a SCALP source.
     chain = (own, _lookup, explained) if engine_id == SCALP_ENGINE else (explained, own, _lookup)

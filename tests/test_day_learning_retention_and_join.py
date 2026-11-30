@@ -34,7 +34,10 @@ from backend.services.sqlite_large_table_retention import (
     storage_report,
 )
 
-NOW = datetime(2026, 9, 4, 2, 0, tzinfo=timezone.utc)
+# Retention compares row stamps to datetime.now(), so this clock has to be the
+# real clock. A frozen September date ages the "5 days old" fixture past the
+# 90-day keep window once the calendar moves on.
+NOW = datetime.now(timezone.utc)
 ACCOUNTING_AUTHORITY = (
     "portfolio_engine_ledger",
     "portfolio_engine_positions",
