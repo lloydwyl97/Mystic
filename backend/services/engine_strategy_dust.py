@@ -184,7 +184,17 @@ def attribute_unclaimed_strategy_dust(
     if "portfolio_engine_positions" in tables:
         open_tids = {str(r[0] or "") for r in conn.execute("SELECT trade_id FROM portfolio_engine_positions WHERE symbol=?", (sym,)).fetchall() if r[0]}
     known_dust_tids = {str(r[0] or "") for r in conn.execute(f"SELECT source_trade_id FROM {DUST_TABLE} WHERE symbol=?", (sym,)).fetchall() if r[0]}
-    retired_event_tids = {str(r[0] or "") for r in conn.execute(f"SELECT source_trade_id FROM {EVENT_TABLE} WHERE symbol=?", (sym,)).fetchall() if r[0]}
+    # A conversion really left the venue. An unattributed removal only means a
+    # snapshot missed the coins; that lot still owns its unsold fills and must
+    # be allowed to reclaim them ahead of an older fill.
+    retired_event_tids = {
+        str(r[0] or "")
+        for r in conn.execute(
+            f"SELECT source_trade_id FROM {EVENT_TABLE} WHERE symbol=? AND event_class=?",
+            (sym, EVENT_CONVERSION),
+        ).fetchall()
+        if r[0]
+    }
 
     cand_rows = conn.execute(
         """
