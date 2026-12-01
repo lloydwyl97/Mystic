@@ -96,6 +96,12 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("resolved_dust_qty", "REAL"),
     ("resolved_partial_fill", "INTEGER"),
     ("realized_btc_return", "REAL"),
+    ("realized_hold_min", "REAL"),
+    ("realized_mfe", "REAL"),
+    ("realized_mfe_min", "REAL"),
+    ("realized_mae_min", "REAL"),
+    ("realized_first_pos_min", "REAL"),
+    ("realized_profit_per_cap_min", "REAL"),
 )
 
 
@@ -294,7 +300,13 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
             resolved_exit_reason=?,
             resolved_fees_usd=?,
             resolved_dust_qty=?,
-            resolved_partial_fill=?
+            resolved_partial_fill=?,
+            realized_hold_min=?,
+            realized_mfe=?,
+            realized_mfe_min=?,
+            realized_mae_min=?,
+            realized_first_pos_min=?,
+            realized_profit_per_cap_min=?
         WHERE prediction_id=? AND outcome_status='PENDING'
         """,
         (
@@ -311,6 +323,12 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
             outcome.get("resolved_fees_usd"),
             outcome.get("resolved_dust_qty"),
             outcome.get("resolved_partial_fill"),
+            outcome.get("realized_hold_min"),
+            outcome.get("realized_mfe"),
+            outcome.get("realized_mfe_min"),
+            outcome.get("realized_mae_min"),
+            outcome.get("realized_first_pos_min"),
+            outcome.get("realized_profit_per_cap_min"),
             prediction_key,
         ),
     )
@@ -400,6 +418,12 @@ CREATE TABLE IF NOT EXISTS research_predictions (
     resolved_fees_usd REAL,
     resolved_dust_qty REAL,
     resolved_partial_fill INTEGER,
+    realized_hold_min REAL,
+    realized_mfe REAL,
+    realized_mfe_min REAL,
+    realized_mae_min REAL,
+    realized_first_pos_min REAL,
+    realized_profit_per_cap_min REAL,
     execution_provenance TEXT NOT NULL,
     authority TEXT NOT NULL,
     UNIQUE(model_version, strategy, symbol, decision_time_utc)
@@ -446,6 +470,12 @@ WHEN OLD.outcome_status != 'PENDING'
     OR OLD.resolved_fees_usd IS NOT NEW.resolved_fees_usd
     OR OLD.resolved_dust_qty IS NOT NEW.resolved_dust_qty
     OR OLD.resolved_partial_fill IS NOT NEW.resolved_partial_fill
+    OR OLD.realized_hold_min IS NOT NEW.realized_hold_min
+    OR OLD.realized_mfe IS NOT NEW.realized_mfe
+    OR OLD.realized_mfe_min IS NOT NEW.realized_mfe_min
+    OR OLD.realized_mae_min IS NOT NEW.realized_mae_min
+    OR OLD.realized_first_pos_min IS NOT NEW.realized_first_pos_min
+    OR OLD.realized_profit_per_cap_min IS NOT NEW.realized_profit_per_cap_min
  )
 BEGIN
     SELECT RAISE(ABORT, 'outcome already resolved');

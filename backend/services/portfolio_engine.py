@@ -1673,6 +1673,7 @@ class OpenPosition:
     trailing_stop_price: float | None = None
     tp1_hit: bool = False
     highest_price: float = 0.0
+    highest_price_at: float = 0.0
     lowest_price: float = 0.0  # For MAE (max adverse excursion) diagnostics
     atr_at_entry: float = 0.0
     entry_bar_timestamp: int = 0
@@ -7993,6 +7994,17 @@ class PortfolioEngine:
                         structural_emphasis=float(_adapt_dec.get("structural_emphasis") or 1.0),
                     )
                     _continuation = continuation_ratio(entry_price=float(entry_px or 0.0), highest_price=float(hi or 0.0), objective=_objective)
+                _hold_min_val = (float(record.hold_seconds) / 60.0) if record.hold_seconds else None
+                _hw_at = float(getattr(position, "highest_price_at", 0.0) or 0.0)
+                _entry_epoch = float(record.entry_timestamp or getattr(position, "entry_time", 0.0) or 0.0)
+                if _hw_at > 0.0 and _entry_epoch > 0.0 and _hw_at >= _entry_epoch:
+                    _time_to_mfe_min = max(0.0, (_hw_at - _entry_epoch) / 60.0)
+                    if _hold_min_val is not None:
+                        _time_to_mfe_min = min(_time_to_mfe_min, _hold_min_val)
+                elif hi <= float(entry_px or 0.0) + 1e-12 and _entry_epoch > 0.0:
+                    _time_to_mfe_min = 0.0
+                else:
+                    _time_to_mfe_min = _hold_min_val
                 _learn_kwargs = {
                     "engine": str(_prov.get("engine_id") or ""),
                     "symbol": symbol,
@@ -8002,7 +8014,8 @@ class PortfolioEngine:
                     "net_pct": record.net_profit_pct,
                     "mfe_pct": _iwh.get("mfe_pct"),
                     "mae_pct": _iwh.get("mae_pct"),
-                    "hold_min": (float(record.hold_seconds) / 60.0) if record.hold_seconds else None,
+                    "hold_min": _hold_min_val,
+                    "time_to_mfe_min": _time_to_mfe_min,
                     "continuation": _continuation,
                     "version_current": bool(_prov.get("version_current")),
                     "is_dust": bool(_prov.get("is_dust")),
@@ -8018,6 +8031,7 @@ class PortfolioEngine:
                     "entry_price": record.entry_price,
                     "quantity": record.quantity,
                     "highest_price": hi,
+                    "highest_price_at": float(getattr(position, "highest_price_at", 0.0) or 0.0),
                     "lowest_price": lo,
                     "entry_timestamp": record.entry_timestamp,
                     "exit_timestamp": record.exit_timestamp,
@@ -9970,7 +9984,10 @@ class PortfolioEngine:
                     pos.entry_price = price
                     pos.entry_fee = fee
                     pos.original_position_cost = cash
-                    pos.highest_price = max(float(getattr(pos, "highest_price", 0) or 0), mark_high)
+                    prev_hi = float(getattr(pos, "highest_price", 0) or 0)
+                    pos.highest_price = max(prev_hi, mark_high)
+                    if pos.highest_price > prev_hi:
+                        pos.highest_price_at = time.time()
                     current_low = float(getattr(pos, "lowest_price", 0) or 0)
                     pos.lowest_price = mark_low if current_low <= 0 else min(current_low, mark_low)
             self._clear_buy_fill_marks(trade_id, cash=cash, high=high, low=low, fee=fee)
@@ -10439,9 +10456,16 @@ class PortfolioEngine:
                 current_low = float(getattr(pos, "lowest_price", 0) or 0)
                 if current_low > 0:
                     low = min(low, current_low)
+        peak_print_ts = max(
+            (float(item.trade_ts) for item in prints if float(item.price) >= high - 1e-12),
+            default=float(fill_ts),
+        )
         for pos in lots:
             if str(getattr(pos, "trade_id", "") or "") == str(trade_id):
+                prev_hi = float(getattr(pos, "highest_price", 0) or 0)
                 pos.highest_price = high
+                if high > prev_hi or float(getattr(pos, "highest_price_at", 0.0) or 0.0) <= 0.0:
+                    pos.highest_price_at = peak_print_ts
                 pos.lowest_price = low
         with contextlib.suppress(Exception), connect_rw(self.db_path) as conn:
             conn.execute(
@@ -11256,6 +11280,7 @@ class PortfolioEngine:
                 day_objective_structural=float(thesis_payload.get("day_objective_structural") or 0.0),
                 exit_residual_reason=str(thesis_payload.get("exit_residual_reason") or ""),
                 exit_residual_since=float(thesis_payload.get("exit_residual_since") or 0.0),
+                highest_price_at=float(thesis_payload.get("highest_price_at") or 0.0),
                 entry_decision_id=entry_decision_id,
                 entry_intent_id=entry_intent_id,
                 entry_reservation_id=entry_reservation_id,
@@ -19098,6 +19123,10 @@ class PortfolioEngine:
                     kline_high,
                     hist_high,
                 )
+                if position.highest_price > old_high:
+                    position.highest_price_at = float(obs_ts) if isinstance(obs_ts, (int, float)) and float(obs_ts) > 0 else time.time()
+                elif float(getattr(position, "highest_price_at", 0.0) or 0.0) <= 0.0 and entry_ts > 0.0:
+                    position.highest_price_at = entry_ts
                 if not hasattr(position, "lowest_price") or position.lowest_price <= 0:
                     position.lowest_price = min(position.entry_price, current_price)
                 else:

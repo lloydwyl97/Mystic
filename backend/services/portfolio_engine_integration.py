@@ -3497,6 +3497,7 @@ class PortfolioEngineIntegration:
                 hw = max(prev_hw, b, entry)
                 if hw > prev_hw:
                     pos.highest_price = hw
+                    pos.highest_price_at = time.time()
                 prev_lo = float(getattr(pos, "lowest_price", 0.0) or b)
                 if prev_lo <= 0.0 or b < prev_lo:
                     pos.lowest_price = b

@@ -31,6 +31,7 @@ _LEARN_KEYS = (
     "exit_reason",
     "candidate_id",
     "close_key",
+    "time_to_mfe_min",
 )
 
 
@@ -245,6 +246,13 @@ def merge_terminal_learn(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     if start > 0 and end > start:
         out["hold_min"] = (end - start) / 60.0
         out["entered_at"] = start
+    mfe_times = [_num(item.get("highest_price_at")) for item in facts if _num(item.get("highest_price")) > 0 and _num(item.get("highest_price_at")) > 0]
+    if start > 0 and mfe_times:
+        peak_pair = max(
+            ((_num(item.get("highest_price")), _num(item.get("highest_price_at"))) for item in facts if _num(item.get("highest_price_at")) > 0),
+            key=lambda pair: pair[0],
+        )
+        out["time_to_mfe_min"] = max(0.0, (peak_pair[1] - start) / 60.0)
     out["exit_reason"] = learns[-1].get("exit_reason") or out.get("exit_reason")
     out["close_key"] = learns[-1].get("close_key") or out.get("close_key")
     return {key: out.get(key) for key in _LEARN_KEYS}

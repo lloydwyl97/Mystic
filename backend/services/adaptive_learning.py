@@ -82,6 +82,7 @@ _PRIORS: dict[str, dict[str, float]] = {
         "trade_mfe": 0.012,
         "trade_mae": 0.006,
         "trade_time_to_mfe_min": 90.0,
+        "trade_hold_min": 60.0,
         "trade_continuation": 0.45,
         # Net quantities (realized trade net after costs, lifecycle net,
         # cost-adjusted forward markout) start neutral: no edge is assumed
@@ -120,6 +121,7 @@ _PRIORS: dict[str, dict[str, float]] = {
         "hold_remaining_up": 0.0,
         "hold_remaining_down": 0.0,
         "trade_time_to_mfe_min": 8.0,
+        "trade_hold_min": 15.0,
         "markout_forward": 0.0015,
         # Gross adverse price excursion of the candidate path over its committed
         # horizon (SCALP). This is the live risk estimate.
@@ -1218,6 +1220,7 @@ def day_decision(db_path: str, symbol: str, setup: str, regime: str, *, features
     mfe = estimate(db_path, DAY_ENGINE, symbol, setup, regime, "trade_mfe", now=now)
     mae = estimate(db_path, DAY_ENGINE, symbol, setup, regime, "trade_mae", now=now)
     timing = estimate(db_path, DAY_ENGINE, symbol, setup, regime, "trade_time_to_mfe_min", now=now)
+    hold_est = estimate(db_path, DAY_ENGINE, symbol, setup, regime, "trade_hold_min", now=now)
     continuation = estimate(db_path, DAY_ENGINE, symbol, setup, regime, "trade_continuation", now=now)
     forward = estimate(db_path, DAY_ENGINE, symbol, setup, regime, "markout_forward", now=now)
     net = day_net_expectancy(db_path, symbol, setup, regime, now=now)
@@ -1329,6 +1332,7 @@ def day_decision(db_path: str, symbol: str, setup: str, regime: str, *, features
         "mfe": mfe["mean"],
         "mae": mae["mean"],
         "time_to_mfe_min": timing["mean"],
+        "expected_hold_min": hold_est["mean"],
         "continuation": continuation["mean"],
         "size_mult": size_mult,
         "objective_atr_mult": _clamp(1.0 + 0.35 * _tilt(mfe["mean"], mfe["prior"]), *OBJECTIVE_ATR_BOUNDS),
@@ -1760,6 +1764,7 @@ def scalp_decision(db_path: str, symbol: str, setup: str, regime: str, features:
     mfe = estimate(db_path, SCALP_ENGINE, symbol, setup, regime, "trade_mfe", now=now)
     path_mae = estimate(db_path, SCALP_ENGINE, symbol, setup, regime, "markout_mae", now=now)
     timing = estimate(db_path, SCALP_ENGINE, symbol, setup, regime, "trade_time_to_mfe_min", now=now)
+    hold_est = estimate(db_path, SCALP_ENGINE, symbol, setup, regime, "trade_hold_min", now=now)
     forward = estimate(db_path, SCALP_ENGINE, symbol, setup, regime, "markout_forward", now=now)
     learned_mfe, _ = _blend([(mfe["mean"], mfe["n"]), (max(0.0, forward["mean"]), forward["n"] * MARKOUT_WEIGHT)], mfe["prior"])
     hard_hold = float(SCALP_V2_TIME_STOP_MIN)
@@ -1824,6 +1829,7 @@ def scalp_decision(db_path: str, symbol: str, setup: str, regime: str, features:
         "risk_source": "markout_mae_gross_path",
         "n_risk": path_mae["n"],
         "time_to_mfe_min": timing["mean"],
+        "expected_hold_min": hold_est["mean"],
         "n_net": net["n"],
         "n_forward": forward["n"],
         "abstain": abstain,
@@ -1905,6 +1911,7 @@ def learn_from_close(
     exit_reason: str | None = None,
     candidate_id: int | None = None,
     close_key: str = "",
+    time_to_mfe_min: float | None = None,
 ) -> bool:
     """Realized-trade update. Dust, non-current versions, positions entered
     before the engine's economic anchor and closes of a retired exit policy
@@ -1925,12 +1932,14 @@ def learn_from_close(
         return False
     if net_pct is not None and (opportunity_id or candidate_id):
         wrote = record_policy_outcome(db_path, engine=engine_id, opportunity_id=opportunity_id, net_pct=float(net_pct), now=now, candidate_id=candidate_id) or wrote
+    resolved_mfe_min = time_to_mfe_min if time_to_mfe_min is not None else hold_min
     if engine_id == DAY_ENGINE:
         pairs = (
             ("trade_net", net_pct),
             ("trade_mfe", mfe_pct),
             ("trade_mae", abs(mae_pct) if mae_pct is not None else None),
-            ("trade_time_to_mfe_min", hold_min),
+            ("trade_time_to_mfe_min", resolved_mfe_min),
+            ("trade_hold_min", hold_min),
             ("trade_continuation", continuation),
         )
     elif engine_id == SCALP_ENGINE:
@@ -1938,7 +1947,8 @@ def learn_from_close(
             ("trade_net", net_pct),
             ("trade_mfe", mfe_pct),
             ("trade_mae", abs(mae_pct) if mae_pct is not None else None),
-            ("trade_time_to_mfe_min", hold_min),
+            ("trade_time_to_mfe_min", resolved_mfe_min),
+            ("trade_hold_min", hold_min),
         )
     else:
         return False

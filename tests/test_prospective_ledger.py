@@ -508,3 +508,178 @@ def test_static_isolation_between_research_and_live_trading_engine() -> None:
         assert "backend.research" not in text
         assert "prospective_ledger" not in text
         assert "prospective_collector" not in text
+        assert "hyperliquid_collector" not in text
+
+
+def test_time_to_mfe_min_separates_peak_clock_from_hold_duration(tmp_path: Path) -> None:
+    from backend.services import adaptive_learning as al
+    from backend.services.buy_entry_settlement import merge_terminal_learn
+
+    db = str(tmp_path / "mfe_clock.db")
+    t0 = 1_796_100_000.0
+    for idx in range(5):
+        wrote = al.learn_from_close(
+            db,
+            engine=al.DAY_ENGINE,
+            symbol="SOLUSDT",
+            setup="BTC_LEAD_LAG_CATCHUP",
+            regime="verified_lead_lag",
+            strategy_version=al.current_strategy_version(al.DAY_ENGINE),
+            net_pct=0.005,
+            mfe_pct=0.012,
+            mae_pct=0.002,
+            hold_min=60.0,
+            time_to_mfe_min=18.0,
+            continuation=0.8,
+            version_current=True,
+            is_dust=False,
+            entered_at=t0 + idx * 3600.0,
+            now=t0 + (idx + 1) * 3600.0,
+            exit_reason="DAY_V2_VERIFIED_HORIZON_EXIT",
+            close_key=f"mfe_clock_{idx}",
+        )
+        assert wrote is True
+    view = al.day_decision(db, "SOLUSDT", "BTC_LEAD_LAG_CATCHUP", "verified_lead_lag", now=t0 + 6 * 3600.0)
+    # Prior is 90m for time_to_mfe_min and 60m for trade_hold_min; 5 closes at 18m vs 60m separate the two posteriors cleanly.
+    assert view["expected_hold_min"] == pytest.approx(60.0)
+    assert view["time_to_mfe_min"] < 50.0
+    assert view["time_to_mfe_min"] < view["expected_hold_min"]
+
+    merged = merge_terminal_learn(
+        [
+            {
+                "learn": {"engine": "DAY_V2", "entered_at": t0, "exit_reason": "DAY_V2_VERIFIED_HORIZON_EXIT", "close_key": "t1"},
+                "facts": {
+                    "net_profit_usd": 1.2,
+                    "entry_price": 100.0,
+                    "quantity": 1.0,
+                    "highest_price": 101.5,
+                    "highest_price_at": t0 + 12 * 60.0,
+                    "lowest_price": 99.8,
+                    "entry_timestamp": t0,
+                    "exit_timestamp": t0 + 60 * 60.0,
+                },
+            }
+        ]
+    )
+    assert merged["hold_min"] == pytest.approx(60.0)
+    assert merged["time_to_mfe_min"] == pytest.approx(12.0)
+
+
+def test_hyperliquid_collector_causality_wallet_stripping_and_prospective_join(tmp_path: Path) -> None:
+    from backend.research.hyperliquid_collector import (
+        backfill_funding_history,
+        causal_derivatives_asof,
+        collect_live_snapshot,
+        connect_derivatives_db,
+    )
+
+    decision_ts = ((int(FREEZE_EPOCH) + 72000) // 900) * 900
+    trading_db = tmp_path / "hl_trading.db"
+    deriv_db = tmp_path / "research" / "derivatives_intel.db"
+    ledger_db = tmp_path / "research" / "hl_ledger.db"
+    hl_health = tmp_path / "research" / "hl_health.json"
+    _seed_synthetic_trading_db(trading_db, decision_ts, flow_finalized_offset_sec=-10)
+
+    def _mock_post(payload: dict) -> object:
+        ptype = payload.get("type")
+        if ptype == "metaAndAssetCtxs":
+            return [
+                {"universe": [{"name": "BTC"}, {"name": "ETH"}, {"name": "SOL"}, {"name": "XRP"}]},
+                [
+                    {"funding": "0.000012", "premium": "0.0002", "openInterest": "35000", "oraclePx": "60450", "markPx": "60480", "midPx": "60479", "prevDayPx": "60000", "dayNtlVlm": "4000000000"},
+                    {"funding": "0.000008", "premium": "-0.0001", "openInterest": "600000", "oraclePx": "1651", "markPx": "1652", "midPx": "1651.9", "prevDayPx": "1645", "dayNtlVlm": "900000000"},
+                    {"funding": "0.000005", "premium": "0.0", "openInterest": "3900000", "oraclePx": "73.5", "markPx": "73.55", "midPx": "73.54", "prevDayPx": "73.0", "dayNtlVlm": "120000000"},
+                    {"funding": "0.000004", "premium": "0.0001", "openInterest": "62000000", "oraclePx": "0.955", "markPx": "0.956", "midPx": "0.9555", "prevDayPx": "0.95", "dayNtlVlm": "25000000"},
+                ],
+            ]
+        if ptype == "l2Book":
+            return {
+                "coin": payload["coin"],
+                "levels": [
+                    [{"px": "1651.8", "sz": "12.0", "n": 4}],
+                    [{"px": "1652.0", "sz": "4.0", "n": 2}],
+                ],
+            }
+        if ptype == "recentTrades":
+            return [
+                {"coin": payload["coin"], "side": "B", "px": "1652.0", "sz": "3.0", "time": int((decision_ts - 30) * 1000), "users": ["0xdeadbeef1", "0xdeadbeef2"]},
+                {"coin": payload["coin"], "side": "A", "px": "1651.8", "sz": "1.0", "time": int((decision_ts - 20) * 1000), "users": ["0xdeadbeef3", "0xdeadbeef4"]},
+            ]
+        if ptype == "fundingHistory":
+            return [
+                {"coin": payload["coin"], "time": int((decision_ts - 1800) * 1000), "fundingRate": "0.000011", "premium": "0.00015"},
+            ]
+        raise AssertionError(f"unexpected payload {payload}")
+
+    # Refuse trading DB path
+    with pytest.raises(LedgerError):
+        connect_derivatives_db(tmp_path / "mystic_trading.db")
+
+    bf = backfill_funding_history(
+        derivatives_db_path=deriv_db,
+        start_utc=datetime.fromtimestamp(decision_ts - 3600, tz=timezone.utc).isoformat(),
+        end_utc=datetime.fromtimestamp(decision_ts, tz=timezone.utc).isoformat(),
+        post_fn=_mock_post,
+    )
+    assert bf == {"BTC": 1, "ETH": 1, "SOL": 1, "XRP": 1}
+
+    # Snapshot captured BEFORE decision_ts (-20s): must be visible at decision_ts, and raw DB bytes must contain zero wallet strings.
+    snap_res = collect_live_snapshot(
+        derivatives_db_path=deriv_db,
+        trading_db_path=trading_db,
+        health_path=hl_health,
+        now_ts=decision_ts - 20.0,
+        post_fn=_mock_post,
+    )
+    assert snap_res["coins_written"] == 4
+    assert b"0xdeadbeef" not in deriv_db.read_bytes()
+
+    pre_view = causal_derivatives_asof(decision_ts - 30.0, derivatives_db_path=deriv_db, coin="ETH")
+    assert pre_view["available"] is False
+    assert pre_view["availability"] == "SETTLED_FUNDING_ONLY"  # snapshot was at -20s (> -30s), so snapshot cannot leak backward!
+
+    at_dec = causal_derivatives_asof(decision_ts, derivatives_db_path=deriv_db, coin="ETH")
+    assert at_dec["available"] is True
+    assert at_dec["availability"] == "VERIFIED_SNAPSHOT_BEFORE_DECISION"
+    assert at_dec["book_imbalance_top5"] == pytest.approx((12.0 - 4.0) / 16.0)
+
+    # Run prospective collector + counterfactual horizon resolution and verify derivatives_context + realized path clocks.
+    run_collection_cycle(
+        trading_db_path=trading_db,
+        ledger_path=ledger_db,
+        health_path=tmp_path / "research" / "p_health.json",
+        derivatives_db_path=deriv_db,
+        now_ts=decision_ts + 2.0,
+        models={},
+    )
+    with sqlite3.connect(trading_db) as conn:
+        for k in range(0, 65):
+            ep = decision_ts + k * 60
+            ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            hi = 1675.0 if k == 7 else 1660.0
+            lo = 1645.0 if k == 3 else 1653.0
+            cl = 1662.0 if k >= 2 else 1652.0
+            conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('BTC-USDT', '1m', 60500, 60600, 60450, 60550, 10, ?)", (ts_str,))
+            conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('ETH-USDT', '1m', 1652, ?, ?, ?, 10, ?)", (hi, lo, cl, ts_str))
+        conn.commit()
+
+    run_collection_cycle(
+        trading_db_path=trading_db,
+        ledger_path=ledger_db,
+        health_path=tmp_path / "research" / "p_health.json",
+        derivatives_db_path=deriv_db,
+        now_ts=decision_ts + 64 * 60,
+        models={},
+    )
+    lconn = connect(ledger_db)
+    srow = lconn.execute("SELECT * FROM research_predictions WHERE strategy='SCALP_LAG'").fetchone()
+    lconn.close()
+    feats = json.loads(srow["features_json"])
+    assert feats["derivatives_context"]["follower"]["available"] is True
+    assert feats["turnover_score"] == pytest.approx(srow["predicted_net"] / (0.5 * 30.0))
+    assert srow["realized_hold_min"] == pytest.approx(30.0)
+    assert srow["realized_mfe_min"] == pytest.approx(7.0)
+    assert srow["realized_mae_min"] == pytest.approx(3.0)
+    assert srow["realized_first_pos_min"] == pytest.approx(2.0)
+    assert srow["realized_profit_per_cap_min"] == pytest.approx(srow["realized_net"] / 15.0)

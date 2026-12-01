@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend.database_schema import DATABASE_PATH
+from backend.research.hyperliquid_collector import DEFAULT_DERIVATIVES_DB
 from backend.research.prospective_collector import (
     DEFAULT_HEALTH_PATH,
     DEFAULT_WEIGHTS_PATH,
@@ -129,6 +130,7 @@ def main() -> int:
     ap.add_argument("--ledger-db", default=str(DEFAULT_PATH))
     ap.add_argument("--weights-cache", default=str(DEFAULT_WEIGHTS_PATH))
     ap.add_argument("--health-file", default=str(DEFAULT_HEALTH_PATH))
+    ap.add_argument("--derivatives-db", default=str(DEFAULT_DERIVATIVES_DB))
     ap.add_argument("--lock-file", default="/tmp/mystic_prospective_collector.flock")
     ap.add_argument("--summary-only", action="store_true")
     args = ap.parse_args()
@@ -152,6 +154,7 @@ def main() -> int:
                 trading_db_path=args.trading_db,
                 ledger_path=ledger_path,
                 health_path=health_path,
+                derivatives_db_path=args.derivatives_db,
                 models=models,
             )
             print(json.dumps(summary))

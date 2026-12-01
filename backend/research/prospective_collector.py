@@ -36,6 +36,7 @@ from typing import Any
 
 import numpy as np
 
+from backend.research.hyperliquid_collector import DEFAULT_DERIVATIVES_DB, causal_derivatives_asof
 from backend.research.prospective_ledger import (
     DEFAULT_PATH,
     FROZEN_SPEC,
@@ -243,27 +244,50 @@ def _simulate_path(
     book = bars[base_sym]
     btc = bars["BTC"]
     mae = 0.0
+    mfe = 0.0
+    mfe_min = 0.0
+    mae_min = 0.0
+    first_pos_min: float | None = None
     exit_px = entry_px
     exit_step = horizon_min
     for k in range(horizon_min + 1):
         bar = book.get(entry_t + k * 60)
         if bar is None:
             continue
-        mae = max(mae, (entry_px - bar[2]) / entry_px)
+        adv = max(0.0, (entry_px - bar[2]) / entry_px)
         if bar[2] <= entry_px * (1.0 - stop_pct):
+            if stop_pct >= mae:
+                mae = stop_pct
+                mae_min = float(k)
             exit_px = entry_px * (1.0 - stop_pct)
             exit_step = k
             break
+        fav = max(0.0, (bar[1] - entry_px) / entry_px)
+        if fav > mfe:
+            mfe = fav
+            mfe_min = float(k)
+        if adv > mae:
+            mae = adv
+            mae_min = float(k)
+        if first_pos_min is None and (bar[3] / entry_px - 1.0 - BASELINE_COST) > 0.0:
+            first_pos_min = float(k)
         exit_px = bar[3]
     be = btc.get(entry_t)
     bx = btc.get(entry_t + horizon_min * 60)
     btc_ret = (bx[3] / be[3] - 1.0) if be and bx and be[3] > 0.0 else 0.0
     gross = exit_px / entry_px - 1.0
     net = gross - BASELINE_COST
+    hold_min = max(1.0, float(exit_step))
     return {
         "gross": float(gross),
         "net": float(net),
         "mae": float(mae),
+        "mfe": float(mfe),
+        "mfe_min": float(mfe_min),
+        "mae_min": float(mae_min),
+        "first_pos_min": first_pos_min,
+        "hold_min": float(exit_step),
+        "profit_per_cap_min": float(net / (0.5 * hold_min)),
         "btc_hold": float(btc_ret),
         "persist_y": 1 if btc_ret > 0.0 else 0,
         "converge": 1 if gross > btc_ret else 0,
@@ -793,6 +817,7 @@ def _match_live_execution(
             "buy_ts": buy_ts,
             "sell_ts": sell_ts,
             "buy_px": buy_px,
+            "sold_notional": float(sold_notional),
             "gross": float(gross),
             "net": float(net),
             "fees_usd": float(total_fees_usd),
@@ -833,11 +858,29 @@ def _resolve_pending_rows(
             entry_min = int(live_info["buy_ts"] // 60) * 60
             end_min = int(live_info["sell_ts"] // 60) * 60
             entry_px = float(live_info["buy_px"])
+            hold_min = max(0.01, (float(live_info["sell_ts"]) - float(live_info["buy_ts"])) / 60.0)
+            sold_notional = max(1e-9, float(live_info.get("sold_notional") or entry_px))
+            fee_pct = float(live_info["fees_usd"]) / sold_notional if sold_notional > 0 else BASELINE_COST
             mae = 0.0
+            mfe = 0.0
+            mfe_min = 0.0
+            mae_min = 0.0
+            first_pos_min: float | None = None
+            k_idx = 0
             for m in range(entry_min, end_min + 60, 60):
                 b = book.get(m)
                 if b is not None and entry_px > 0.0:
-                    mae = max(mae, (entry_px - b[2]) / entry_px)
+                    fav = max(0.0, (b[1] - entry_px) / entry_px)
+                    adv = max(0.0, (entry_px - b[2]) / entry_px)
+                    if fav > mfe:
+                        mfe = fav
+                        mfe_min = float(k_idx)
+                    if adv > mae:
+                        mae = adv
+                        mae_min = float(k_idx)
+                    if first_pos_min is None and (b[3] / entry_px - 1.0 - fee_pct) > 0.0:
+                        first_pos_min = float(k_idx)
+                k_idx += 1
             be = btc.get(entry_min)
             bx = btc.get(end_min)
             btc_ret = (bx[3] / be[3] - 1.0) if (be and bx and be[3] > 0.0) else 0.0
@@ -861,6 +904,12 @@ def _resolve_pending_rows(
                     "resolved_fees_usd": float(live_info["fees_usd"]),
                     "resolved_dust_qty": float(live_info["dust_qty"]),
                     "resolved_partial_fill": int(live_info["partial_fill"]),
+                    "realized_hold_min": float(hold_min),
+                    "realized_mfe": float(mfe),
+                    "realized_mfe_min": float(min(mfe_min, hold_min)),
+                    "realized_mae_min": float(min(mae_min, hold_min)),
+                    "realized_first_pos_min": first_pos_min,
+                    "realized_profit_per_cap_min": float(net / (0.5 * hold_min)),
                 },
             )
             resolved_count += 1
@@ -896,6 +945,12 @@ def _resolve_pending_rows(
                 "resolved_fees_usd": None,
                 "resolved_dust_qty": 0.0,
                 "resolved_partial_fill": 0,
+                "realized_hold_min": float(sim["hold_min"]),
+                "realized_mfe": float(sim["mfe"]),
+                "realized_mfe_min": float(sim["mfe_min"]),
+                "realized_mae_min": float(sim["mae_min"]),
+                "realized_first_pos_min": sim["first_pos_min"],
+                "realized_profit_per_cap_min": float(sim["profit_per_cap_min"]),
             },
         )
         resolved_count += 1
@@ -936,6 +991,7 @@ def run_collection_cycle(
     trading_db_path: str | Path,
     ledger_path: str | Path = DEFAULT_PATH,
     health_path: str | Path | None = DEFAULT_HEALTH_PATH,
+    derivatives_db_path: str | Path = DEFAULT_DERIVATIVES_DB,
     now_ts: float | None = None,
     models: dict[str, FrozenStrategyModels] | None = None,
 ) -> dict[str, Any]:
@@ -1004,6 +1060,13 @@ def run_collection_cycle(
                 asof_parts.append(f"btc_flow_close={flow_meta['btc_flow_bar_close_utc']}")
                 asof_parts.append(f"btc_flow_first_available={flow_meta['btc_flow_first_available_at_utc'] or 'UNVERIFIED'}")
                 asof_parts.append(f"btc_flow_first_finalized={flow_meta['btc_flow_first_finalized_at_utc'] or 'UNFINALIZED'}")
+            horizon_min = float(STRATEGY_HORIZON_MIN[sig.setup])
+            turnover_score = float(preds["predicted_net"]) / (0.5 * horizon_min)
+            risk_turnover_score = turnover_score / max(float(preds["predicted_mae"]), 1e-6)
+            deriv_ctx = {
+                "btc": causal_derivatives_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin="BTC"),
+                "follower": causal_derivatives_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin=base_sym),
+            }
             feature_record = {
                 "setup": sig.setup,
                 "engine_id": sig.engine_id,
@@ -1011,8 +1074,11 @@ def run_collection_cycle(
                 "close_price": float(sig.close_price),
                 "atr_15m": float(sig.atr_15m),
                 "detail": sig.detail,
+                "turnover_score": turnover_score,
+                "risk_turnover_score": risk_turnover_score,
                 "ohlcv_features": feats,
                 "order_flow_context": flow_meta,
+                "derivatives_context": deriv_ctx,
             }
             status = submit(
                 ledger_conn,

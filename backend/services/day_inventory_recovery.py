@@ -49,6 +49,7 @@ def thesis_json_for_position(pos: Any) -> dict[str, Any]:
         "opened_under_router": bool(getattr(pos, "opened_under_router", False)),
         "exit_residual_reason": str(getattr(pos, "exit_residual_reason", "") or ""),
         "exit_residual_since": float(getattr(pos, "exit_residual_since", 0.0) or 0.0),
+        "highest_price_at": float(getattr(pos, "highest_price_at", 0.0) or 0.0),
     }
 
 
