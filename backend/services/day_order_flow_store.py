@@ -48,6 +48,7 @@ CREATE TABLE IF NOT EXISTS day_order_flow_bars (
     coverage_sec REAL NOT NULL DEFAULT 0,
     flow_version INTEGER NOT NULL DEFAULT 1,
     updated_at_utc TEXT NOT NULL,
+    first_available_at_utc TEXT,
     UNIQUE(symbol, bar_open_epoch)
 );
 CREATE INDEX IF NOT EXISTS ix_day_flow_bar ON day_order_flow_bars(bar_open_epoch);
@@ -77,36 +78,54 @@ _COLUMNS = (
 )
 
 _tables_ready = False
+_ready_paths: set[str] = set()
 
 
-def _now_iso() -> str:
-    return datetime.now(timezone.utc).isoformat()
+def _now_iso(now: float | None = None) -> str:
+    if now is None:
+        return datetime.now(timezone.utc).isoformat()
+    return datetime.fromtimestamp(float(now), tz=timezone.utc).isoformat()
 
 
 def ensure_order_flow_tables(db_path: str = DATABASE_PATH) -> None:
     global _tables_ready
-    if _tables_ready:
+    if _tables_ready and db_path in _ready_paths:
         return
     try:
         with sqlite3.connect(db_path, timeout=10) as conn:
             conn.executescript(_SCHEMA)
+            cols = {row[1] for row in conn.execute("PRAGMA table_info(day_order_flow_bars)")}
+            if "first_available_at_utc" not in cols:
+                conn.execute("ALTER TABLE day_order_flow_bars ADD COLUMN first_available_at_utc TEXT")
             conn.commit()
         _tables_ready = True
+        _ready_paths.add(db_path)
     except sqlite3.Error:
         logger.warning("day_order_flow_bars schema init failed", exc_info=True)
 
 
-def upsert_bar_rows(rows: list[dict[str, Any]], db_path: str = DATABASE_PATH) -> int:
-    """Insert or refresh bar-flow rows. Returns rows written."""
+def upsert_bar_rows(
+    rows: list[dict[str, Any]],
+    db_path: str = DATABASE_PATH,
+    *,
+    available_at_utc: str | None = None,
+) -> int:
+    """Insert or refresh bar-flow rows. Returns rows written.
+
+    ``first_available_at_utc`` is stamped only when a new ``(symbol, bar_open_epoch)``
+    row is first inserted. Subsequent upserts update ``updated_at_utc`` while
+    preserving the existing ``first_available_at_utc`` (including NULL on
+    pre-existing historical rows that predate this instrumentation).
+    """
     if not rows:
         return 0
     ensure_order_flow_tables(db_path)
-    now = _now_iso()
+    now = str(available_at_utc) if available_at_utc is not None else _now_iso()
     placeholders = ",".join("?" for _ in _COLUMNS)
     updates = ",".join(f"{c}=excluded.{c}" for c in _COLUMNS if c not in ("symbol", "bar_open_epoch"))
     sql = (
-        f"INSERT INTO day_order_flow_bars ({','.join(_COLUMNS)}, ts_utc, updated_at_utc) "
-        f"VALUES ({placeholders},?,?) "
+        f"INSERT INTO day_order_flow_bars ({','.join(_COLUMNS)}, ts_utc, updated_at_utc, first_available_at_utc) "
+        f"VALUES ({placeholders},?,?,?) "
         f"ON CONFLICT(symbol, bar_open_epoch) DO UPDATE SET {updates}, updated_at_utc=excluded.updated_at_utc"
     )
     payload = []
@@ -115,7 +134,7 @@ def upsert_bar_rows(rows: list[dict[str, Any]], db_path: str = DATABASE_PATH) ->
         if bar_open <= 0 or not r.get("symbol"):
             continue
         bar_iso = datetime.fromtimestamp(bar_open, tz=timezone.utc).isoformat()
-        payload.append((*tuple(r.get(c) for c in _COLUMNS), bar_iso, now))
+        payload.append((*tuple(r.get(c) for c in _COLUMNS), bar_iso, now, now))
     if not payload:
         return 0
     try:
@@ -139,14 +158,14 @@ def collect_symbol(
     """Read the retained tape for one symbol and persist its bar flow."""
     from backend.services.day_order_flow_tape import bar_flow_rows
 
-    now = float(now if now is not None else time.time())
+    now_ts = float(now if now is not None else time.time())
     rows = bar_flow_rows(
         symbol,
-        since_ts=now - float(lookback_sec),
-        until_ts=now,
+        since_ts=now_ts - float(lookback_sec),
+        until_ts=now_ts,
         client=client,
     )
-    return upsert_bar_rows(rows, db_path=db_path)
+    return upsert_bar_rows(rows, db_path=db_path, available_at_utc=_now_iso(now_ts))
 
 
 def coverage_summary(db_path: str = DATABASE_PATH) -> list[dict[str, Any]]:
