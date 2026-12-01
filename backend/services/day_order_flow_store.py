@@ -8,8 +8,22 @@ Write-only capture. No live model or exit path reads this table; it exists so a
 future entry artifact can be trained on real signed volume instead of the
 `sign(close - open)` proxy that is correctly zeroed today.
 
-Upserts are keyed on (symbol, bar_open_epoch), so re-running the collector over
-an overlapping tape window is safe and refreshes partially-filled bars.
+Timestamp semantics on each row:
+- `bar_open_epoch` / `ts_utc`: 15-minute bar open. Expected bar close is
+  `bar_open_epoch + bar_sec`.
+- `first_available_at_utc`: first durable DB write of the bar (may be a
+  forming/partial bar if written while `now < bar_close`). Never overwritten;
+  pre-existing historical rows remain NULL.
+- `first_finalized_at_utc`: first durable DB write that occurred at or after
+  `bar_open_epoch + bar_sec` (when the full 15-minute window had elapsed).
+  Never overwritten once set; pre-existing historical rows remain NULL.
+- `finalized_revision_count`: count of subsequent post-close upserts that
+  actually changed a stored aggregate (`trade_count`, `buy_qty`, `sell_qty`,
+  `cvd_qty`, `imbalance`, or `notional_imbalance`) after `first_finalized_at_utc`
+  was already set.
+- `last_aggregate_revised_at_utc`: UTC timestamp of the most recent post-close
+  aggregate revision, or NULL if finalized aggregates never changed.
+- `updated_at_utc`: most recent collector upsert touch.
 """
 
 from __future__ import annotations
@@ -49,6 +63,9 @@ CREATE TABLE IF NOT EXISTS day_order_flow_bars (
     flow_version INTEGER NOT NULL DEFAULT 1,
     updated_at_utc TEXT NOT NULL,
     first_available_at_utc TEXT,
+    first_finalized_at_utc TEXT,
+    finalized_revision_count INTEGER NOT NULL DEFAULT 0,
+    last_aggregate_revised_at_utc TEXT,
     UNIQUE(symbol, bar_open_epoch)
 );
 CREATE INDEX IF NOT EXISTS ix_day_flow_bar ON day_order_flow_bars(bar_open_epoch);
@@ -77,6 +94,21 @@ _COLUMNS = (
     "flow_version",
 )
 
+_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("first_available_at_utc", "TEXT"),
+    ("first_finalized_at_utc", "TEXT"),
+    ("finalized_revision_count", "INTEGER NOT NULL DEFAULT 0"),
+    ("last_aggregate_revised_at_utc", "TEXT"),
+)
+
+_AGG_CHANGE_EXPR = (
+    "(day_order_flow_bars.trade_count != excluded.trade_count "
+    "OR ABS(day_order_flow_bars.buy_qty - excluded.buy_qty) > 1e-12 "
+    "OR ABS(day_order_flow_bars.sell_qty - excluded.sell_qty) > 1e-12 "
+    "OR ABS(day_order_flow_bars.imbalance - excluded.imbalance) > 1e-12 "
+    "OR ABS(day_order_flow_bars.notional_imbalance - excluded.notional_imbalance) > 1e-12)"
+)
+
 _tables_ready = False
 _ready_paths: set[str] = set()
 
@@ -87,6 +119,13 @@ def _now_iso(now: float | None = None) -> str:
     return datetime.fromtimestamp(float(now), tz=timezone.utc).isoformat()
 
 
+def _parse_iso_epoch(ts: str) -> float:
+    dt = datetime.fromisoformat(str(ts).replace("Z", "+00:00"))
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.timestamp()
+
+
 def ensure_order_flow_tables(db_path: str = DATABASE_PATH) -> None:
     global _tables_ready
     if _tables_ready and db_path in _ready_paths:
@@ -95,8 +134,9 @@ def ensure_order_flow_tables(db_path: str = DATABASE_PATH) -> None:
         with sqlite3.connect(db_path, timeout=10) as conn:
             conn.executescript(_SCHEMA)
             cols = {row[1] for row in conn.execute("PRAGMA table_info(day_order_flow_bars)")}
-            if "first_available_at_utc" not in cols:
-                conn.execute("ALTER TABLE day_order_flow_bars ADD COLUMN first_available_at_utc TEXT")
+            for col_name, col_def in _MIGRATIONS:
+                if col_name not in cols:
+                    conn.execute(f"ALTER TABLE day_order_flow_bars ADD COLUMN {col_name} {col_def}")
             conn.commit()
         _tables_ready = True
         _ready_paths.add(db_path)
@@ -110,31 +150,53 @@ def upsert_bar_rows(
     *,
     available_at_utc: str | None = None,
 ) -> int:
-    """Insert or refresh bar-flow rows. Returns rows written.
+    """Insert or refresh bar-flow rows while preserving partial vs finalized provenance.
 
-    ``first_available_at_utc`` is stamped only when a new ``(symbol, bar_open_epoch)``
-    row is first inserted. Subsequent upserts update ``updated_at_utc`` while
-    preserving the existing ``first_available_at_utc`` (including NULL on
-    pre-existing historical rows that predate this instrumentation).
+    - ``first_available_at_utc`` is stamped only on initial INSERT; existing rows
+      (including historical NULL rows) are never overwritten.
+    - ``first_finalized_at_utc`` is stamped only when the write timestamp is at or
+      after ``bar_open_epoch + bar_sec`` AND the row was not previously finalized
+      (and only for rows that have a verified ``first_available_at_utc``, so
+      pre-existing historical NULL rows are never retroactively stamped).
+    - ``finalized_revision_count`` and ``last_aggregate_revised_at_utc`` advance
+      only when an already-finalized bar receives a later post-close aggregate change.
     """
     if not rows:
         return 0
     ensure_order_flow_tables(db_path)
-    now = str(available_at_utc) if available_at_utc is not None else _now_iso()
+    now_iso = str(available_at_utc) if available_at_utc is not None else _now_iso()
+    now_epoch = _parse_iso_epoch(now_iso)
     placeholders = ",".join("?" for _ in _COLUMNS)
     updates = ",".join(f"{c}=excluded.{c}" for c in _COLUMNS if c not in ("symbol", "bar_open_epoch"))
     sql = (
-        f"INSERT INTO day_order_flow_bars ({','.join(_COLUMNS)}, ts_utc, updated_at_utc, first_available_at_utc) "
-        f"VALUES ({placeholders},?,?,?) "
-        f"ON CONFLICT(symbol, bar_open_epoch) DO UPDATE SET {updates}, updated_at_utc=excluded.updated_at_utc"
+        f"INSERT INTO day_order_flow_bars "
+        f"({','.join(_COLUMNS)}, ts_utc, updated_at_utc, first_available_at_utc, first_finalized_at_utc, finalized_revision_count, last_aggregate_revised_at_utc) "
+        f"VALUES ({placeholders},?,?,?, ?, 0, NULL) "
+        f"ON CONFLICT(symbol, bar_open_epoch) DO UPDATE SET "
+        f"finalized_revision_count = CASE "
+        f"WHEN day_order_flow_bars.first_finalized_at_utc IS NOT NULL AND {_AGG_CHANGE_EXPR} "
+        f"THEN COALESCE(day_order_flow_bars.finalized_revision_count, 0) + 1 "
+        f"ELSE COALESCE(day_order_flow_bars.finalized_revision_count, 0) END, "
+        f"last_aggregate_revised_at_utc = CASE "
+        f"WHEN day_order_flow_bars.first_finalized_at_utc IS NOT NULL AND {_AGG_CHANGE_EXPR} "
+        f"THEN excluded.updated_at_utc "
+        f"ELSE day_order_flow_bars.last_aggregate_revised_at_utc END, "
+        f"first_finalized_at_utc = CASE "
+        f"WHEN day_order_flow_bars.first_finalized_at_utc IS NOT NULL THEN day_order_flow_bars.first_finalized_at_utc "
+        f"WHEN day_order_flow_bars.first_available_at_utc IS NOT NULL AND excluded.first_finalized_at_utc IS NOT NULL THEN excluded.first_finalized_at_utc "
+        f"ELSE NULL END, "
+        f"{updates}, "
+        f"updated_at_utc = excluded.updated_at_utc"
     )
     payload = []
     for r in rows:
         bar_open = int(r.get("bar_open_epoch") or 0)
         if bar_open <= 0 or not r.get("symbol"):
             continue
+        bar_sec = int(r.get("bar_sec") or 900)
         bar_iso = datetime.fromtimestamp(bar_open, tz=timezone.utc).isoformat()
-        payload.append((*tuple(r.get(c) for c in _COLUMNS), bar_iso, now, now))
+        finalized_iso = now_iso if now_epoch >= float(bar_open + bar_sec) else None
+        payload.append((*tuple(r.get(c) for c in _COLUMNS), bar_iso, now_iso, now_iso, finalized_iso))
     if not payload:
         return 0
     try:

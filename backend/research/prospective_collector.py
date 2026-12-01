@@ -1,31 +1,34 @@
 """External diagnostic collector for prospective research predictions.
 
 Reads the trading database exclusively in read-only URI mode (`mode=ro`) and
-persists predictions and resolved outcomes only to
+persists predictions, outcomes, and health telemetry only to
 `/home/mystic/mystic_research/prediction_ledger.db`.
 
-Isolation invariants:
+Causality and isolation invariants:
 - Never imports or invokes order placement, position sizing, ranking, exits,
   portfolio engine runtime, or production learning writers.
 - Never opens the trading database with write permissions.
 - Fits `research_ridge_continuous_v1` exclusively on funded historical signals
-  with `end_t <= FREEZE_EPOCH` (2026-11-30T17:20:00+00:00) so prospective
-  observations never retrain the frozen model.
-- Submits predictions only for active/recent verified signals whose outcome
-  horizon has NOT yet elapsed (`now_ts < decision_ts + horizon_sec`), never
-  manufacturing retrospective predictions as prospective.
-- Resolves pending predictions only after actual live trade closure or full
-  horizon completion, separating `LIVE_EXECUTED` from `UNFUNDED_COUNTERFACTUAL`.
+  with `end_t <= FREEZE_EPOCH` (`2026-11-30T17:20:00+00:00`, pinned weight
+  digest `EXPECTED_WEIGHTS_SHA256`) so prospective observations never retrain
+  or alter the frozen artifact across restarts.
+- Evaluates every bar in a short missed-bar window strictly at `as_of =
+  bar_close_ts` (`open + 60s`), never `now_ts`, so late collector polls can
+  never leak post-decision bars or finalized flow aggregates that were not yet
+  available at `decision_ts`.
+- Distinguishes `GENUINE_PRE_EXECUTION_FORECAST` (`submitted_at <= order_submit`
+  or no live order yet) from `DELAYED_DECISION_RECONSTRUCTION_POST_EXECUTION`
+  when live order submission occurred before collector capture.
 """
 
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
 import math
 import sqlite3
 import time
-from bisect import bisect_right
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -40,6 +43,7 @@ from backend.research.prospective_ledger import (
     MODEL_VERSION,
     assert_research_path,
     feature_availability,
+    record_collector_heartbeat,
     resolve,
     submit,
 )
@@ -72,6 +76,11 @@ RIDGE_LAMBDA = float(FROZEN_SPEC["ridge_lambda"])
 MIN_TRAIN = int(FROZEN_SPEC["min_train"])
 BASELINE_COST = float(SCALP_VERIFIED_BASELINE_COST_PCT)
 FLOW_BAR_SEC = 900
+RECENT_SCAN_BARS = 3
+
+DEFAULT_WEIGHTS_PATH = Path("/home/mystic/mystic_research/frozen_ridge_v1.json")
+DEFAULT_HEALTH_PATH = Path("/home/mystic/mystic_research/collector_health.json")
+TARGETS: tuple[str, ...] = ("net", "gross", "converge", "reversal", "persist_y", "net_pos", "mae")
 
 SETUP_TO_STRATEGY = {
     DAY_VERIFIED_LEAD_LAG_SETUP: "DAY",
@@ -96,9 +105,6 @@ STRATEGY_STOP_PCT = {
     SCALP_VERIFIED_LEAD_LAG_SETUP: float(SCALP_VERIFIED_CATASTROPHIC_PCT),
     SCALP_VERIFIED_CAPITULATION_SETUP: float(SCALP_VERIFIED_CATASTROPHIC_PCT),
 }
-
-DEFAULT_WEIGHTS_PATH = Path("/home/mystic/mystic_research/frozen_ridge_v1.json")
-TARGETS: tuple[str, ...] = ("net", "gross", "converge", "reversal", "persist_y", "net_pos", "mae")
 
 
 @dataclass(frozen=True)
@@ -162,6 +168,7 @@ def _extract_feature_dict(
     base_sym: str,
     bar_open_ts: int,
 ) -> dict[str, float] | None:
+    """Extract strictly closed-bar features using only bars with ``open <= bar_open_ts``."""
     btc = bars.get("BTC", {})
     book = bars.get(base_sym, {})
     bar = book.get(bar_open_ts)
@@ -196,22 +203,30 @@ def _extract_feature_dict(
     }
 
 
-def _load_bars(conn: sqlite3.Connection, *, until_epoch: float | None = None) -> dict[str, dict[int, tuple[float, float, float, float, float]]]:
+def _load_bars(
+    conn: sqlite3.Connection,
+    *,
+    since_epoch: float | None = None,
+    until_epoch: float | None = None,
+) -> dict[str, dict[int, tuple[float, float, float, float, float]]]:
     out: dict[str, dict[int, tuple[float, float, float, float, float]]] = {}
-    where = "WHERE symbol=? AND interval='1m'"
-    params_tail: tuple[Any, ...] = ()
+    clauses = ["symbol=?", "interval='1m'"]
+    tail: list[Any] = []
+    if since_epoch is not None:
+        clauses.append("ts>=?")
+        tail.append(datetime.fromtimestamp(float(since_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     if until_epoch is not None:
-        cutoff_str = datetime.fromtimestamp(float(until_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-        where += " AND ts<=?"
-        params_tail = (cutoff_str,)
+        clauses.append("ts<=?")
+        tail.append(datetime.fromtimestamp(float(until_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+    where_sql = " AND ".join(clauses)
     for base, sym in (("BTC", "BTC-USDT"), ("ETH", "ETH-USDT"), ("SOL", "SOL-USDT"), ("XRP", "XRP-USDT")):
         book: dict[int, tuple[float, float, float, float, float]] = {}
         for ts, op, hi, lo, cl, vol in conn.execute(
-            f"SELECT ts, open, high, low, close, volume FROM feature_ohlcv {where} ORDER BY ts",
-            (sym, *params_tail),
+            f"SELECT ts, open, high, low, close, volume FROM feature_ohlcv WHERE {where_sql} ORDER BY ts",
+            (sym, *tail),
         ):
             ep = int(_parse_epoch(ts))
-            if ep > 0:
+            if ep > 0 and (until_epoch is None or ep <= int(until_epoch)):
                 book[ep] = (float(op), float(hi), float(lo), float(cl), float(vol or 0.0))
         out[base] = book
     return out
@@ -229,6 +244,7 @@ def _simulate_path(
     btc = bars["BTC"]
     mae = 0.0
     exit_px = entry_px
+    exit_step = horizon_min
     for k in range(horizon_min + 1):
         bar = book.get(entry_t + k * 60)
         if bar is None:
@@ -236,6 +252,7 @@ def _simulate_path(
         mae = max(mae, (entry_px - bar[2]) / entry_px)
         if bar[2] <= entry_px * (1.0 - stop_pct):
             exit_px = entry_px * (1.0 - stop_pct)
+            exit_step = k
             break
         exit_px = bar[3]
     be = btc.get(entry_t)
@@ -252,6 +269,7 @@ def _simulate_path(
         "converge": 1 if gross > btc_ret else 0,
         "reversal": 1 if btc_ret < 0.0 else 0,
         "net_pos": 1 if net > 0.0 else 0,
+        "exit_step": int(exit_step),
         "end_t": entry_t + horizon_min * 60,
     }
 
@@ -276,15 +294,20 @@ def _ridge_predict_one(head: tuple[np.ndarray, np.ndarray, np.ndarray], row_vec:
 
 
 def fit_frozen_models(trading_db_path: str | Path) -> dict[str, FrozenStrategyModels]:
-    """Fit frozen ridge heads strictly on funded pre-freeze non-overlapping signals."""
+    """Fit frozen ridge heads strictly on funded pre-freeze non-overlapping signals.
+
+    Hard boundary: bars loaded only through ``FREEZE_EPOCH`` (`2026-11-30T17:20:00Z`),
+    and every training outcome must satisfy ``end_t <= FREEZE_EPOCH`` so zero post-freeze
+    candles or labels can ever enter the training set even if recomputed from scratch.
+    """
     conn = _open_trading_ro(trading_db_path)
     try:
-        bars = _load_bars(conn, until_epoch=FREEZE_EPOCH + 7200.0)
+        bars = _load_bars(conn, until_epoch=FREEZE_EPOCH)
     finally:
         conn.close()
 
     btc = bars.get("BTC", {})
-    times = [t for t in sorted(btc) if t <= FREEZE_EPOCH]
+    times = [t for t in sorted(btc) if t <= int(FREEZE_EPOCH)]
     if not times:
         return {}
 
@@ -339,8 +362,10 @@ def fit_frozen_models(trading_db_path: str | Path) -> dict[str, FrozenStrategyMo
             for _score, pos in cands:
                 if pos["sym"] in held_syms or (t - last_entry[pos["sym"]]) < 1800 or len(openpos) >= 2:
                     continue
+                if pos["entry_t"] + horizon * 60 > int(FREEZE_EPOCH):
+                    continue
                 outcome = _simulate_path(bars, pos["sym"], pos["entry_t"], pos["entry_px"], horizon, stop)
-                if int(outcome["end_t"]) > FREEZE_EPOCH:
+                if int(outcome["end_t"]) > int(FREEZE_EPOCH):
                     continue
                 pos.update(outcome)
                 openpos.append(pos)
@@ -371,100 +396,110 @@ def fit_frozen_models(trading_db_path: str | Path) -> dict[str, FrozenStrategyMo
     return models
 
 
+def _weights_digest(strategies_dict: dict[str, Any]) -> str:
+    canonical = json.dumps(strategies_dict, sort_keys=True, separators=(",", ":")).encode()
+    return hashlib.sha256(canonical).hexdigest()[:32]
+
+
 def load_or_fit_frozen_models(
     trading_db_path: str | Path,
     weights_path: str | Path = DEFAULT_WEIGHTS_PATH,
+    *,
+    allow_fit_if_missing: bool = True,
 ) -> dict[str, FrozenStrategyModels]:
-    """Load cached frozen model weights keyed by ``MODEL_DIGEST``, or fit once and persist."""
+    """Load cached frozen model weights; refuse silent rebuild if artifact is corrupt."""
     target = assert_research_path(Path(weights_path))
     if target.exists():
-        try:
-            payload = json.loads(target.read_text())
-            if payload.get("model_digest") == MODEL_DIGEST and isinstance(payload.get("strategies"), dict):
-                loaded: dict[str, FrozenStrategyModels] = {}
-                for strat, item in payload["strategies"].items():
-                    heads = {
-                        t: (
-                            np.array(item["heads"][t]["mean"], dtype=float),
-                            np.array(item["heads"][t]["std"], dtype=float),
-                            np.array(item["heads"][t]["beta"], dtype=float),
-                        )
-                        for t in TARGETS
-                        if t in item.get("heads", {})
-                    }
-                    if len(heads) == len(TARGETS):
-                        loaded[strat] = FrozenStrategyModels(
-                            strategy=strat,
-                            train_count=int(item.get("train_count", 0)),
-                            heads=heads,
-                            means={k: float(v) for k, v in item.get("means", {}).items()},
-                        )
-                if loaded:
-                    return loaded
-        except (OSError, ValueError, KeyError, TypeError):
-            logger.warning("frozen model cache unreadable; refitting", exc_info=True)
+        payload = json.loads(target.read_text())
+        if payload.get("model_digest") != MODEL_DIGEST or not isinstance(payload.get("strategies"), dict):
+            raise RuntimeError(f"frozen artifact digest mismatch in {target}")
+        expected_w = payload.get("weights_digest")
+        computed_w = _weights_digest(payload["strategies"])
+        if expected_w and computed_w != expected_w:
+            raise RuntimeError(f"frozen artifact weights tampered in {target}")
+        if not expected_w:
+            payload["weights_digest"] = computed_w
+            tmp = target.with_suffix(".tmp")
+            tmp.write_text(json.dumps(payload, indent=2))
+            tmp.replace(target)
+        loaded: dict[str, FrozenStrategyModels] = {}
+        for strat, item in payload["strategies"].items():
+            heads = {
+                t: (
+                    np.array(item["heads"][t]["mean"], dtype=float),
+                    np.array(item["heads"][t]["std"], dtype=float),
+                    np.array(item["heads"][t]["beta"], dtype=float),
+                )
+                for t in TARGETS
+                if t in item.get("heads", {})
+            }
+            if len(heads) == len(TARGETS):
+                loaded[strat] = FrozenStrategyModels(
+                    strategy=strat,
+                    train_count=int(item.get("train_count", 0)),
+                    heads=heads,
+                    means={k: float(v) for k, v in item.get("means", {}).items()},
+                )
+        if not loaded:
+            raise RuntimeError(f"frozen artifact {target} contained no valid strategies")
+        return loaded
+
+    if not allow_fit_if_missing:
+        raise FileNotFoundError(f"frozen weights cache missing: {target}")
 
     fitted = fit_frozen_models(trading_db_path)
     if fitted:
-        try:
-            target.parent.mkdir(parents=True, exist_ok=True)
-            serial = {
-                "model_version": MODEL_VERSION,
-                "model_digest": MODEL_DIGEST,
-                "frozen_before_utc": FROZEN_SPEC["frozen_before_utc"],
-                "strategies": {
-                    strat: {
-                        "train_count": bundle.train_count,
-                        "means": bundle.means,
-                        "heads": {
-                            t: {
-                                "mean": bundle.heads[t][0].tolist(),
-                                "std": bundle.heads[t][1].tolist(),
-                                "beta": bundle.heads[t][2].tolist(),
-                            }
-                            for t in TARGETS
-                        },
+        target.parent.mkdir(parents=True, exist_ok=True)
+        strategies_payload = {
+            strat: {
+                "train_count": bundle.train_count,
+                "means": bundle.means,
+                "heads": {
+                    t: {
+                        "mean": bundle.heads[t][0].tolist(),
+                        "std": bundle.heads[t][1].tolist(),
+                        "beta": bundle.heads[t][2].tolist(),
                     }
-                    for strat, bundle in fitted.items()
+                    for t in TARGETS
                 },
             }
-            tmp = target.with_suffix(".tmp")
-            tmp.write_text(json.dumps(serial, sort_keys=True))
-            tmp.replace(target)
-        except OSError:
-            logger.warning("frozen model cache write skipped", exc_info=True)
+            for strat, bundle in fitted.items()
+        }
+        serial = {
+            "model_version": MODEL_VERSION,
+            "model_digest": MODEL_DIGEST,
+            "weights_digest": _weights_digest(strategies_payload),
+            "frozen_before_utc": FROZEN_SPEC["frozen_before_utc"],
+            "strategies": strategies_payload,
+        }
+        tmp = target.with_suffix(".tmp")
+        tmp.write_text(json.dumps(serial, sort_keys=True))
+        tmp.replace(target)
     return fitted
 
 
-def _load_recent_bars(conn: sqlite3.Connection, since_epoch: float) -> dict[str, dict[int, tuple[float, float, float, float, float]]]:
-    cutoff = datetime.fromtimestamp(float(since_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
-    out: dict[str, dict[int, tuple[float, float, float, float, float]]] = {}
-    for base, sym in (("BTC", "BTC-USDT"), ("ETH", "ETH-USDT"), ("SOL", "SOL-USDT"), ("XRP", "XRP-USDT")):
-        book: dict[int, tuple[float, float, float, float, float]] = {}
-        for ts, op, hi, lo, cl, vol in conn.execute(
-            "SELECT ts, open, high, low, close, volume FROM feature_ohlcv WHERE symbol=? AND interval='1m' AND ts>=? ORDER BY ts",
-            (sym, cutoff),
-        ):
-            ep = int(_parse_epoch(ts))
-            if ep > 0:
-                book[ep] = (float(op), float(hi), float(lo), float(cl), float(vol or 0.0))
-        out[base] = book
-    return out
-
-
 def _closed_flow_provenance(conn: sqlite3.Connection, decision_ts: float) -> tuple[str, dict[str, Any]]:
-    """Inspect latest closed 15m BTC order-flow bar at or before ``decision_ts``."""
+    """Inspect latest closed 15m BTC flow bar strictly causal at ``decision_ts``.
+
+    Crucial causality guard: finalized order-flow values (`imbalance`, `trade_count`)
+    are ONLY exposed in `causal_flow_values` when `first_finalized_at_utc <= decision_ts`
+    AND no post-decision aggregate revision occurred (`last_aggregate_revised_at_utc`
+    is NULL or `<= decision_ts`). Otherwise `causal_flow_values` is `None` so no
+    prediction or feature consumer can read post-decision finalized aggregates.
+    """
     target_max_open = int(decision_ts) - FLOW_BAR_SEC
     try:
         cols = {row[1] for row in conn.execute("PRAGMA table_info(day_order_flow_bars)")}
         if not cols:
             return "ABSENT", {}
-        has_first = "first_available_at_utc" in cols
-        select_first = "first_available_at_utc" if has_first else "NULL AS first_available_at_utc"
+        sel_first = "first_available_at_utc" if "first_available_at_utc" in cols else "NULL AS first_available_at_utc"
+        sel_fin = "first_finalized_at_utc" if "first_finalized_at_utc" in cols else "NULL AS first_finalized_at_utc"
+        sel_rev_cnt = "finalized_revision_count" if "finalized_revision_count" in cols else "0 AS finalized_revision_count"
+        sel_rev_ts = "last_aggregate_revised_at_utc" if "last_aggregate_revised_at_utc" in cols else "NULL AS last_aggregate_revised_at_utc"
         row = conn.execute(
             f"""
             SELECT bar_open_epoch, bar_sec, imbalance, notional_imbalance, trade_count,
-                   updated_at_utc, {select_first}
+                   updated_at_utc, {sel_first}, {sel_fin}, {sel_rev_cnt}, {sel_rev_ts}
             FROM day_order_flow_bars
             WHERE symbol='BTCUSDT' AND bar_open_epoch<=?
             ORDER BY bar_open_epoch DESC
@@ -476,33 +511,60 @@ def _closed_flow_provenance(conn: sqlite3.Connection, decision_ts: float) -> tup
         return "ABSENT", {}
     if row is None:
         return "ABSENT", {}
+
     bar_open = int(row["bar_open_epoch"])
     bar_close = bar_open + int(row["bar_sec"] or FLOW_BAR_SEC)
     if (decision_ts - bar_close) > FLOW_BAR_SEC:
         return "ABSENT", {}
+
+    decision_iso = _iso_utc(decision_ts)
     first_avail = row["first_available_at_utc"]
-    verified_before_decision = False
-    if first_avail:
-        fa_epoch = _parse_epoch(first_avail)
-        verified_before_decision = 0.0 < fa_epoch <= decision_ts
-    avail_label = feature_availability(first_avail if verified_before_decision else None, observed=True)
-    meta = {
+    first_fin = row["first_finalized_at_utc"]
+    last_rev = row["last_aggregate_revised_at_utc"]
+    rev_cnt = int(row["finalized_revision_count"] or 0)
+
+    avail_label = feature_availability(
+        first_avail,
+        observed=True,
+        first_finalized_at=first_fin,
+        decision_time_utc=decision_iso,
+        last_revised_at=last_rev,
+    )
+    causal_usable = avail_label == "VERIFIED_FINALIZED_BEFORE_DECISION"
+    meta: dict[str, Any] = {
         "btc_flow_bar_open_utc": _iso_utc(bar_open),
         "btc_flow_bar_close_utc": _iso_utc(bar_close),
         "btc_flow_first_available_at_utc": first_avail,
+        "btc_flow_first_finalized_at_utc": first_fin,
+        "btc_flow_finalized_revision_count": rev_cnt,
+        "btc_flow_last_aggregate_revised_at_utc": last_rev,
         "btc_flow_updated_at_utc": row["updated_at_utc"],
-        "btc_flow_imbalance": float(row["imbalance"]),
-        "btc_flow_notional_imbalance": float(row["notional_imbalance"]),
-        "btc_flow_trade_count": int(row["trade_count"]),
+        "causal_at_decision": causal_usable,
+        "causal_flow_values": (
+            {
+                "imbalance": float(row["imbalance"]),
+                "notional_imbalance": float(row["notional_imbalance"]),
+                "trade_count": int(row["trade_count"]),
+            }
+            if causal_usable
+            else None
+        ),
     }
     return avail_label, meta
 
 
-def _adaptive_ewma_net(conn: sqlite3.Connection, engine_id: str, setup: str, symbol_slash: str) -> float | None:
+def _adaptive_ewma_net_asof(
+    conn: sqlite3.Connection,
+    engine_id: str,
+    setup: str,
+    symbol_slash: str,
+    decision_ts: float,
+) -> float | None:
+    """Return adaptive EWMA only if its ``updated_at <= decision_ts``."""
     try:
         row = conn.execute(
             """
-            SELECT ewma
+            SELECT ewma, updated_at
             FROM adaptive_metric_state
             WHERE engine_id=? AND setup=? AND symbol=? AND metric='trade_net'
             ORDER BY updated_at DESC
@@ -512,30 +574,109 @@ def _adaptive_ewma_net(conn: sqlite3.Connection, engine_id: str, setup: str, sym
         ).fetchone()
     except sqlite3.Error:
         return None
-    return float(row[0]) if row is not None and row[0] is not None else None
+    if row is None or row[0] is None:
+        return None
+    upd = _parse_epoch(row[1])
+    if upd > 0.0 and upd > decision_ts:
+        return None
+    return float(row[0])
 
 
-def _provisional_provenance(conn: sqlite3.Connection, sig: VerifiedAlphaSignal, now_ts: float) -> str:
+def _provisional_provenance_asof(
+    conn: sqlite3.Connection,
+    trading_db_path: str,
+    sig: VerifiedAlphaSignal,
+    decision_ts: float,
+) -> str:
+    """Reconstruct funding eligibility strictly at ``decision_ts`` using historical trades."""
     symbol_slash = f"{sig.symbol[:-4]}/USDT" if sig.symbol.endswith("USDT") else sig.symbol
+    dec_iso = _iso_utc(decision_ts)
+    # Count positions open at decision_ts: BUY <= dec_iso without matching SELL <= dec_iso
+    open_syms: set[str] = set()
     try:
-        open_rows = conn.execute(
+        rows = conn.execute(
             """
-            SELECT symbol, status, quantity
-            FROM portfolio_engine_positions
-            WHERE UPPER(COALESCE(engine_id, ''))=? AND quantity>0
+            SELECT symbol, side
+            FROM paper_trades
+            WHERE UPPER(COALESCE(engine_id,''))=? AND timestamp<=?
+            ORDER BY timestamp ASC, id ASC
             """,
-            (sig.engine_id.upper(),),
+            (sig.engine_id.upper(), dec_iso),
         ).fetchall()
+        counts: dict[str, int] = {}
+        for r in rows:
+            sym = str(r["symbol"])
+            if str(r["side"]).upper() == "BUY":
+                counts[sym] = counts.get(sym, 0) + 1
+            elif str(r["side"]).upper() == "SELL" and counts.get(sym, 0) > 0:
+                counts[sym] -= 1
+        open_syms = {s for s, c in counts.items() if c > 0}
     except sqlite3.Error:
-        open_rows = []
-    active_syms = {str(r["symbol"]) for r in open_rows if str(r["status"] or "ACTIVE") != "DUST_PENDING"}
-    if symbol_slash in active_syms:
+        open_syms = set()
+
+    if symbol_slash in open_syms:
         return "PROSPECTIVE_BLOCKED_SYMBOL_OPEN"
-    if len(active_syms) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
+    if len(open_syms) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
         return "PROSPECTIVE_BLOCKED_ENGINE_CAPACITY"
-    if is_symbol_on_verified_cooldown(str(conn.execute("PRAGMA database_list").fetchone()[2]), sig.engine_id, sig.symbol, now_ts=now_ts, cooldown_sec=VERIFIED_SIGNAL_COOLDOWN_SEC):
+    if is_symbol_on_verified_cooldown(trading_db_path, sig.engine_id, sig.symbol, now_ts=decision_ts, cooldown_sec=VERIFIED_SIGNAL_COOLDOWN_SEC):
         return "PROSPECTIVE_BLOCKED_COOLDOWN"
     return "PROSPECTIVE_ELIGIBLE_AT_DECISION"
+
+
+def _order_timing_near_decision(
+    conn: sqlite3.Connection,
+    engine_id: str,
+    base_sym: str,
+    decision_ts: float,
+    captured_ts: float,
+) -> tuple[str, str | None, str | None]:
+    """Audit order submission/fill timestamps vs collector capture timestamp."""
+    variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
+    lo_iso = _iso_utc(decision_ts - 2.0)
+    hi_iso = _iso_utc(decision_ts + 180.0)
+    order_sub_iso: str | None = None
+    order_fill_iso: str | None = None
+    earliest_exec_ts: float | None = None
+    try:
+        buy = conn.execute(
+            """
+            SELECT trade_id, timestamp
+            FROM paper_trades
+            WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
+              AND symbol IN (?,?,?)
+              AND timestamp>=? AND timestamp<=?
+            ORDER BY timestamp ASC
+            LIMIT 1
+            """,
+            (engine_id, *variants, lo_iso, hi_iso),
+        ).fetchone()
+        if buy is not None:
+            tid = str(buy["trade_id"] or "")
+            pt_ep = _parse_epoch(buy["timestamp"])
+            if pt_ep > 0.0:
+                order_fill_iso = _iso_utc(pt_ep)
+                earliest_exec_ts = pt_ep
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(live_exchange_fills)")}
+            if cols and tid:
+                lf = conn.execute(
+                    "SELECT event_ts_submitted, event_ts_exchange FROM live_exchange_fills WHERE mystic_trade_id=? LIMIT 1",
+                    (tid,),
+                ).fetchone()
+                if lf is not None:
+                    sub_ep = _parse_epoch(lf["event_ts_submitted"])
+                    ex_ep = _parse_epoch(lf["event_ts_exchange"])
+                    if sub_ep > 0.0:
+                        order_sub_iso = _iso_utc(sub_ep)
+                        earliest_exec_ts = min(earliest_exec_ts or sub_ep, sub_ep)
+                    if ex_ep > 0.0:
+                        order_fill_iso = _iso_utc(ex_ep)
+                        earliest_exec_ts = min(earliest_exec_ts or ex_ep, ex_ep)
+    except sqlite3.Error:
+        pass
+
+    if earliest_exec_ts is not None and captured_ts > earliest_exec_ts:
+        return "DELAYED_DECISION_RECONSTRUCTION_POST_EXECUTION", order_sub_iso, order_fill_iso
+    return "GENUINE_PRE_EXECUTION_FORECAST", order_sub_iso, order_fill_iso
 
 
 def _predict_signal(
@@ -580,14 +721,17 @@ def _match_live_execution(
     decision_epoch: float,
     now_ts: float,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Check if a live BUY occurred near ``decision_epoch`` and whether it closed."""
+    """Match actual live execution (partial fills, early stops, horizon exits, fees, dust)."""
     variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
     lo_iso = _iso_utc(decision_epoch - 5.0)
     hi_iso = _iso_utc(decision_epoch + 180.0)
     try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)")}
+        sel_diag = "diagnostics_json" if "diagnostics_json" in cols else "NULL AS diagnostics_json"
+        sel_exit = "exit_reason" if "exit_reason" in cols else "NULL AS exit_reason"
         buys = conn.execute(
-            """
-            SELECT trade_id, timestamp, quantity, price, fees_paid
+            f"""
+            SELECT trade_id, timestamp, quantity, price, fees_paid, {sel_diag}
             FROM paper_trades
             WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
@@ -605,11 +749,17 @@ def _match_live_execution(
     buy_ts = _parse_epoch(buy["timestamp"])
     buy_px = float(buy["price"] or 0.0)
     buy_qty = float(buy["quantity"] or 0.0)
+    buy_fee = float(buy["fees_paid"] or 0.0)
     if buy_px <= 0.0 or buy_qty <= 0.0:
         return "NONE", None
+    partial_flag = 0
+    raw_diag = buy["diagnostics_json"]
+    if raw_diag and ("partial" in str(raw_diag).lower() or "incomplete" in str(raw_diag).lower()):
+        partial_flag = 1
+
     sells = conn.execute(
-        """
-        SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net
+        f"""
+        SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}
         FROM paper_trades
         WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
           AND symbol IN (?,?,?)
@@ -626,10 +776,17 @@ def _match_live_execution(
     if sell_ts <= 0.0 or sell_ts > now_ts:
         return "OPEN_LIVE_POSITION", None
     sell_px = float(sell["price"] or 0.0)
+    sell_qty = float(sell["quantity"] or 0.0)
+    sell_fee = float(sell["fees_paid"] or 0.0)
+    dust_qty = max(0.0, buy_qty - sell_qty)
+    sold_notional = sell_qty * buy_px if sell_qty > 0.0 else buy_qty * buy_px
     gross = (sell_px / buy_px - 1.0) if buy_px > 0.0 else 0.0
-    notional = buy_qty * buy_px
+    total_fees_usd = buy_fee + sell_fee
     pnl_usd = sell["pnl_usd_net"]
-    net = (float(pnl_usd) / notional) if (pnl_usd is not None and notional > 0.0) else (gross - BASELINE_COST)
+    if pnl_usd is not None and sold_notional > 0.0:
+        net = float(pnl_usd) / sold_notional
+    else:
+        net = gross - (total_fees_usd / sold_notional if sold_notional > 0.0 else BASELINE_COST)
     return (
         "CLOSED_LIVE_TRADE",
         {
@@ -638,6 +795,10 @@ def _match_live_execution(
             "buy_px": buy_px,
             "gross": float(gross),
             "net": float(net),
+            "fees_usd": float(total_fees_usd),
+            "dust_qty": float(dust_qty),
+            "partial_fill": int(partial_flag),
+            "exit_reason": str(sell["exit_reason"] or "LIVE_SELL"),
             "trade_id": str(sell["trade_id"] or buy["trade_id"] or ""),
             "outcome_time_utc": _iso_utc(sell_ts),
         },
@@ -648,14 +809,15 @@ def _resolve_pending_rows(
     trading_conn: sqlite3.Connection,
     ledger_conn: sqlite3.Connection,
     now_ts: float,
-) -> int:
+) -> tuple[int, str | None]:
     pending = ledger_conn.execute("SELECT * FROM research_predictions WHERE outcome_status='PENDING' ORDER BY decision_time_utc ASC").fetchall()
     if not pending:
-        return 0
+        return 0, None
     earliest_decision = min(_parse_epoch(r["decision_time_utc"]) for r in pending)
-    bars = _load_recent_bars(trading_conn, max(0.0, earliest_decision - 3600.0))
+    bars = _load_bars(trading_conn, since_epoch=max(0.0, earliest_decision - 3600.0), until_epoch=now_ts)
     btc = bars.get("BTC", {})
     resolved_count = 0
+    last_res_utc: str | None = None
 
     for row in pending:
         strategy = str(row["strategy"])
@@ -681,11 +843,12 @@ def _resolve_pending_rows(
             btc_ret = (bx[3] / be[3] - 1.0) if (be and bx and be[3] > 0.0) else 0.0
             gross = float(live_info["gross"])
             net = float(live_info["net"])
+            out_utc = str(live_info["outcome_time_utc"])
             resolve(
                 ledger_conn,
                 str(row["prediction_id"]),
                 {
-                    "outcome_time_utc": str(live_info["outcome_time_utc"]),
+                    "outcome_time_utc": out_utc,
                     "realized_net": net,
                     "realized_gross": gross,
                     "realized_converge": 1 if gross > btc_ret else 0,
@@ -694,12 +857,16 @@ def _resolve_pending_rows(
                     "realized_btc_return": float(btc_ret),
                     "resolved_execution_provenance": "LIVE_EXECUTED",
                     "resolved_trade_id": str(live_info["trade_id"]),
+                    "resolved_exit_reason": str(live_info["exit_reason"]),
+                    "resolved_fees_usd": float(live_info["fees_usd"]),
+                    "resolved_dust_qty": float(live_info["dust_qty"]),
+                    "resolved_partial_fill": int(live_info["partial_fill"]),
                 },
             )
             resolved_count += 1
+            last_res_utc = out_utc
             continue
 
-        # Unfunded counterfactual resolution requires full horizon completion + next-bar open
         bar_open = int(decision_epoch) - 60
         entry_t = bar_open + 60
         horizon_end_close = entry_t + horizon_min * 60 + 60
@@ -710,11 +877,13 @@ def _resolve_pending_rows(
         if nxt is None or end_bar is None or nxt[0] <= 0.0:
             continue
         sim = _simulate_path(bars, base_sym, entry_t, float(nxt[0]), horizon_min, stop_pct)
+        out_utc = _iso_utc(horizon_end_close)
+        sim_reason = "COUNTERFACTUAL_STOP" if int(sim["exit_step"]) < horizon_min else "COUNTERFACTUAL_HORIZON"
         resolve(
             ledger_conn,
             str(row["prediction_id"]),
             {
-                "outcome_time_utc": _iso_utc(horizon_end_close),
+                "outcome_time_utc": out_utc,
                 "realized_net": float(sim["net"]),
                 "realized_gross": float(sim["gross"]),
                 "realized_converge": int(sim["converge"]),
@@ -723,66 +892,118 @@ def _resolve_pending_rows(
                 "realized_btc_return": float(sim["btc_hold"]),
                 "resolved_execution_provenance": "UNFUNDED_COUNTERFACTUAL",
                 "resolved_trade_id": None,
+                "resolved_exit_reason": sim_reason,
+                "resolved_fees_usd": None,
+                "resolved_dust_qty": 0.0,
+                "resolved_partial_fill": 0,
             },
         )
         resolved_count += 1
+        last_res_utc = out_utc
 
-    return resolved_count
+    return resolved_count, last_res_utc
+
+
+def _candidate_decision_closes(trading_conn: sqlite3.Connection, moment: float) -> list[float]:
+    """Identify up to ``RECENT_SCAN_BARS`` closed BTC 1m boundaries ``<= moment``."""
+    cutoff = datetime.fromtimestamp(max(0.0, moment - 600.0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    opens: list[int] = []
+    for (ts,) in trading_conn.execute(
+        "SELECT ts FROM feature_ohlcv WHERE symbol='BTC-USDT' AND interval='1m' AND ts>=? ORDER BY ts DESC LIMIT ?",
+        (cutoff, RECENT_SCAN_BARS + 2),
+    ):
+        ep = int(_parse_epoch(ts))
+        if ep > 0 and (ep + 60) <= moment:
+            opens.append(ep)
+    if not opens:
+        return [moment]
+    return [float(op + 60) for op in sorted(set(opens))[-RECENT_SCAN_BARS:]]
+
+
+def write_health_snapshot(
+    health_path: str | Path,
+    payload: dict[str, Any],
+) -> None:
+    target = assert_research_path(Path(health_path))
+    target.parent.mkdir(parents=True, exist_ok=True)
+    tmp = target.with_suffix(".tmp")
+    tmp.write_text(json.dumps(payload, sort_keys=True))
+    tmp.replace(target)
 
 
 def run_collection_cycle(
     *,
     trading_db_path: str | Path,
     ledger_path: str | Path = DEFAULT_PATH,
+    health_path: str | Path | None = DEFAULT_HEALTH_PATH,
     now_ts: float | None = None,
     models: dict[str, FrozenStrategyModels] | None = None,
 ) -> dict[str, Any]:
-    """Execute one non-invasive prospective capture + resolution pass."""
+    """Execute one strictly causal prospective capture + resolution pass."""
     moment = float(now_ts if now_ts is not None else time.time())
-    assert_research_path(Path(ledger_path))
-    if Path(trading_db_path).expanduser().resolve() == Path(ledger_path).expanduser().resolve():
+    ledger_target = assert_research_path(Path(ledger_path))
+    if Path(trading_db_path).expanduser().resolve() == ledger_target:
         raise ValueError("ledger_path must differ from trading_db_path")
 
     active_models = models if models is not None else fit_frozen_models(trading_db_path)
-    day_sigs = evaluate_day_verified_signals(str(trading_db_path), now_ts=moment)
-    scalp_sigs = evaluate_scalp_verified_signals(str(trading_db_path), now_ts=moment)
-    all_sigs = [*day_sigs, *scalp_sigs]
-
     trading_conn = _open_trading_ro(trading_db_path)
-    ledger_conn = ledger_connect(Path(ledger_path))
+    ledger_conn = ledger_connect(ledger_target)
     inserted = duplicate = skipped_expired = 0
+    seen_signals = 0
     try:
-        bars = _load_recent_bars(trading_conn, max(0.0, moment - 7200.0))
+        eval_closes = _candidate_decision_closes(trading_conn, moment)
+        seen_keys: set[tuple[str, str, int]] = set()
+        all_sigs: list[VerifiedAlphaSignal] = []
+        for close_ts in eval_closes:
+            for sig in (
+                *evaluate_day_verified_signals(str(trading_db_path), now_ts=close_ts),
+                *evaluate_scalp_verified_signals(str(trading_db_path), now_ts=close_ts),
+            ):
+                key = (sig.setup, sig.symbol, int(sig.bar_close_ts))
+                if key not in seen_keys:
+                    seen_keys.add(key)
+                    all_sigs.append(sig)
+        seen_signals = len(all_sigs)
+
         for sig in all_sigs:
             strategy = SETUP_TO_STRATEGY.get(sig.setup)
             if strategy is None:
                 continue
             horizon_sec = STRATEGY_HORIZON_MIN[sig.setup] * 60
             decision_ts = float(sig.bar_close_ts)
-            # Never manufacture retrospective prospective rows if horizon has elapsed
             if moment >= (decision_ts + horizon_sec):
                 skipped_expired += 1
                 continue
+            # Strictly load bars closed at or before sig.bar_open_ts (no post-decision bars!)
+            bars_asof = _load_bars(
+                trading_conn,
+                since_epoch=max(0.0, decision_ts - 5400.0),
+                until_epoch=float(sig.bar_open_ts),
+            )
             base_sym = sig.symbol[:-4] if sig.symbol.endswith("USDT") else sig.symbol
-            feats = _extract_feature_dict(bars, base_sym, int(sig.bar_open_ts))
+            feats = _extract_feature_dict(bars_asof, base_sym, int(sig.bar_open_ts))
             if feats is None:
                 continue
             flow_avail, flow_meta = _closed_flow_provenance(trading_conn, decision_ts)
             preds = _predict_signal(active_models, strategy, feats)
             symbol_slash = f"{base_sym}/USDT"
-            ewma_net = _adaptive_ewma_net(trading_conn, sig.engine_id, sig.setup, symbol_slash)
-            prov = _provisional_provenance(trading_conn, sig, moment)
+            ewma_net = _adaptive_ewma_net_asof(trading_conn, sig.engine_id, sig.setup, symbol_slash, decision_ts)
+            prov = _provisional_provenance_asof(trading_conn, str(trading_db_path), sig, decision_ts)
+            timing_cls, ord_sub_utc, ord_fill_utc = _order_timing_near_decision(trading_conn, sig.engine_id, base_sym, decision_ts, moment)
             captured_iso = _iso_utc(moment)
             decision_iso = _iso_utc(decision_ts)
+            capture_latency = max(0.0, moment - decision_ts)
             asof_parts = [
                 f"signal_bar_open={_iso_utc(sig.bar_open_ts)}",
                 f"signal_bar_close={decision_iso}",
                 f"captured_at={captured_iso}",
+                f"capture_latency_s={capture_latency:.3f}",
             ]
             if flow_meta:
                 asof_parts.append(f"btc_flow_open={flow_meta['btc_flow_bar_open_utc']}")
                 asof_parts.append(f"btc_flow_close={flow_meta['btc_flow_bar_close_utc']}")
                 asof_parts.append(f"btc_flow_first_available={flow_meta['btc_flow_first_available_at_utc'] or 'UNVERIFIED'}")
+                asof_parts.append(f"btc_flow_first_finalized={flow_meta['btc_flow_first_finalized_at_utc'] or 'UNFINALIZED'}")
             feature_record = {
                 "setup": sig.setup,
                 "engine_id": sig.engine_id,
@@ -804,6 +1025,10 @@ def run_collection_cycle(
                     "symbol": base_sym,
                     "decision_time_utc": decision_iso,
                     "submitted_at_utc": captured_iso,
+                    "capture_latency_sec": capture_latency,
+                    "capture_timing_class": timing_cls,
+                    "order_submitted_at_utc": ord_sub_utc,
+                    "order_filled_at_utc": ord_fill_utc,
                     "feature_asof_utc": ";".join(asof_parts),
                     "feature_availability": flow_avail,
                     "features_json": json.dumps(feature_record, sort_keys=True, separators=(",", ":")),
@@ -824,17 +1049,33 @@ def run_collection_cycle(
             elif status == "duplicate":
                 duplicate += 1
 
-        resolved = _resolve_pending_rows(trading_conn, ledger_conn, moment)
+        resolved, last_res_utc = _resolve_pending_rows(trading_conn, ledger_conn, moment)
+        now_iso = _iso_utc(moment)
+        record_collector_heartbeat(
+            ledger_conn,
+            {
+                "last_run_at_utc": now_iso,
+                "last_success_at_utc": now_iso,
+                "last_resolution_at_utc": last_res_utc,
+                "last_status": "OK",
+                "consecutive_failures": 0,
+                "failure_inc": 0,
+                "last_error": None,
+            },
+        )
+        hb_row = ledger_conn.execute("SELECT * FROM collector_heartbeat WHERE id=1").fetchone()
         totals = ledger_conn.execute(
             "SELECT COUNT(*), SUM(CASE WHEN outcome_status='PENDING' THEN 1 ELSE 0 END), SUM(CASE WHEN outcome_status='RESOLVED' THEN 1 ELSE 0 END) FROM research_predictions"
         ).fetchone()
+        integrity_ok = ledger_conn.execute("PRAGMA quick_check").fetchone()[0] == "ok"
     finally:
         trading_conn.close()
         ledger_conn.close()
 
-    return {
+    summary = {
+        "status": "OK",
         "captured_at_utc": _iso_utc(moment),
-        "signals_seen": len(all_sigs),
+        "signals_seen": seen_signals,
         "inserted": inserted,
         "duplicate": duplicate,
         "skipped_expired": skipped_expired,
@@ -842,10 +1083,21 @@ def run_collection_cycle(
         "ledger_total": int(totals[0] or 0),
         "ledger_pending": int(totals[1] or 0),
         "ledger_resolved": int(totals[2] or 0),
+        "db_integrity_ok": bool(integrity_ok),
+        "db_size_bytes": ledger_target.stat().st_size if ledger_target.exists() else 0,
+        "last_success_at_utc": hb_row["last_success_at_utc"] if hb_row else _iso_utc(moment),
+        "last_resolution_at_utc": hb_row["last_resolution_at_utc"] if hb_row else None,
+        "consecutive_failures": int(hb_row["consecutive_failures"] or 0) if hb_row else 0,
+        "total_runs": int(hb_row["total_runs"] or 0) if hb_row else 1,
+        "total_failures": int(hb_row["total_failures"] or 0) if hb_row else 0,
     }
+    if health_path is not None:
+        write_health_snapshot(health_path, summary)
+    return summary
 
 
 __all__ = [
+    "DEFAULT_HEALTH_PATH",
     "DEFAULT_WEIGHTS_PATH",
     "FEATURES",
     "FREEZE_EPOCH",
@@ -853,4 +1105,5 @@ __all__ = [
     "fit_frozen_models",
     "load_or_fit_frozen_models",
     "run_collection_cycle",
+    "write_health_snapshot",
 ]

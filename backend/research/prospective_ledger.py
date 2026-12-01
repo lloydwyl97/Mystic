@@ -56,6 +56,10 @@ _PREDICTION_FIELDS = (
     "original_decision_id",
     "model_digest",
     "features_json",
+    "capture_latency_sec",
+    "capture_timing_class",
+    "order_submitted_at_utc",
+    "order_filled_at_utc",
     "predicted_net",
     "p_converge",
     "p_reversal",
@@ -80,9 +84,17 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("original_decision_id", "TEXT"),
     ("model_digest", "TEXT"),
     ("features_json", "TEXT"),
+    ("capture_latency_sec", "REAL"),
+    ("capture_timing_class", "TEXT"),
+    ("order_submitted_at_utc", "TEXT"),
+    ("order_filled_at_utc", "TEXT"),
     ("adaptive_ewma_net", "REAL"),
     ("resolved_execution_provenance", "TEXT"),
     ("resolved_trade_id", "TEXT"),
+    ("resolved_exit_reason", "TEXT"),
+    ("resolved_fees_usd", "REAL"),
+    ("resolved_dust_qty", "REAL"),
+    ("resolved_partial_fill", "INTEGER"),
     ("realized_btc_return", "REAL"),
 )
 
@@ -107,12 +119,31 @@ def prediction_id(model_version: str, strategy: str, symbol: str, decision_time_
     return hashlib.sha256(raw).hexdigest()[:32]
 
 
-def feature_availability(first_available_at: str | None, observed: bool) -> str:
-    """Label provenance without inventing a first-write time."""
+def feature_availability(
+    first_available_at: str | None,
+    observed: bool,
+    *,
+    first_finalized_at: str | None = None,
+    decision_time_utc: str | None = None,
+    last_revised_at: str | None = None,
+) -> str:
+    """Classify order-flow / external feature availability without inventing timestamps."""
     if not observed:
         return "ABSENT"
+    if first_finalized_at and decision_time_utc:
+        fin_dt = _parse_utc(first_finalized_at)
+        dec_dt = _parse_utc(decision_time_utc)
+        if fin_dt <= dec_dt:
+            if last_revised_at and _parse_utc(last_revised_at) > dec_dt:
+                return "FINALIZED_REVISED_AFTER_DECISION"
+            return "VERIFIED_FINALIZED_BEFORE_DECISION"
+        if first_available_at and _parse_utc(first_available_at) <= dec_dt:
+            return "PARTIAL_ONLY_AT_DECISION_FINALIZED_LATER"
+        return "FINALIZED_AFTER_DECISION"
     if first_available_at is None:
         return "HISTORICAL_FIRST_AVAILABILITY_UNVERIFIED"
+    if decision_time_utc and _parse_utc(first_available_at) > _parse_utc(decision_time_utc):
+        return "AVAILABLE_AFTER_DECISION"
     return "VERIFIED_FIRST_AVAILABILITY"
 
 
@@ -132,10 +163,14 @@ def connect(path: Path | None = None) -> sqlite3.Connection:
     existing = {row[1] for row in conn.execute("PRAGMA table_info(research_predictions)")}
     for col, col_type in _MIGRATION_COLUMNS:
         if col not in existing:
-            conn.execute(f"ALTER TABLE research_predictions ADD COLUMN {col} {col_type}")
+            conn.execute(f"ALTER TABLE research_predictions ADD COLUMN {col} {col_def(col_type)}")
     conn.executescript(_TRIGGER_SQL)
     conn.commit()
     return conn
+
+
+def col_def(raw: str) -> str:
+    return raw
 
 
 def _serialize_features(raw: Any) -> str:
@@ -166,9 +201,9 @@ def submit(conn: sqlite3.Connection, row: dict[str, Any]) -> str:
         raise LedgerError(f"missing {missing}")
     if row["model_version"] != MODEL_VERSION:
         raise LedgerError("model version is not the frozen research model")
-    _parse_utc(str(row["decision_time_utc"]))
+    dec_dt = _parse_utc(str(row["decision_time_utc"]))
     submitted_at = str(row.get("submitted_at_utc") or _utcnow())
-    _parse_utc(submitted_at)
+    sub_dt = _parse_utc(submitted_at)
     pid = prediction_id(row["model_version"], row["strategy"], row["symbol"], row["decision_time_utc"])
     existing = conn.execute("SELECT 1 FROM research_predictions WHERE prediction_id=?", (pid,)).fetchone()
     if existing is not None:
@@ -176,16 +211,20 @@ def submit(conn: sqlite3.Connection, row: dict[str, Any]) -> str:
     features_payload = _serialize_features(row.get("features_json"))
     digest = str(row.get("model_digest") or MODEL_DIGEST)
     decision_id = str(row.get("original_decision_id") or pid)
+    latency_sec = float(row["capture_latency_sec"]) if row.get("capture_latency_sec") is not None else max(0.0, (sub_dt - dec_dt).total_seconds())
+    timing_class = str(row.get("capture_timing_class") or "GENUINE_PRE_EXECUTION_FORECAST")
     conn.execute(
         """
         INSERT INTO research_predictions (
             prediction_id, original_decision_id, population, model_version, model_digest,
             strategy, symbol, decision_time_utc, submitted_at_utc,
+            capture_latency_sec, capture_timing_class,
+            order_submitted_at_utc, order_filled_at_utc,
             feature_asof_utc, feature_availability, features_json,
             predicted_net, p_converge, p_reversal, p_persist, p_positive_net,
             predicted_gross, predicted_mae, fixed_forecast, adaptive_ewma_net,
             outcome_status, execution_provenance, authority
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
         (
             pid,
@@ -197,6 +236,10 @@ def submit(conn: sqlite3.Connection, row: dict[str, Any]) -> str:
             row["symbol"],
             row["decision_time_utc"],
             submitted_at,
+            latency_sec,
+            timing_class,
+            row.get("order_submitted_at_utc"),
+            row.get("order_filled_at_utc"),
             row["feature_asof_utc"],
             row["feature_availability"],
             features_payload,
@@ -231,7 +274,7 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
     if _parse_utc(str(outcome_time)) < _parse_utc(str(row["decision_time_utc"])):
         raise LedgerError("outcome time is before the decision")
     before = conn.execute(
-        "SELECT predicted_net, p_converge, p_reversal, fixed_forecast, features_json, model_digest FROM research_predictions WHERE prediction_id=?",
+        "SELECT predicted_net, p_converge, p_reversal, fixed_forecast, features_json, model_digest, capture_timing_class FROM research_predictions WHERE prediction_id=?",
         (prediction_key,),
     ).fetchone()
     resolved_prov = str(outcome.get("resolved_execution_provenance") or row["execution_provenance"])
@@ -247,7 +290,11 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
             realized_mae=?,
             realized_btc_return=?,
             resolved_execution_provenance=?,
-            resolved_trade_id=?
+            resolved_trade_id=?,
+            resolved_exit_reason=?,
+            resolved_fees_usd=?,
+            resolved_dust_qty=?,
+            resolved_partial_fill=?
         WHERE prediction_id=? AND outcome_status='PENDING'
         """,
         (
@@ -260,17 +307,53 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
             outcome.get("realized_btc_return"),
             resolved_prov,
             outcome.get("resolved_trade_id"),
+            outcome.get("resolved_exit_reason"),
+            outcome.get("resolved_fees_usd"),
+            outcome.get("resolved_dust_qty"),
+            outcome.get("resolved_partial_fill"),
             prediction_key,
         ),
     )
     conn.commit()
     after = conn.execute(
-        "SELECT predicted_net, p_converge, p_reversal, fixed_forecast, features_json, model_digest, outcome_status FROM research_predictions WHERE prediction_id=?",
+        "SELECT predicted_net, p_converge, p_reversal, fixed_forecast, features_json, model_digest, capture_timing_class, outcome_status FROM research_predictions WHERE prediction_id=?",
         (prediction_key,),
     ).fetchone()
-    if tuple(before) != tuple(after)[:6]:
+    if tuple(before) != tuple(after)[:7]:
         raise LedgerError("prediction changed during resolution")
     return "resolved"
+
+
+def record_collector_heartbeat(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
+    """Persist collector liveness, error counts, and last resolution timestamps."""
+    conn.execute(
+        """
+        INSERT INTO collector_heartbeat (
+            id, last_run_at_utc, last_success_at_utc, last_resolution_at_utc,
+            last_status, consecutive_failures, total_runs, total_failures, last_error
+        ) VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?)
+        ON CONFLICT(id) DO UPDATE SET
+            last_run_at_utc=excluded.last_run_at_utc,
+            last_success_at_utc=COALESCE(excluded.last_success_at_utc, collector_heartbeat.last_success_at_utc),
+            last_resolution_at_utc=COALESCE(excluded.last_resolution_at_utc, collector_heartbeat.last_resolution_at_utc),
+            last_status=excluded.last_status,
+            consecutive_failures=excluded.consecutive_failures,
+            total_runs=collector_heartbeat.total_runs + 1,
+            total_failures=collector_heartbeat.total_failures + excluded.total_failures,
+            last_error=excluded.last_error
+        """,
+        (
+            str(state.get("last_run_at_utc") or _utcnow()),
+            state.get("last_success_at_utc"),
+            state.get("last_resolution_at_utc"),
+            str(state.get("last_status") or "OK"),
+            int(state.get("consecutive_failures") or 0),
+            1,
+            int(state.get("failure_inc") or 0),
+            state.get("last_error"),
+        ),
+    )
+    conn.commit()
 
 
 _IMMUTABLE_COLUMNS = (*_PREDICTION_FIELDS, "prediction_id", "submitted_at_utc")
@@ -287,6 +370,10 @@ CREATE TABLE IF NOT EXISTS research_predictions (
     symbol TEXT NOT NULL,
     decision_time_utc TEXT NOT NULL,
     submitted_at_utc TEXT NOT NULL,
+    capture_latency_sec REAL,
+    capture_timing_class TEXT,
+    order_submitted_at_utc TEXT,
+    order_filled_at_utc TEXT,
     feature_asof_utc TEXT NOT NULL,
     feature_availability TEXT NOT NULL,
     features_json TEXT,
@@ -309,9 +396,24 @@ CREATE TABLE IF NOT EXISTS research_predictions (
     realized_btc_return REAL,
     resolved_execution_provenance TEXT,
     resolved_trade_id TEXT,
+    resolved_exit_reason TEXT,
+    resolved_fees_usd REAL,
+    resolved_dust_qty REAL,
+    resolved_partial_fill INTEGER,
     execution_provenance TEXT NOT NULL,
     authority TEXT NOT NULL,
     UNIQUE(model_version, strategy, symbol, decision_time_utc)
+);
+CREATE TABLE IF NOT EXISTS collector_heartbeat (
+    id INTEGER PRIMARY KEY CHECK (id = 1),
+    last_run_at_utc TEXT NOT NULL,
+    last_success_at_utc TEXT,
+    last_resolution_at_utc TEXT,
+    last_status TEXT NOT NULL,
+    consecutive_failures INTEGER NOT NULL DEFAULT 0,
+    total_runs INTEGER NOT NULL DEFAULT 0,
+    total_failures INTEGER NOT NULL DEFAULT 0,
+    last_error TEXT
 );
 """
 
@@ -340,6 +442,10 @@ WHEN OLD.outcome_status != 'PENDING'
     OR OLD.realized_btc_return IS NOT NEW.realized_btc_return
     OR OLD.resolved_execution_provenance IS NOT NEW.resolved_execution_provenance
     OR OLD.resolved_trade_id IS NOT NEW.resolved_trade_id
+    OR OLD.resolved_exit_reason IS NOT NEW.resolved_exit_reason
+    OR OLD.resolved_fees_usd IS NOT NEW.resolved_fees_usd
+    OR OLD.resolved_dust_qty IS NOT NEW.resolved_dust_qty
+    OR OLD.resolved_partial_fill IS NOT NEW.resolved_partial_fill
  )
 BEGIN
     SELECT RAISE(ABORT, 'outcome already resolved');
