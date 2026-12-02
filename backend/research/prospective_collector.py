@@ -632,9 +632,16 @@ def _paper_trades_live_clause(conn: sqlite3.Connection) -> str:
     return ""
 
 
+def _ensure_ts_udf(conn: sqlite3.Connection) -> None:
+    try:
+        conn.create_function("mystic_ts_epoch", 1, _parse_epoch, deterministic=True)
+    except sqlite3.Error:
+        pass
+
+
 def _open_engine_positions_asof(conn: sqlite3.Connection, engine_id: str, decision_ts: float) -> dict[str, float]:
     """Return `{symbol: open_notional_usd}` for `engine_id` strictly at `decision_ts`."""
-    dec_iso = _iso_utc(decision_ts)
+    _ensure_ts_udf(conn)
     live_clause = _paper_trades_live_clause(conn)
     lots: dict[str, list[float]] = {}
     try:
@@ -642,10 +649,12 @@ def _open_engine_positions_asof(conn: sqlite3.Connection, engine_id: str, decisi
             f"""
             SELECT symbol, side, quantity, price
             FROM paper_trades
-            WHERE UPPER(COALESCE(engine_id,''))=? AND timestamp<=?{live_clause}
-            ORDER BY timestamp ASC, id ASC
+            WHERE UPPER(COALESCE(engine_id,''))=?
+              AND mystic_ts_epoch(timestamp) > 0.0
+              AND mystic_ts_epoch(timestamp) <= ?{live_clause}
+            ORDER BY mystic_ts_epoch(timestamp) ASC, rowid ASC
             """,
-            (engine_id.upper(), dec_iso),
+            (engine_id.upper(), float(decision_ts)),
         ).fetchall()
         for r in rows:
             sym = str(r["symbol"])
@@ -667,32 +676,34 @@ def _causal_cooldown_active_asof(
     decision_ts: float,
     cooldown_sec: float,
 ) -> bool:
-    """Strictly causal cooldown check (`timestamp <= decision_ts`, LIVE rows only).
+    """Strictly causal cooldown check (`mystic_ts_epoch(timestamp) <= decision_ts`, LIVE rows only).
 
-    Prevents a live BUY executed 1-5s *after* `decision_ts` (or a `mode='paper'` row)
-    from falsely marking a genuinely eligible decision as `PROSPECTIVE_BLOCKED_COOLDOWN`.
+    Prevents a live BUY executed 1-5s *after* `decision_ts` (or a `mode='paper'` row, or >5 future
+    trades in historical backfills) from distorting eligibility at `decision_ts`.
     """
+    _ensure_ts_udf(conn)
     variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
-    dec_iso = _iso_utc(decision_ts)
     live_clause = _paper_trades_live_clause(conn)
     try:
-        rows = conn.execute(
+        row = conn.execute(
             f"""
-            SELECT timestamp
+            SELECT mystic_ts_epoch(timestamp) AS ts_ep
             FROM paper_trades
-            WHERE UPPER(COALESCE(engine_id,''))=? AND symbol IN (?,?,?) AND timestamp<=?{live_clause}
-            ORDER BY timestamp DESC, id DESC
-            LIMIT 5
+            WHERE UPPER(COALESCE(engine_id,''))=?
+              AND symbol IN (?,?,?)
+              AND mystic_ts_epoch(timestamp) > 0.0
+              AND mystic_ts_epoch(timestamp) <= ?{live_clause}
+            ORDER BY ts_ep DESC, rowid DESC
+            LIMIT 1
             """,
-            (engine_id.upper(), *variants, dec_iso),
-        ).fetchall()
+            (engine_id.upper(), *variants, float(decision_ts)),
+        ).fetchone()
     except sqlite3.Error:
         return False
-    for r in rows:
-        ep = _parse_epoch(r[0])
-        if 0.0 < ep <= decision_ts and (decision_ts - ep) < float(cooldown_sec):
-            return True
-    return False
+    if not row or row[0] is None:
+        return False
+    ep = float(row[0])
+    return 0.0 < ep <= decision_ts and (decision_ts - ep) < float(cooldown_sec)
 
 
 def _provisional_provenance_asof(
@@ -800,11 +811,15 @@ def _order_timing_near_decision(
     base_sym: str,
     decision_ts: float,
     captured_ts: float,
+    *,
+    provenance: str = "PROSPECTIVE_ELIGIBLE_AT_DECISION",
 ) -> tuple[str, str | None, str | None]:
-    """Audit order submission/fill timestamps vs collector capture timestamp."""
+    """Audit order submission/fill timestamps strictly on or after ``decision_ts`` vs collector capture timestamp."""
+    if str(provenance or "").startswith("PROSPECTIVE_BLOCKED_"):
+        return "GENUINE_PRE_EXECUTION_FORECAST", None, None
+    _ensure_ts_udf(conn)
     variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
-    lo_iso = _iso_utc(decision_ts - 2.0)
-    hi_iso = _iso_utc(decision_ts + 180.0)
+    hi_ep = float(decision_ts) + 65.0
     order_sub_iso: str | None = None
     order_fill_iso: str | None = None
     earliest_exec_ts: float | None = None
@@ -816,11 +831,12 @@ def _order_timing_near_decision(
             FROM paper_trades
             WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
-              AND timestamp>=? AND timestamp<=?{live_clause}
-            ORDER BY timestamp ASC
+              AND mystic_ts_epoch(timestamp) >= ?
+              AND mystic_ts_epoch(timestamp) <= ?{live_clause}
+            ORDER BY mystic_ts_epoch(timestamp) ASC, rowid ASC
             LIMIT 1
             """,
-            (engine_id, *variants, lo_iso, hi_iso),
+            (engine_id, *variants, float(decision_ts) - 1e-6, hi_ep),
         ).fetchone()
         if buy is not None:
             tid = str(buy["trade_id"] or "")
@@ -892,12 +908,15 @@ def _match_live_execution(
     base_sym: str,
     decision_epoch: float,
     now_ts: float,
+    *,
+    claimed_trade_ids: set[str] | None = None,
 ) -> tuple[str, dict[str, Any] | None]:
-    """Match actual live execution (partial fills, early stops, horizon exits, fees, dust)."""
+    """Match actual live execution strictly on or after ``decision_epoch`` without double-counting."""
+    _ensure_ts_udf(conn)
     variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
-    lo_iso = _iso_utc(decision_epoch - 5.0)
-    hi_iso = _iso_utc(decision_epoch + 180.0)
+    hi_ep = float(decision_epoch) + 65.0
     live_clause = _paper_trades_live_clause(conn)
+    claimed = claimed_trade_ids or set()
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)")}
         sel_diag = "diagnostics_json" if "diagnostics_json" in cols else "NULL AS diagnostics_json"
@@ -908,19 +927,31 @@ def _match_live_execution(
             FROM paper_trades
             WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
-              AND timestamp>=? AND timestamp<=?{live_clause}
-            ORDER BY timestamp ASC
-            LIMIT 1
+              AND mystic_ts_epoch(timestamp) >= ?
+              AND mystic_ts_epoch(timestamp) <= ?{live_clause}
+            ORDER BY mystic_ts_epoch(timestamp) ASC, rowid ASC
+            LIMIT 10
             """,
-            (engine_id, *variants, lo_iso, hi_iso),
+            (engine_id, *variants, float(decision_epoch) - 1e-6, hi_ep),
         ).fetchall()
     except sqlite3.Error:
         return "NONE", None
-    if not buys:
+    buy = None
+    buy_tid = ""
+    buy_ts = 0.0
+    for cand in buys:
+        c_tid = str(cand["trade_id"] or "")
+        c_ts = _parse_epoch(cand["timestamp"])
+        if c_ts < (decision_epoch - 1e-6):
+            continue
+        if c_tid and c_tid in claimed:
+            continue
+        buy = cand
+        buy_tid = c_tid
+        buy_ts = c_ts
+        break
+    if buy is None:
         return "NONE", None
-    buy = buys[0]
-    buy_tid = str(buy["trade_id"] or "")
-    buy_ts = _parse_epoch(buy["timestamp"])
     buy_px = float(buy["price"] or 0.0)
     buy_qty = float(buy["quantity"] or 0.0)
     buy_fee = float(buy["fees_paid"] or 0.0)
@@ -960,11 +991,14 @@ def _match_live_execution(
             (engine_id, *variants, str(buy["timestamp"])),
         ).fetchall()
     if not sells:
-        return "OPEN_LIVE_POSITION", None
+        return "OPEN_LIVE_POSITION", {"buy_trade_id": buy_tid}
     sell = sells[0]
+    sell_tid = str(sell["trade_id"] or "")
+    if sell_tid and sell_tid in claimed:
+        return "NONE", None
     sell_ts = _parse_epoch(sell["timestamp"])
     if sell_ts <= 0.0 or sell_ts > now_ts:
-        return "OPEN_LIVE_POSITION", None
+        return "OPEN_LIVE_POSITION", {"buy_trade_id": buy_tid}
     sell_px = float(sell["price"] or 0.0)
     sell_qty = float(sell["quantity"] or 0.0)
     sell_fee = float(sell["fees_paid"] or 0.0)
@@ -1002,7 +1036,9 @@ def _match_live_execution(
             "dust_qty": float(dust_qty),
             "partial_fill": int(partial_flag),
             "exit_reason": str(sell["exit_reason"] or "LIVE_SELL"),
-            "trade_id": str(sell["trade_id"] or buy["trade_id"] or ""),
+            "trade_id": str(sell_tid or buy_tid or ""),
+            "buy_trade_id": buy_tid,
+            "sell_trade_id": sell_tid,
             "outcome_time_utc": _iso_utc(sell_ts),
         },
     )
@@ -1016,6 +1052,9 @@ def _resolve_pending_rows(
     pending = ledger_conn.execute("SELECT * FROM research_predictions WHERE outcome_status='PENDING' ORDER BY decision_time_utc ASC").fetchall()
     if not pending:
         return 0, None
+    claimed_trade_ids: set[str] = {
+        str(r[0]) for r in ledger_conn.execute("SELECT resolved_trade_id FROM research_predictions WHERE resolved_trade_id IS NOT NULL AND resolved_trade_id != ''").fetchall() if r[0]
+    }
     earliest_decision = min(_parse_epoch(r["decision_time_utc"]) for r in pending)
     bars = _load_bars(trading_conn, since_epoch=max(0.0, earliest_decision - 3600.0), until_epoch=now_ts)
     btc = bars.get("BTC", {})
@@ -1027,12 +1066,28 @@ def _resolve_pending_rows(
         base_sym = str(row["symbol"]).replace("/USDT", "").replace("-USDT", "").replace("USDT", "")
         decision_epoch = _parse_epoch(row["decision_time_utc"])
         engine_id, horizon_min, stop_pct = _strategy_to_engine_and_horizon(strategy)
-        live_state, live_info = _match_live_execution(trading_conn, engine_id, base_sym, decision_epoch, now_ts)
+        prov_at_dec = str(row["execution_provenance"] or "")
+        if prov_at_dec.startswith("PROSPECTIVE_BLOCKED_"):
+            live_state, live_info = "NONE", None
+        else:
+            live_state, live_info = _match_live_execution(
+                trading_conn,
+                engine_id,
+                base_sym,
+                decision_epoch,
+                now_ts,
+                claimed_trade_ids=claimed_trade_ids,
+            )
         if live_state == "OPEN_LIVE_POSITION":
+            if live_info and live_info.get("buy_trade_id"):
+                claimed_trade_ids.add(str(live_info["buy_trade_id"]))
             continue
 
         book = bars.get(base_sym, {})
         if live_state == "CLOSED_LIVE_TRADE" and live_info is not None:
+            for cid in (live_info.get("trade_id"), live_info.get("buy_trade_id"), live_info.get("sell_trade_id")):
+                if cid:
+                    claimed_trade_ids.add(str(cid))
             buy_ts = float(live_info["buy_ts"])
             sell_ts = float(live_info["sell_ts"])
             entry_min = int(buy_ts // 60) * 60
@@ -1074,20 +1129,21 @@ def _resolve_pending_rows(
             mfe_timing_src = "UNAVAILABLE"
 
             # Check exact live excursion & timing provenance recorded by portfolio_engine at close
-            tlo_tid = str(live_info.get("trade_id") or "")
-            if tlo_tid:
+            cand_tids = [t for t in (str(live_info.get("buy_trade_id") or ""), str(live_info.get("trade_id") or "")) if t]
+            if cand_tids:
                 try:
                     tlo_cols = {r[1] for r in trading_conn.execute("PRAGMA table_info(trade_learning_outcomes)")}
                     if {"indicators_while_holding_json", "extra_json"}.issubset(tlo_cols):
+                        ph = ",".join("?" for _ in cand_tids)
                         tlo_row = trading_conn.execute(
-                            """
+                            f"""
                             SELECT indicators_while_holding_json, extra_json
                             FROM trade_learning_outcomes
                             WHERE json_valid(COALESCE(extra_json,''))=1
-                              AND json_extract(extra_json, '$.trade_id')=?
+                              AND json_extract(extra_json, '$.trade_id') IN ({ph})
                             ORDER BY id DESC LIMIT 1
                             """,
-                            (tlo_tid,),
+                            tuple(cand_tids),
                         ).fetchone()
                         if tlo_row is not None:
                             iwh_d = json.loads(tlo_row[0] or "{}") if tlo_row[0] else {}
@@ -1216,13 +1272,22 @@ def _candidate_decision_closes(
     scan_bars: int = RECENT_SCAN_BARS,
 ) -> list[float]:
     """Identify up to ``scan_bars`` closed BTC 1m boundaries ``<= moment``."""
+    _ensure_ts_udf(trading_conn)
     n_bars = max(1, int(scan_bars))
     lookback = max(600.0, float(n_bars + 4) * 60.0)
-    cutoff = datetime.fromtimestamp(max(0.0, moment - lookback), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    lo_ep = max(0.0, float(moment) - lookback)
+    hi_open_ep = float(moment) - 60.0
     opens: list[int] = []
     for (ts,) in trading_conn.execute(
-        "SELECT ts FROM feature_ohlcv WHERE symbol='BTC-USDT' AND interval='1m' AND ts>=? ORDER BY ts DESC LIMIT ?",
-        (cutoff, n_bars + 2),
+        """
+        SELECT ts FROM feature_ohlcv
+        WHERE symbol='BTC-USDT' AND interval='1m'
+          AND mystic_ts_epoch(ts) >= ?
+          AND mystic_ts_epoch(ts) <= ?
+        ORDER BY mystic_ts_epoch(ts) DESC
+        LIMIT ?
+        """,
+        (lo_ep, hi_open_ep, n_bars + 2),
     ):
         ep = int(_parse_epoch(ts))
         if ep > 0 and (ep + 60) <= moment:
@@ -1303,7 +1368,14 @@ def run_collection_cycle(
             symbol_slash = f"{base_sym}/USDT"
             ewma_net = _adaptive_ewma_net_asof(trading_conn, sig.engine_id, sig.setup, symbol_slash, decision_ts)
             prov = _provisional_provenance_asof(trading_conn, str(trading_db_path), sig, decision_ts)
-            timing_cls, ord_sub_utc, ord_fill_utc = _order_timing_near_decision(trading_conn, sig.engine_id, base_sym, decision_ts, moment)
+            timing_cls, ord_sub_utc, ord_fill_utc = _order_timing_near_decision(
+                trading_conn,
+                sig.engine_id,
+                base_sym,
+                decision_ts,
+                moment,
+                provenance=prov,
+            )
             captured_iso = _iso_utc(moment)
             decision_iso = _iso_utc(decision_ts)
             capture_latency = max(0.0, moment - decision_ts)

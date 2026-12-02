@@ -971,75 +971,86 @@ def _apply_resolved_v2_on_conn(
     if has_pending is None:
         return 0
 
-    # Acquire the write lock up front (`BEGIN IMMEDIATE`) when not already inside a caller's
-    # write transaction so SQLite WAL honors `busy_timeout` instead of failing mid-savepoint
-    # with `SQLITE_BUSY_SNAPSHOT` (`database is locked`) after a concurrent writer commits.
-    if not conn.in_transaction:
-        conn.commit()
-        conn.execute("BEGIN IMMEDIATE")
-
+    owns_txn = not conn.in_transaction
     all_rows = _fetch_episode_rows(conn)
     plan = plan_causal_v2_episodes(all_rows, cutoff=cutoff)
 
-    pending_rows = [r for r in all_rows if int(r["entry_policy_v2_learned"] or 0) == 0 and int(r["id"] or 0) in plan]
+    pending_rows = [r for r in all_rows if int(r["entry_policy_v2_learned"] or 0) == 0 and int(r["id"] or 0) in plan and bool(plan[int(r["id"] or 0)].get("mark_learned"))]
+    if not pending_rows:
+        if owns_txn:
+            conn.commit()  # release any deferred read snapshot without acquiring a write lock
+        return 0
+
     pending_rows.sort(key=lambda r: (float(r["label_available_at"]), int(r["id"] or 0)))
 
+    # Acquire the write lock (`BEGIN IMMEDIATE`) only after read/planning confirms actionable
+    # work and when not already inside a caller's transaction, minimizing lock duration.
+    if owns_txn:
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+
     applied = 0
-    for row in pending_rows:
-        rid = int(row["id"] or 0)
-        item = plan[rid]
-        if not item.get("mark_learned"):
-            continue
-        conn.execute("SAVEPOINT mystic_entry_policy_v2")
-        try:
-            if item.get("fold"):
-                folded = record_entry_policy_observation(
-                    db_path,
-                    symbol=str(row["symbol"]),
-                    setup=str(row["setup"]),
-                    regime=str(row["regime"]),
-                    value=float(item["target"]),
-                    specific_weight=float(item["specific_weight"]),
-                    engine_weight=float(item["engine_weight"]),
-                    version=ENTRY_POLICY_VALUE_V2,
-                    now=float(item["label_available_at"]),
-                    conn=conn,
+    try:
+        for row in pending_rows:
+            rid = int(row["id"] or 0)
+            item = plan[rid]
+            conn.execute("SAVEPOINT mystic_entry_policy_v2")
+            try:
+                if item.get("fold"):
+                    folded = record_entry_policy_observation(
+                        db_path,
+                        symbol=str(row["symbol"]),
+                        setup=str(row["setup"]),
+                        regime=str(row["regime"]),
+                        value=float(item["target"]),
+                        specific_weight=float(item["specific_weight"]),
+                        engine_weight=float(item["engine_weight"]),
+                        version=ENTRY_POLICY_VALUE_V2,
+                        now=float(item["label_available_at"]),
+                        conn=conn,
+                    )
+                    if not folded:
+                        conn.execute("ROLLBACK TO mystic_entry_policy_v2")
+                        conn.execute("RELEASE mystic_entry_policy_v2")
+                        continue
+                marked = conn.execute(
+                    """
+                    UPDATE policy_episodes
+                    SET entry_policy_v2_learned=1,
+                        entry_policy_v2_target=?,
+                        entry_policy_v2_target_type=?,
+                        entry_policy_v2_specific_weight=?,
+                        entry_policy_v2_engine_weight=?,
+                        entry_policy_v2_overlap_group=?
+                    WHERE id=? AND COALESCE(entry_policy_v2_learned, 0)=0
+                    """,
+                    (
+                        item["target"],
+                        item["target_type"],
+                        float(item["specific_weight"]),
+                        float(item["engine_weight"]),
+                        str(item["overlap_group"]),
+                        rid,
+                    ),
                 )
-                if not folded:
+                if marked.rowcount != 1:
                     conn.execute("ROLLBACK TO mystic_entry_policy_v2")
                     conn.execute("RELEASE mystic_entry_policy_v2")
                     continue
-            marked = conn.execute(
-                """
-                UPDATE policy_episodes
-                SET entry_policy_v2_learned=1,
-                    entry_policy_v2_target=?,
-                    entry_policy_v2_target_type=?,
-                    entry_policy_v2_specific_weight=?,
-                    entry_policy_v2_engine_weight=?,
-                    entry_policy_v2_overlap_group=?
-                WHERE id=? AND COALESCE(entry_policy_v2_learned, 0)=0
-                """,
-                (
-                    item["target"],
-                    item["target_type"],
-                    float(item["specific_weight"]),
-                    float(item["engine_weight"]),
-                    str(item["overlap_group"]),
-                    rid,
-                ),
-            )
-            if marked.rowcount != 1:
+                conn.execute("RELEASE mystic_entry_policy_v2")
+                if item.get("fold"):
+                    applied += 1
+            except Exception:
                 conn.execute("ROLLBACK TO mystic_entry_policy_v2")
                 conn.execute("RELEASE mystic_entry_policy_v2")
-                continue
-            conn.execute("RELEASE mystic_entry_policy_v2")
-            if item.get("fold"):
-                applied += 1
-        except Exception:
-            conn.execute("ROLLBACK TO mystic_entry_policy_v2")
-            conn.execute("RELEASE mystic_entry_policy_v2")
-            logger.warning("ENTRY_POLICY_V2_LABEL_FAILED id=%s", row["id"], exc_info=True)
+                logger.warning("ENTRY_POLICY_V2_LABEL_FAILED id=%s", row["id"], exc_info=True)
+    except Exception:
+        if owns_txn and conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
+        raise
     return applied
 
 
@@ -1064,9 +1075,15 @@ def apply_resolved_entry_policy_labels(
         if "policy_episodes" not in tables:
             return 0
         applied = _apply_resolved_v2_on_conn(conn, db_path, moment=moment, available_before=available_before)
-        conn.commit()
+        if conn.in_transaction:
+            conn.commit()
         _invalidate()
     except sqlite3.Error:
+        if conn.in_transaction:
+            try:
+                conn.rollback()
+            except sqlite3.Error:
+                pass
         logger.warning("ENTRY_POLICY_APPLY_FAILED", exc_info=True)
         return 0
     finally:

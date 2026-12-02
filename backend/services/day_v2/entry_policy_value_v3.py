@@ -1741,106 +1741,114 @@ def apply_resolved_entry_policy_v3_labels(
                                 elif st_f["sim_net"] is not None and st_f["sim_exit_ts"] is not None and st_f["sim_exit_ts"] <= cutoff:
                                     pretactical_outcomes[rid_f] = ("RESOLVED", float(st_f["sim_net"]), float(st_f["sim_exit_ts"]))
 
+        # Precompute pure-CPU feature vectors BEFORE acquiring `BEGIN IMMEDIATE` so the
+        # SQLite write lock is held strictly during fast row inserts/updates and submodel writes.
+        prepared_rows: list[dict[str, Any]] = []
+        for r in pending_rows:
+            rid = int(r["id"])
+            p = plan[rid]
+            sym = _norm_symbol(str(r["symbol"] or ""))
+            stp_full = str(r["setup"] or "").strip().upper()
+            bstp = base_setup_name(stp_full)
+            reg = str(r["regime"] or "").strip().lower()
+            pop = classify_population(stp_full)
+            dreg, vreg = extract_directional_regime(reg)
+            dec_t = float(r["decided_at"])
+            avail_t = float(p["label_available_at"])
+            bar_b = int(dec_t // 900.0) * 900
+            cid = f"{sym}:{bar_b}:{pop}"
+
+            is_real = p.get("target_type") == LABEL_REAL_FUNDED_EXECUTION
+            n_sib = max(1, len(sym_bar_pop_setups[(sym, bar_b, pop)]))
+            w_fit = 1.0 if is_real else (float(p["specific_weight"]) / float(n_sib))
+            target_val = _finite_float(p.get("target"))
+
+            snap_raw, ep_spread, _ep_ask, _ep_fee = snap_by_id.get(rid, ("{}", None, None, None))
+            pt_out = pretactical_outcomes.get(rid)
+            if pt_out is not None:
+                if pt_out[0] == "UNRESOLVED_AT_CUTOFF":
+                    continue
+                target_val = pt_out[1]
+                avail_t = max(avail_t, pt_out[2])
+
+            f_json: str | None = None
+            m_json: str | None = None
+            will_fold = bool(p.get("fold")) and w_fit > 0.0 and target_val is not None
+            if will_fold:
+                try:
+                    snap_obj = json.loads(snap_raw)
+                except json.JSONDecodeError:
+                    snap_obj = {}
+                sf = snap_obj.get("features") if isinstance(snap_obj, dict) else {}
+                if ep_spread is None and isinstance(snap_obj, dict):
+                    ep_spread = _finite_float(snap_obj.get("spread"))
+                _xc, mc, named = extract_v3_continuous_features(
+                    sf if isinstance(sf, Mapping) else {},
+                    symbol=sym,
+                    decided_at=dec_t,
+                    entry_spread=ep_spread,
+                    ohlcv_index=ohlcv_idx,
+                    include_session_from_decided_at=True,
+                )
+                f_json = json.dumps(
+                    {k: (named[k] if named[k] is not None else 0.0) for k in V3_CONTINUOUS_FEATURE_NAMES},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+                m_json = json.dumps(
+                    {k: bool(mc[i]) for i, k in enumerate(V3_CONTINUOUS_FEATURE_NAMES)},
+                    sort_keys=True,
+                    separators=(",", ":"),
+                )
+            else:
+                w_fit = 0.0
+
+            prepared_rows.append(
+                {
+                    "rid": rid,
+                    "p": p,
+                    "sym": sym,
+                    "stp_full": stp_full,
+                    "bstp": bstp,
+                    "reg": reg,
+                    "pop": pop,
+                    "dreg": dreg,
+                    "vreg": vreg,
+                    "dec_t": dec_t,
+                    "avail_t": avail_t,
+                    "bar_b": bar_b,
+                    "cid": cid,
+                    "w_fit": w_fit,
+                    "target_val": target_val,
+                    "will_fold": will_fold,
+                    "f_json": f_json,
+                    "m_json": m_json,
+                }
+            )
+
+        owns_txn = not conn.in_transaction
+        if not prepared_rows:
+            if owns_txn:
+                conn.commit()
+            return 0
+
         touched_cells: set[tuple[str, str]] = set()
         applied = 0
         # End any deferred read snapshot and acquire a fresh write lock (`BEGIN IMMEDIATE`)
         # so SQLite WAL waits up to `timeout=30.0` instead of failing with `SQLITE_BUSY_SNAPSHOT`.
-        if not conn.in_transaction:
+        if owns_txn:
             conn.commit()
             conn.execute("BEGIN IMMEDIATE")
         conn.execute("SAVEPOINT mystic_entry_policy_v3")
         try:
-            for r in pending_rows:
-                rid = int(r["id"])
-                p = plan[rid]
-                sym = _norm_symbol(str(r["symbol"] or ""))
-                stp_full = str(r["setup"] or "").strip().upper()
-                bstp = base_setup_name(stp_full)
-                reg = str(r["regime"] or "").strip().lower()
-                pop = classify_population(stp_full)
-                dreg, vreg = extract_directional_regime(reg)
-                dec_t = float(r["decided_at"])
-                avail_t = float(p["label_available_at"])
-                bar_b = int(dec_t // 900.0) * 900
-                cid = f"{sym}:{bar_b}:{pop}"
-
-                is_real = p.get("target_type") == LABEL_REAL_FUNDED_EXECUTION
-                n_sib = max(1, len(sym_bar_pop_setups[(sym, bar_b, pop)]))
-                w_fit = 1.0 if is_real else (float(p["specific_weight"]) / float(n_sib))
-                target_val = _finite_float(p.get("target"))
-
-                snap_raw, ep_spread, _ep_ask, _ep_fee = snap_by_id.get(rid, ("{}", None, None, None))
-                pt_out = pretactical_outcomes.get(rid)
-                if pt_out is not None:
-                    if pt_out[0] == "UNRESOLVED_AT_CUTOFF":
-                        continue
-                    target_val = pt_out[1]
-                    avail_t = max(avail_t, pt_out[2])
-
-                if p.get("fold") and w_fit > 0.0 and target_val is not None:
-                    try:
-                        snap_obj = json.loads(snap_raw)
-                    except json.JSONDecodeError:
-                        snap_obj = {}
-                    sf = snap_obj.get("features") if isinstance(snap_obj, dict) else {}
-                    if ep_spread is None and isinstance(snap_obj, dict):
-                        ep_spread = _finite_float(snap_obj.get("spread"))
-                    _xc, mc, named = extract_v3_continuous_features(
-                        sf if isinstance(sf, Mapping) else {},
-                        symbol=sym,
-                        decided_at=dec_t,
-                        entry_spread=ep_spread,
-                        ohlcv_index=ohlcv_idx,
-                        include_session_from_decided_at=True,
-                    )
-                    f_json = json.dumps(
-                        {k: (named[k] if named[k] is not None else 0.0) for k in V3_CONTINUOUS_FEATURE_NAMES},
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    m_json = json.dumps(
-                        {k: bool(mc[i]) for i, k in enumerate(V3_CONTINUOUS_FEATURE_NAMES)},
-                        sort_keys=True,
-                        separators=(",", ":"),
-                    )
-                    conn.execute(
-                        """
-                        INSERT OR REPLACE INTO entry_policy_v3_observations (
-                            obs_id, episode_id, engine_id, economic_version, symbol, setup, base_setup,
-                            regime, population, directional_regime, vol_regime, decided_at, label_available_at,
-                            bar_bucket, cluster_id, cluster_capped, raw_weight, sample_weight, target,
-                            target_type, feature_version, features_json, observed_mask_json, created_at
-                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
-                        """,
-                        (
-                            f"ep:{rid}",
-                            rid,
-                            DAY_ENGINE,
-                            ENTRY_POLICY_VALUE_V3,
-                            sym,
-                            stp_full,
-                            bstp,
-                            reg,
-                            pop,
-                            dreg,
-                            vreg,
-                            dec_t,
-                            avail_t,
-                            bar_b,
-                            cid,
-                            float(p["specific_weight"]),
-                            float(w_fit),
-                            float(target_val),
-                            str(p["target_type"]),
-                            ENTRY_POLICY_V3_FEATURE_VERSION,
-                            f_json,
-                            m_json,
-                            _stamp(avail_t),
-                        ),
-                    )
-                    touched_cells.add((pop, dreg))
-                else:
-                    w_fit = 0.0
+            for item in prepared_rows:
+                rid = item["rid"]
+                p = item["p"]
+                w_fit = item["w_fit"]
+                target_val = item["target_val"]
+                pop = item["pop"]
+                dreg = item["dreg"]
+                cid = item["cid"]
 
                 cur = conn.execute(
                     """
@@ -1864,7 +1872,43 @@ def apply_resolved_entry_policy_v3_labels(
                         rid,
                     ),
                 )
-                if cur.rowcount == 1 and p.get("fold") and w_fit > 0.0:
+                if cur.rowcount == 1 and item["will_fold"] and target_val is not None:
+                    conn.execute(
+                        """
+                        INSERT OR REPLACE INTO entry_policy_v3_observations (
+                            obs_id, episode_id, engine_id, economic_version, symbol, setup, base_setup,
+                            regime, population, directional_regime, vol_regime, decided_at, label_available_at,
+                            bar_bucket, cluster_id, cluster_capped, raw_weight, sample_weight, target,
+                            target_type, feature_version, features_json, observed_mask_json, created_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        (
+                            f"ep:{rid}",
+                            rid,
+                            DAY_ENGINE,
+                            ENTRY_POLICY_VALUE_V3,
+                            item["sym"],
+                            item["stp_full"],
+                            item["bstp"],
+                            item["reg"],
+                            pop,
+                            dreg,
+                            item["vreg"],
+                            item["dec_t"],
+                            item["avail_t"],
+                            item["bar_b"],
+                            cid,
+                            float(p["specific_weight"]),
+                            float(w_fit),
+                            float(target_val),
+                            str(p["target_type"]),
+                            ENTRY_POLICY_V3_FEATURE_VERSION,
+                            item["f_json"],
+                            item["m_json"],
+                            _stamp(item["avail_t"]),
+                        ),
+                    )
+                    touched_cells.add((pop, dreg))
                     applied += 1
 
             # Persist updated submodels & digests for every touched (population, directional_regime)
@@ -1890,10 +1934,19 @@ def apply_resolved_entry_policy_v3_labels(
                 _persist_submodel(conn, sub)
 
             conn.execute("RELEASE mystic_entry_policy_v3")
-            conn.commit()
+            if owns_txn:
+                conn.commit()
         except Exception:
-            conn.execute("ROLLBACK TO mystic_entry_policy_v3")
-            conn.execute("RELEASE mystic_entry_policy_v3")
+            try:
+                conn.execute("ROLLBACK TO mystic_entry_policy_v3")
+                conn.execute("RELEASE mystic_entry_policy_v3")
+            except sqlite3.Error:
+                pass
+            if owns_txn and conn.in_transaction:
+                try:
+                    conn.rollback()
+                except sqlite3.Error:
+                    pass
             raise
     finally:
         conn.close()

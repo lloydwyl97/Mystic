@@ -588,7 +588,7 @@ def _latest_closed_spot_prices(trading_db_path: str | Path | None, as_of_epoch: 
     return out
 
 
-def record_derivatives_heartbeat(conn: sqlite3.Connection, payload: dict[str, Any]) -> None:
+def record_derivatives_heartbeat(conn: sqlite3.Connection, payload: dict[str, Any], *, commit: bool = True) -> None:
     conn.execute(
         """
         INSERT INTO hyperliquid_heartbeat (
@@ -613,7 +613,8 @@ def record_derivatives_heartbeat(conn: sqlite3.Connection, payload: dict[str, An
             payload.get("last_error"),
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def write_derivatives_health(path: Path, payload: dict[str, Any]) -> None:
@@ -624,11 +625,11 @@ def write_derivatives_health(path: Path, payload: dict[str, Any]) -> None:
     tmp.replace(target)
 
 
-def _sync_recent_funding(conn: sqlite3.Connection, post_fn: Any, moment: float, avail_iso: str) -> int:
-    """Sync the past 3 hours of settled funding with `provenance='LIVE_COLLECTOR'`."""
+def _fetch_recent_funding_batches(post_fn: Any, moment: float, avail_iso: str) -> list[tuple[str, int, str, float, float, str, str]]:
+    """Fetch the past 3 hours of settled funding over HTTP BEFORE acquiring SQLite write locks."""
     start_ms = int((moment - 3 * 3600.0) * 1000)
     end_ms = int(moment * 1000)
-    inserted = 0
+    all_rows: list[tuple[str, int, str, float, float, str, str]] = []
     for coin in COINS:
         try:
             rows = post_fn({"type": "fundingHistory", "coin": coin, "startTime": start_ms, "endTime": end_ms})
@@ -636,7 +637,6 @@ def _sync_recent_funding(conn: sqlite3.Connection, post_fn: Any, moment: float, 
             continue
         if not isinstance(rows, list):
             continue
-        batch = []
         for item in rows:
             if not isinstance(item, dict):
                 continue
@@ -646,18 +646,27 @@ def _sync_recent_funding(conn: sqlite3.Connection, post_fn: Any, moment: float, 
             if t_ms <= 0 or t_ms > end_ms or f_rate is None or prem is None:
                 continue
             ts_iso = datetime.fromtimestamp(t_ms / 1000.0, tz=timezone.utc).isoformat()
-            batch.append((coin, t_ms, ts_iso, f_rate, prem, avail_iso, "LIVE_COLLECTOR"))
-        if batch:
-            cur = conn.executemany(
-                """
-                INSERT OR IGNORE INTO hyperliquid_funding_history
-                (coin, time_ms, ts_utc, funding_rate, premium, ingested_at_utc, provenance)
-                VALUES (?, ?, ?, ?, ?, ?, ?)
-                """,
-                batch,
-            )
-            inserted += max(0, cur.rowcount)
-    return inserted
+            all_rows.append((coin, t_ms, ts_iso, f_rate, prem, avail_iso, "LIVE_COLLECTOR"))
+    return all_rows
+
+
+def _insert_recent_funding_batches(conn: sqlite3.Connection, batch: list[tuple[str, int, str, float, float, str, str]]) -> int:
+    if not batch:
+        return 0
+    cur = conn.executemany(
+        """
+        INSERT OR IGNORE INTO hyperliquid_funding_history
+        (coin, time_ms, ts_utc, funding_rate, premium, ingested_at_utc, provenance)
+        VALUES (?, ?, ?, ?, ?, ?, ?)
+        """,
+        batch,
+    )
+    return max(0, cur.rowcount)
+
+
+def _sync_recent_funding(conn: sqlite3.Connection, post_fn: Any, moment: float, avail_iso: str) -> int:
+    """Sync the past 3 hours of settled funding with `provenance='LIVE_COLLECTOR'`."""
+    return _insert_recent_funding_batches(conn, _fetch_recent_funding_batches(post_fn, moment, avail_iso))
 
 
 def collect_live_snapshot(
@@ -692,6 +701,8 @@ def collect_live_snapshot(
             continue
         coin_books[coin] = post_fn({"type": "l2Book", "coin": coin})
         coin_trades[coin] = post_fn({"type": "recentTrades", "coin": coin})
+
+    funding_batches = _fetch_recent_funding_batches(post_fn, moment, avail_iso) if sync_recent_funding else []
 
     db_file = Path(derivatives_db_path)
     written = 0
@@ -852,9 +863,8 @@ def collect_live_snapshot(
                 )
                 written += 1
 
-            if sync_recent_funding:
-                funding_synced = _sync_recent_funding(conn, post_fn, moment, avail_iso)
-            conn.commit()
+            if sync_recent_funding and funding_batches:
+                funding_synced = _insert_recent_funding_batches(conn, funding_batches)
 
             record_derivatives_heartbeat(
                 conn,
@@ -866,7 +876,9 @@ def collect_live_snapshot(
                     "failure_inc": 0,
                     "last_error": None,
                 },
+                commit=False,
             )
+            conn.commit()
             total_snaps = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_snapshots").fetchone()[0])
             total_seen_trades = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_seen_trades").fetchone()[0])
             total_fund = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_funding_history").fetchone()[0])

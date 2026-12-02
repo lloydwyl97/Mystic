@@ -344,9 +344,17 @@ def is_symbol_on_verified_cooldown(
     *,
     now_ts: float | None = None,
     cooldown_sec: float = VERIFIED_SIGNAL_COOLDOWN_SEC,
+    mode: str | None = None,
 ) -> bool:
-    """True when ``engine_id`` traded ``symbol`` within ``cooldown_sec`` (restart-safe)."""
+    """True when ``engine_id`` traded ``symbol`` within ``cooldown_sec`` at ``now_ts`` (restart-safe).
+
+    Applies the exact numeric UTC epoch upper bound ``mystic_ts_epoch(timestamp) <= moment``
+    *before* ``ORDER BY ... DESC LIMIT 1`` so future trades never conceal an earlier trade
+    whose cooldown was active at a historical ``now_ts``, regardless of ISO/epoch string format.
+    """
     moment = float(now_ts if now_ts is not None else time.time())
+    if float(cooldown_sec) <= 0.0:
+        return False
     variants = _symbol_variants(symbol)
     placeholders = ",".join("?" for _ in variants)
     try:
@@ -354,31 +362,36 @@ def is_symbol_on_verified_cooldown(
     except sqlite3.Error:
         return False
     try:
+        conn.create_function("mystic_ts_epoch", 1, _parse_ts_epoch, deterministic=True)
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(paper_trades)")}
         mode_clause = ""
-        if "mode" in cols and str(os.getenv("TRADING_MODE", "") or "").strip().lower() == "live":
-            mode_clause = " AND UPPER(COALESCE(NULLIF(TRIM(mode), ''), 'LIVE')) = 'LIVE'"
-        rows = conn.execute(
+        eff_mode = str(mode if mode is not None else (os.getenv("TRADING_MODE", "") or "")).strip().lower()
+        if "mode" in cols:
+            if eff_mode == "live":
+                mode_clause = " AND UPPER(COALESCE(NULLIF(TRIM(mode), ''), 'LIVE')) = 'LIVE'"
+            elif eff_mode == "paper":
+                mode_clause = " AND UPPER(COALESCE(NULLIF(TRIM(mode), ''), 'PAPER')) = 'PAPER'"
+        row = conn.execute(
             f"""
-            SELECT timestamp
+            SELECT mystic_ts_epoch(timestamp) AS ts_ep
             FROM paper_trades
-            WHERE UPPER(COALESCE(engine_id, '')) = ? AND symbol IN ({placeholders}){mode_clause}
-            ORDER BY timestamp DESC, rowid DESC
-            LIMIT 20
+            WHERE UPPER(COALESCE(engine_id, '')) = ?
+              AND symbol IN ({placeholders}){mode_clause}
+              AND mystic_ts_epoch(timestamp) > 0.0
+              AND mystic_ts_epoch(timestamp) <= ?
+            ORDER BY ts_ep DESC, rowid DESC
+            LIMIT 1
             """,
-            (str(engine_id or "").upper(), *variants),
-        ).fetchall()
+            (str(engine_id or "").upper(), *variants, moment),
+        ).fetchone()
     except sqlite3.Error:
         return False
     finally:
         conn.close()
-    for row in rows:
-        if not row or not row[0]:
-            continue
-        last_ts = _parse_ts_epoch(row[0])
-        if last_ts > 0.0 and 0.0 <= (moment - last_ts) < float(cooldown_sec):
-            return True
-    return False
+    if not row or row[0] is None:
+        return False
+    last_ts = float(row[0])
+    return last_ts > 0.0 and 0.0 <= (moment - last_ts) < float(cooldown_sec)
 
 
 def verified_alpha_only_enabled() -> bool:

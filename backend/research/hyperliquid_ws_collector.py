@@ -150,6 +150,7 @@ CREATE TABLE IF NOT EXISTS hyperliquid_ws_bars_1m (
     first_partial_available_at_utc TEXT,
     first_finalized_available_at_utc TEXT,
     first_finalized_snapshot_json TEXT,
+    revision_history_json TEXT NOT NULL DEFAULT '[]',
     finalized_revision_count INTEGER NOT NULL DEFAULT 0,
     last_revised_at_utc TEXT,
     updated_at_utc TEXT NOT NULL,
@@ -247,6 +248,9 @@ def connect_ws_research_db(path: Path | str = DEFAULT_DERIVATIVES_DB) -> sqlite3
     conn = connect_derivatives_db(target)
     conn.execute("PRAGMA busy_timeout=15000")
     conn.executescript(_WS_SCHEMA_SQL)
+    existing_cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(hyperliquid_ws_bars_1m)").fetchall()}
+    if "revision_history_json" not in existing_cols:
+        conn.execute("ALTER TABLE hyperliquid_ws_bars_1m ADD COLUMN revision_history_json TEXT NOT NULL DEFAULT '[]'")
     conn.commit()
     if target.exists():
         _WS_SCHEMA_READY_PATHS.add((str(target), target.stat().st_ino))
@@ -358,6 +362,7 @@ class BarAccumulator:
     first_partial_available_at_utc: str | None = None
     first_finalized_available_at_utc: str | None = None
     first_finalized_snapshot_json: str | None = None
+    revision_history_json: str = "[]"
     finalized_revision_count: int = 0
     last_revised_at_utc: str | None = None
     duplicate_obs_count: int = 0
@@ -592,6 +597,7 @@ class HyperliquidWsAggregator:
                             first_partial_available_at_utc=brow["first_partial_available_at_utc"],
                             first_finalized_available_at_utc=brow["first_finalized_available_at_utc"],
                             first_finalized_snapshot_json=brow["first_finalized_snapshot_json"],
+                            revision_history_json=str(dict(brow).get("revision_history_json") or "[]"),
                             finalized_revision_count=int(brow["finalized_revision_count"] or 0),
                             last_revised_at_utc=brow["last_revised_at_utc"],
                             duplicate_obs_count=int(brow["duplicate_obs_count"] or 0),
@@ -644,6 +650,7 @@ class HyperliquidWsAggregator:
                 acc.first_partial_available_at_utc = brow["first_partial_available_at_utc"]
                 acc.first_finalized_available_at_utc = brow["first_finalized_available_at_utc"]
                 acc.first_finalized_snapshot_json = brow["first_finalized_snapshot_json"]
+                acc.revision_history_json = str(dict(brow).get("revision_history_json") or "[]")
                 acc.finalized_revision_count = int(brow["finalized_revision_count"] or 0)
                 acc.last_revised_at_utc = brow["last_revised_at_utc"]
                 acc.duplicate_obs_count = int(brow["duplicate_obs_count"] or 0)
@@ -883,7 +890,8 @@ class HyperliquidWsAggregator:
         if not storage_ok:
             self.storage_guard_tripped = True
             self.last_error = storage_err
-            self._pending_seen_inserts.clear()
+            if len(self._pending_seen_inserts) > MAX_LRU_SEEN_PER_COIN:
+                del self._pending_seen_inserts[:-MAX_LRU_SEEN_PER_COIN]
             payload = {
                 "status": "STORAGE_GUARD_PAUSED",
                 "captured_at_utc": now_iso,
@@ -900,6 +908,8 @@ class HyperliquidWsAggregator:
         self.storage_guard_tripped = False
         bars_upserted = 0
         seen_flushed = 0
+        staged_prune_floors: dict[str, int] = {}
+        staged_bar_commits: list[tuple[tuple[str, int], str | None, str | None, str | None, str, int, str | None]] = []
 
         with _exclusive_db_collect_lock(self.db_path):
             conn = connect_ws_research_db(self.db_path)
@@ -916,13 +926,12 @@ class HyperliquidWsAggregator:
                         self._pending_seen_inserts,
                     )
                     seen_flushed = len(self._pending_seen_inserts)
-                    self._pending_seen_inserts.clear()
 
                 for coin in COINS:
                     max_ms = self._max_event_ms.get(coin)
                     if max_ms is not None:
                         new_floor = max(self._prune_floor_ms.get(coin, 0), 0, max_ms - SEEN_TRADE_RETENTION_MS)
-                        self._prune_floor_ms[coin] = new_floor
+                        staged_prune_floors[coin] = new_floor
                         if new_floor > 0:
                             conn.execute(
                                 "DELETE FROM hyperliquid_ws_seen_trades WHERE coin=? AND time_ms < ?",
@@ -993,14 +1002,38 @@ class HyperliquidWsAggregator:
                             b_lt1k_c = b_1k10k_c = b_10k100k_c = b_ge100k_c = 0
                             b_lt1k_n = b_1k10k_n = b_10k100k_n = b_ge100k_n = 0.0
 
-                    if acc.first_partial_available_at_utc is None:
-                        acc.first_partial_available_at_utc = now_iso
+                    next_first_partial = acc.first_partial_available_at_utc or now_iso
+                    next_first_fin_utc = acc.first_finalized_available_at_utc
+                    next_first_fin_snap = acc.first_finalized_snapshot_json
+                    next_rev_hist_json = acc.revision_history_json or "[]"
+                    next_rev_cnt = acc.finalized_revision_count
+                    next_last_rev_utc = acc.last_revised_at_utc
+
+                    snap_obj = {
+                        "aggr_buy_ntl": buy_ntl,
+                        "aggr_sell_ntl": sell_ntl,
+                        "trade_count": t_cnt,
+                        "buy_trade_count": b_cnt,
+                        "sell_trade_count": s_cnt,
+                        "net_aggr_flow_ntl": net_flow,
+                        "trade_flow_imbalance": imb,
+                        "flow_acceleration_ntl": accel_1m,
+                        "flow_accel_vs_5m_mean_ntl": accel_5m,
+                        "p50_trade_ntl": p50_ntl,
+                        "p90_trade_ntl": p90_ntl,
+                        "max_trade_ntl": max_ntl,
+                        "whale_ntl_share": whale_share,
+                        "source_coverage": coverage,
+                        "connected_sec": round(conn_sec, 3),
+                        "connection_uptime_ratio": round(uptime_ratio, 6),
+                    }
 
                     prev_row = conn.execute(
                         """
                         SELECT trade_count, aggr_buy_ntl, aggr_sell_ntl,
                                first_partial_available_at_utc, first_finalized_available_at_utc,
-                               first_finalized_snapshot_json, finalized_revision_count, last_revised_at_utc
+                               first_finalized_snapshot_json, revision_history_json,
+                               finalized_revision_count, last_revised_at_utc
                         FROM hyperliquid_ws_bars_1m
                         WHERE coin=? AND bar_open_epoch=?
                         """,
@@ -1008,48 +1041,43 @@ class HyperliquidWsAggregator:
                     ).fetchone()
 
                     if prev_row is not None and prev_row["first_partial_available_at_utc"]:
-                        acc.first_partial_available_at_utc = str(prev_row["first_partial_available_at_utc"])
+                        next_first_partial = str(prev_row["first_partial_available_at_utc"])
 
                     was_already_finalized = prev_row is not None and prev_row["first_finalized_available_at_utc"] is not None
                     if was_already_finalized:
-                        acc.first_finalized_available_at_utc = str(prev_row["first_finalized_available_at_utc"])
-                        acc.first_finalized_snapshot_json = prev_row["first_finalized_snapshot_json"]
+                        next_first_fin_utc = str(prev_row["first_finalized_available_at_utc"])
+                        next_first_fin_snap = prev_row["first_finalized_snapshot_json"]
                         prev_rev_cnt = int(prev_row["finalized_revision_count"] or 0)
+                        prev_hist_raw = str(prev_row["revision_history_json"] or "[]")
                         changed_after_finalize = (
                             prev_row["trade_count"] != t_cnt
                             or abs(float(prev_row["aggr_buy_ntl"] or 0.0) - float(buy_ntl or 0.0)) > 1e-9
                             or abs(float(prev_row["aggr_sell_ntl"] or 0.0) - float(sell_ntl or 0.0)) > 1e-9
                         )
                         if changed_after_finalize:
-                            acc.finalized_revision_count = prev_rev_cnt + 1
-                            acc.last_revised_at_utc = now_iso
+                            next_rev_cnt = prev_rev_cnt + 1
+                            next_last_rev_utc = now_iso
+                            try:
+                                hist_list = json.loads(prev_hist_raw)
+                                if not isinstance(hist_list, list):
+                                    hist_list = []
+                            except json.JSONDecodeError:
+                                hist_list = []
+                            hist_list.append(
+                                {
+                                    "revision_num": next_rev_cnt,
+                                    "available_at_utc": now_iso,
+                                    "snapshot": snap_obj,
+                                }
+                            )
+                            next_rev_hist_json = json.dumps(hist_list, sort_keys=True, separators=(",", ":"))
                         else:
-                            acc.finalized_revision_count = prev_rev_cnt
-                            acc.last_revised_at_utc = prev_row["last_revised_at_utc"]
+                            next_rev_cnt = prev_rev_cnt
+                            next_last_rev_utc = prev_row["last_revised_at_utc"]
+                            next_rev_hist_json = prev_hist_raw
                     elif is_finalized_window:
-                        acc.first_finalized_available_at_utc = now_iso
-                        acc.first_finalized_snapshot_json = json.dumps(
-                            {
-                                "aggr_buy_ntl": buy_ntl,
-                                "aggr_sell_ntl": sell_ntl,
-                                "trade_count": t_cnt,
-                                "buy_trade_count": b_cnt,
-                                "sell_trade_count": s_cnt,
-                                "net_aggr_flow_ntl": net_flow,
-                                "trade_flow_imbalance": imb,
-                                "flow_acceleration_ntl": accel_1m,
-                                "flow_accel_vs_5m_mean_ntl": accel_5m,
-                                "p50_trade_ntl": p50_ntl,
-                                "p90_trade_ntl": p90_ntl,
-                                "max_trade_ntl": max_ntl,
-                                "whale_ntl_share": whale_share,
-                                "source_coverage": coverage,
-                                "connected_sec": round(conn_sec, 3),
-                                "connection_uptime_ratio": round(uptime_ratio, 6),
-                            },
-                            sort_keys=True,
-                            separators=(",", ":"),
-                        )
+                        next_first_fin_utc = now_iso
+                        next_first_fin_snap = json.dumps(snap_obj, sort_keys=True, separators=(",", ":"))
 
                     mean_lat = (acc.sum_ingest_latency_ms / acc.trade_count) if acc.trade_count > 0 else None
                     first_obs_iso = _iso_utc(acc.first_observed_epoch) if acc.first_observed_epoch is not None else None
@@ -1070,7 +1098,7 @@ class HyperliquidWsAggregator:
                             min_event_time_ms, max_event_time_ms,
                             first_observed_at_utc, last_observed_at_utc, mean_ingest_latency_ms, max_ingest_latency_ms,
                             first_partial_available_at_utc, first_finalized_available_at_utc, first_finalized_snapshot_json,
-                            finalized_revision_count, last_revised_at_utc, updated_at_utc,
+                            revision_history_json, finalized_revision_count, last_revised_at_utc, updated_at_utc,
                             source_coverage, completeness_proven,
                             connected_sec, connection_uptime_ratio, reconnect_gap_count,
                             duplicate_obs_count, late_trade_count, queue_overflow_drops
@@ -1084,7 +1112,7 @@ class HyperliquidWsAggregator:
                             ?, ?,
                             ?, ?, ?, ?,
                             ?, ?, ?,
-                            ?, ?, ?,
+                            ?, ?, ?, ?,
                             ?, 0,
                             ?, ?, ?,
                             ?, ?, ?
@@ -1123,6 +1151,7 @@ class HyperliquidWsAggregator:
                             first_partial_available_at_utc=COALESCE(hyperliquid_ws_bars_1m.first_partial_available_at_utc, excluded.first_partial_available_at_utc),
                             first_finalized_available_at_utc=COALESCE(hyperliquid_ws_bars_1m.first_finalized_available_at_utc, excluded.first_finalized_available_at_utc),
                             first_finalized_snapshot_json=COALESCE(hyperliquid_ws_bars_1m.first_finalized_snapshot_json, excluded.first_finalized_snapshot_json),
+                            revision_history_json=excluded.revision_history_json,
                             finalized_revision_count=excluded.finalized_revision_count,
                             last_revised_at_utc=excluded.last_revised_at_utc,
                             updated_at_utc=excluded.updated_at_utc,
@@ -1171,11 +1200,12 @@ class HyperliquidWsAggregator:
                             last_obs_iso,
                             mean_lat,
                             acc.max_ingest_latency_ms,
-                            acc.first_partial_available_at_utc,
-                            acc.first_finalized_available_at_utc,
-                            acc.first_finalized_snapshot_json,
-                            acc.finalized_revision_count,
-                            acc.last_revised_at_utc,
+                            next_first_partial,
+                            next_first_fin_utc,
+                            next_first_fin_snap,
+                            next_rev_hist_json,
+                            next_rev_cnt,
+                            next_last_rev_utc,
                             now_iso,
                             coverage,
                             round(conn_sec, 3),
@@ -1186,13 +1216,18 @@ class HyperliquidWsAggregator:
                             acc.queue_overflow_drops,
                         ),
                     )
-                    acc.dirty = False
+                    staged_bar_commits.append(
+                        (
+                            key,
+                            next_first_partial,
+                            next_first_fin_utc,
+                            next_first_fin_snap,
+                            next_rev_hist_json,
+                            next_rev_cnt,
+                            next_last_rev_utc,
+                        )
+                    )
                     bars_upserted += 1
-
-                # Evict old finalized accumulators from RAM so memory stays strictly O(1)
-                evict_before = cur_open_bar - MAX_ACTIVE_BARS_PER_COIN * BAR_SEC
-                for k_ev in [k for k, v in self._bars.items() if k[1] < evict_before and v.first_finalized_available_at_utc is not None and not v.dirty]:
-                    self._bars.pop(k_ev, None)
 
                 rss_val = current_rss_mb()
                 db_sz_now = self.db_path.stat().st_size if self.db_path.exists() else db_size
@@ -1246,6 +1281,29 @@ class HyperliquidWsAggregator:
                     ),
                 )
                 conn.commit()
+
+                # Commit in-memory pending buffers & bar dirty/revision state STRICTLY AFTER `conn.commit()`
+                # so any SQLite rollback preserves pending seen trades and dirty accumulators intact.
+                if seen_flushed:
+                    self._pending_seen_inserts.clear()
+                for coin, pf in staged_prune_floors.items():
+                    self._prune_floor_ms[coin] = pf
+                for b_key, fp_u, ff_u, ff_snap, r_hist, r_cnt, lr_u in staged_bar_commits:
+                    b_acc = self._bars.get(b_key)
+                    if b_acc is not None:
+                        b_acc.first_partial_available_at_utc = fp_u
+                        b_acc.first_finalized_available_at_utc = ff_u
+                        b_acc.first_finalized_snapshot_json = ff_snap
+                        b_acc.revision_history_json = r_hist
+                        b_acc.finalized_revision_count = r_cnt
+                        b_acc.last_revised_at_utc = lr_u
+                        b_acc.dirty = False
+
+                # Evict old finalized accumulators from RAM so memory stays strictly O(1)
+                evict_before = cur_open_bar - MAX_ACTIVE_BARS_PER_COIN * BAR_SEC
+                for k_ev in [k for k, v in self._bars.items() if k[1] < evict_before and v.first_finalized_available_at_utc is not None and not v.dirty]:
+                    self._bars.pop(k_ev, None)
+
                 total_bars = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_ws_bars_1m").fetchone()[0])
                 fin_bars = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_ws_bars_1m WHERE first_finalized_available_at_utc IS NOT NULL").fetchone()[0])
                 ws_seen_cnt = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_ws_seen_trades").fetchone()[0])
@@ -1469,23 +1527,104 @@ async def run_ws_collector(
     return final_summary
 
 
+def _select_causal_bar_version(
+    r_dict: dict[str, Any],
+    *,
+    dec_ep: float,
+) -> tuple[dict[str, Any], str, int, bool] | None:
+    """Select the exact finalized or revised snapshot available at `dec_ep`.
+
+    Returns `(merged_view_dict, version_kind, revision_num, guarded_post_decision_revision)` or None
+    if a post-decision revision occurred on a legacy row without any stored pre-revision snapshot.
+    Distinguishes:
+      - `FIRST_FINALIZED` (`revision_num = 0`)
+      - `INTERMEDIATE_REVISION` (`1 <= revision_num < finalized_revision_count`)
+      - `LATEST_REVISION` (`revision_num == finalized_revision_count >= 1`)
+    """
+    rev_count = int(r_dict.get("finalized_revision_count") or 0)
+    last_rev = r_dict.get("last_revised_at_utc")
+    rev_ep = _parse_iso_epoch(last_rev)
+    snap0_raw = r_dict.get("first_finalized_snapshot_json")
+
+    if rev_count <= 0 and (rev_ep is None or rev_ep <= dec_ep + 1e-9):
+        return r_dict, "FIRST_FINALIZED", 0, False
+
+    raw_hist = r_dict.get("revision_history_json")
+    hist_list: list[Any] = []
+    if raw_hist:
+        try:
+            parsed = json.loads(str(raw_hist))
+            if isinstance(parsed, list):
+                hist_list = parsed
+        except json.JSONDecodeError:
+            hist_list = []
+
+    if hist_list:
+        best_rev = 0
+        best_snap: dict[str, Any] | None = None
+        future_rev_seen = False
+        for item in hist_list:
+            if not isinstance(item, dict):
+                continue
+            av_ep = _parse_iso_epoch(item.get("available_at_utc"))
+            rnum = int(item.get("revision_num") or 0)
+            snap = item.get("snapshot")
+            if av_ep is None or not isinstance(snap, dict):
+                continue
+            if av_ep <= dec_ep + 1e-9:
+                if rnum >= best_rev:
+                    best_rev = rnum
+                    best_snap = snap
+            else:
+                future_rev_seen = True
+
+        if best_rev == 0 or best_snap is None:
+            if not snap0_raw:
+                return None
+            return {**r_dict, **json.loads(str(snap0_raw))}, "FIRST_FINALIZED", 0, True
+
+        effective_total = max(rev_count, max((int(it.get("revision_num") or 0) for it in hist_list if isinstance(it, dict)), default=rev_count))
+        if best_rev >= effective_total and not future_rev_seen:
+            return {**r_dict, **best_snap}, "LATEST_REVISION", best_rev, False
+        return {**r_dict, **best_snap}, "INTERMEDIATE_REVISION", best_rev, True
+
+    # Legacy fallback when `revision_history_json` is empty
+    if rev_ep is not None and rev_ep > dec_ep + 1e-9:
+        if not snap0_raw:
+            return None
+        return {**r_dict, **json.loads(str(snap0_raw))}, "FIRST_FINALIZED", 0, True
+    return r_dict, ("LATEST_REVISION" if rev_count > 0 else "FIRST_FINALIZED"), rev_count, False
+
+
 def combine_deduplicated_trade_flow(
     *,
     derivatives_db_path: Path | str = DEFAULT_DERIVATIVES_DB,
     coin: str,
     start_ms: int,
     end_ms: int,
+    as_of_epoch: float | None = None,
+    require_aligned_intervals: bool = False,
 ) -> dict[str, Any]:
     """Compare and combine continuous WS trades + sampled 5m REST trades WITHOUT double-counting.
 
-    Every trade is keyed by Hyperliquid's official composite identity
-    `(coin, time_ms, tid, trade_sig)`. Any trade seen in both `hyperliquid_ws_seen_trades`
-    and `hyperliquid_seen_trades` is counted strictly ONCE in combined metrics.
+    Uses identical half-open event-time windows `[start_ms, end_ms)` across both tables,
+    enforces causal observation availability (`<= as_of_epoch`) when provided, verifies
+    WS and REST observation-interval alignment (`intervals_aligned`, `union_coverage_status`),
+    and deduplicates by composite identity `(coin, time_ms, tid, trade_sig)`.
     """
+    s_ms = int(start_ms)
+    e_ms = int(end_ms)
+    if e_ms <= s_ms:
+        raise ValueError(f"end_ms ({e_ms}) must be strictly greater than start_ms ({s_ms})")
+
     p = assert_research_path(Path(derivatives_db_path))
-    if not p.exists():
-        return {"available": False, "coin": coin.upper()}
     coin_up = coin.upper()
+    if not p.exists():
+        return {"available": False, "coin": coin_up}
+
+    cutoff_ep = float(as_of_epoch) if as_of_epoch is not None else None
+    cutoff_ms = round(cutoff_ep * 1000.0) if cutoff_ep is not None else None
+
     conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
     conn.row_factory = sqlite3.Row
     try:
@@ -1493,35 +1632,107 @@ def combine_deduplicated_trade_flow(
         ws_map: dict[tuple[str, int, int, str], tuple[float, str]] = {}
         rest_map: dict[tuple[str, int, int, str], tuple[float | None, str | None]] = {}
 
-        if "hyperliquid_ws_seen_trades" in tables:
-            for r in conn.execute(
+        ws_prune_floor_ms = 0
+        if "hyperliquid_ws_state" in tables:
+            st = conn.execute("SELECT prune_floor_time_ms FROM hyperliquid_ws_state WHERE coin=?", (coin_up,)).fetchone()
+            if st is not None and st[0] is not None:
+                ws_prune_floor_ms = int(st[0])
+        ws_within_retention = s_ms >= ws_prune_floor_ms
+
+        start_bar = (s_ms // 1000 // BAR_SEC) * BAR_SEC
+        end_bar_excl = ((e_ms - 1) // 1000 // BAR_SEC + 1) * BAR_SEC
+        expected_bars = max(1, (end_bar_excl - start_bar) // BAR_SEC)
+        ws_observed_bars = 0
+        if "hyperliquid_ws_bars_1m" in tables:
+            for br in conn.execute(
                 """
-                SELECT coin, time_ms, tid, trade_sig, notional_usd, side_code
+                SELECT first_partial_available_at_utc, connected_sec, source_coverage
+                FROM hyperliquid_ws_bars_1m
+                WHERE coin=? AND bar_open_epoch >= ? AND bar_open_epoch < ?
+                """,
+                (coin_up, start_bar, end_bar_excl),
+            ):
+                fp_ep = _parse_iso_epoch(br["first_partial_available_at_utc"])
+                if str(br["source_coverage"] or "") != "DISCONNECTED_MISSING" and float(br["connected_sec"] or 0.0) > 0.0 and (cutoff_ep is None or (fp_ep is not None and fp_ep <= cutoff_ep + 1e-9)):
+                    ws_observed_bars += 1
+
+        if "hyperliquid_ws_seen_trades" in tables:
+            ws_cols = {r[1] for r in conn.execute("PRAGMA table_info(hyperliquid_ws_seen_trades)")}
+            sel_obs = "observed_at_ms" if "observed_at_ms" in ws_cols else "NULL AS observed_at_ms"
+            sel_fs = "first_seen_at_utc" if "first_seen_at_utc" in ws_cols else "NULL AS first_seen_at_utc"
+            for r in conn.execute(
+                f"""
+                SELECT coin, time_ms, tid, trade_sig, notional_usd, side_code, {sel_obs}, {sel_fs}
                 FROM hyperliquid_ws_seen_trades
                 WHERE coin=? AND time_ms >= ? AND time_ms < ?
                 """,
-                (coin_up, int(start_ms), int(end_ms)),
+                (coin_up, s_ms, e_ms),
             ):
+                if cutoff_ms is not None:
+                    obs_ms = r[6]
+                    fs_ep = _parse_iso_epoch(r[7])
+                    if (obs_ms is not None and int(obs_ms) > cutoff_ms) or (fs_ep is not None and fs_ep > cutoff_ep + 1e-9):  # type: ignore[operator]
+                        continue
                 ws_map[(str(r[0]), int(r[1]), int(r[2]), str(r[3]))] = (float(r[4]), str(r[5]))
 
         if "hyperliquid_seen_trades" in tables:
             seen_cols = {r[1] for r in conn.execute("PRAGMA table_info(hyperliquid_seen_trades)")}
             sel_ntl = "notional_usd" if "notional_usd" in seen_cols else "NULL AS notional_usd"
             sel_side = "side_code" if "side_code" in seen_cols else "NULL AS side_code"
+            sel_fs_r = "first_seen_at_utc" if "first_seen_at_utc" in seen_cols else "NULL AS first_seen_at_utc"
             for r in conn.execute(
                 f"""
-                SELECT coin, time_ms, tid, trade_sig, {sel_ntl}, {sel_side}
+                SELECT coin, time_ms, tid, trade_sig, {sel_ntl}, {sel_side}, {sel_fs_r}
                 FROM hyperliquid_seen_trades
                 WHERE coin=? AND time_ms >= ? AND time_ms < ?
                 """,
-                (coin_up, int(start_ms), int(end_ms)),
+                (coin_up, s_ms, e_ms),
             ):
+                if cutoff_ep is not None:
+                    fs_ep = _parse_iso_epoch(r[6])
+                    if fs_ep is None or fs_ep > cutoff_ep + 1e-9:
+                        continue
                 rest_map[(str(r[0]), int(r[1]), int(r[2]), str(r[3]))] = (
                     float(r[4]) if r[4] is not None else None,
                     str(r[5]) if r[5] is not None else None,
                 )
     finally:
         conn.close()
+
+    intervals_aligned = bool(ws_within_retention and (ws_observed_bars == expected_bars or (ws_observed_bars == 0 and bool(ws_map) and bool(rest_map))))
+    if not ws_within_retention:
+        union_status = "MISMATCHED_WS_PRUNED_BEFORE_WINDOW_START"
+    elif ws_observed_bars == 0 and not ws_map and not rest_map:
+        union_status = "UNOBSERVED_INTERVAL"
+    elif ws_observed_bars < expected_bars and not (ws_observed_bars == 0 and bool(ws_map)):
+        union_status = "PARTIAL_OR_MISMATCHED_WS_OBSERVATION_INTERVAL"
+    else:
+        union_status = "ALIGNED_EVENT_WINDOW_DEDUPLICATED"
+
+    if (require_aligned_intervals and not intervals_aligned) or union_status == "UNOBSERVED_INTERVAL":
+        return {
+            "available": False,
+            "coin": coin_up,
+            "start_ms": s_ms,
+            "end_ms": e_ms,
+            "as_of_utc": _iso_utc(cutoff_ep) if cutoff_ep is not None else None,
+            "intervals_aligned": False,
+            "union_coverage_status": union_status,
+            "ws_stream": "WS_PUBLIC_TRADES_CONTINUOUS",
+            "rest_stream": "REST_RECENT_TRADES_SAMPLE",
+            "ws_trade_count": None,
+            "rest_trade_count": None,
+            "overlap_trade_count": None,
+            "ws_only_trade_count": None,
+            "rest_only_trade_count": None,
+            "combined_unique_trade_count": None,
+            "naive_sum_would_double_count": None,
+            "unpriced_legacy_rest_only_count": None,
+            "combined_aggr_buy_ntl": None,
+            "combined_aggr_sell_ntl": None,
+            "combined_net_aggr_flow_ntl": None,
+            "combined_trade_flow_imbalance": None,
+        }
 
     ws_keys = set(ws_map.keys())
     rest_keys = set(rest_map.keys())
@@ -1551,8 +1762,11 @@ def combine_deduplicated_trade_flow(
     return {
         "available": True,
         "coin": coin_up,
-        "start_ms": int(start_ms),
-        "end_ms": int(end_ms),
+        "start_ms": s_ms,
+        "end_ms": e_ms,
+        "as_of_utc": _iso_utc(cutoff_ep) if cutoff_ep is not None else None,
+        "intervals_aligned": intervals_aligned,
+        "union_coverage_status": union_status,
         "ws_stream": "WS_PUBLIC_TRADES_CONTINUOUS",
         "rest_stream": "REST_RECENT_TRADES_SAMPLE",
         "ws_trade_count": len(ws_keys),
@@ -1582,9 +1796,9 @@ def causal_ws_flow_asof(
     Causality guarantees:
     - Opens `derivatives_intel.db` strictly read-only (`mode=ro`).
     - Requires `bar_close_epoch <= decision_ts` AND `first_finalized_available_at_utc <= decision_ts`.
-    - If a late trade revised the bar *after* `decision_ts` (`last_revised_at_utc > decision_ts`),
-      restores the immutable `first_finalized_snapshot_json` captured at initial finalization
-      so post-decision late trades never leak into pre-decision features!
+    - Across zero, one, or multiple post-finalization revisions (`revision_history_json`), returns
+      strictly the version (`FIRST_FINALIZED`, `INTERMEDIATE_REVISION`, or `LATEST_REVISION`)
+      whose `available_at_utc <= decision_ts` so future late trades never leak into pre-decision features.
     - Never substitutes `0.0` for `DISCONNECTED_MISSING` bars.
     """
     p = Path(derivatives_db_path).expanduser().resolve()
@@ -1604,7 +1818,8 @@ def causal_ws_flow_asof(
         tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if "hyperliquid_ws_bars_1m" not in tables:
             return {"available": False, "availability": "ABSENT", "source_stream": "WS_PUBLIC_TRADES_CONTINUOUS"}
-        # Prefer the newest 1m bar with observed counts whose finalization timestamp was already `<= decision_ts`
+        ws_cols = {r[1] for r in conn.execute("PRAGMA table_info(hyperliquid_ws_bars_1m)")}
+        sel_rev_hist = "revision_history_json" if "revision_history_json" in ws_cols else "'[]' AS revision_history_json"
         row = conn.execute(
             """
             SELECT * FROM hyperliquid_ws_bars_1m
@@ -1618,7 +1833,6 @@ def causal_ws_flow_asof(
             (coin_up, int(dec_ep), dec_iso),
         ).fetchone()
         if row is None:
-            # Fall back to newest closed bar solely to classify partial/unfinalized availability accurately
             row = conn.execute(
                 """
                 SELECT * FROM hyperliquid_ws_bars_1m
@@ -1628,12 +1842,11 @@ def causal_ws_flow_asof(
                 """,
                 (coin_up, int(dec_ep)),
             ).fetchone()
-        # Also pull up to 5 finalized preceding continuous bars for rolling 5m continuous flow context
         window_rows = conn.execute(
-            """
+            f"""
             SELECT bar_open_epoch, bar_close_epoch, aggr_buy_ntl, aggr_sell_ntl, trade_count,
                    first_finalized_available_at_utc, first_finalized_snapshot_json,
-                   last_revised_at_utc, source_coverage
+                   {sel_rev_hist}, finalized_revision_count, last_revised_at_utc, source_coverage
             FROM hyperliquid_ws_bars_1m
             WHERE coin=? AND bar_close_epoch <= ? AND bar_open_epoch >= ?
             ORDER BY bar_open_epoch ASC
@@ -1684,20 +1897,14 @@ def causal_ws_flow_asof(
             "completeness_proven": False,
         }
 
-    # If a late trade revised the bar AFTER `decision_ts`, restore the exact pre-revision snapshot!
-    rev_ep = _parse_iso_epoch(last_rev)
-    used_pre_revision_snapshot = False
-    view: dict[str, Any] = r_dict
-    if rev_ep is not None and rev_ep > dec_ep:
-        snap_json = r_dict.get("first_finalized_snapshot_json")
-        if not snap_json:
-            return {
-                "available": False,
-                "availability": "FINALIZED_REVISED_AFTER_DECISION_NO_SNAPSHOT",
-                "source_stream": "WS_PUBLIC_TRADES_CONTINUOUS",
-            }
-        view = {**r_dict, **json.loads(snap_json)}
-        used_pre_revision_snapshot = True
+    selected = _select_causal_bar_version(r_dict, dec_ep=dec_ep)
+    if selected is None:
+        return {
+            "available": False,
+            "availability": "FINALIZED_REVISED_AFTER_DECISION_NO_SNAPSHOT",
+            "source_stream": "WS_PUBLIC_TRADES_CONTINUOUS",
+        }
+    view, selected_version_kind, selected_rev_num, used_pre_revision_snapshot = selected
 
     coverage = str(view.get("source_coverage") or "")
     if coverage == "DISCONNECTED_MISSING" or view.get("trade_count") is None:
@@ -1711,23 +1918,26 @@ def causal_ws_flow_asof(
             "bar_close_utc": r_dict["bar_close_utc"],
         }
 
-    # Aggregate strictly finalized causal 5m rolling WS flow
+    # Aggregate strictly finalized causal 5m rolling WS flow across exact as-of versions
     win_buy = 0.0
     win_sell = 0.0
     win_trades = 0
     win_bars_used = 0
     for wr in window_rows:
-        w_fin_ep = _parse_iso_epoch(wr["first_finalized_available_at_utc"])
+        wr_d = dict(wr)
+        w_fin_ep = _parse_iso_epoch(wr_d.get("first_finalized_available_at_utc"))
         if w_fin_ep is None or w_fin_ep > dec_ep:
             continue
-        w_rev_ep = _parse_iso_epoch(wr["last_revised_at_utc"])
-        if w_rev_ep is not None and w_rev_ep > dec_ep:
-            if not wr["first_finalized_snapshot_json"]:
-                continue
-            w_snap = json.loads(wr["first_finalized_snapshot_json"])
-            wb, ws, wt, wcov = w_snap.get("aggr_buy_ntl"), w_snap.get("aggr_sell_ntl"), w_snap.get("trade_count"), w_snap.get("source_coverage")
-        else:
-            wb, ws, wt, wcov = wr["aggr_buy_ntl"], wr["aggr_sell_ntl"], wr["trade_count"], wr["source_coverage"]
+        w_sel = _select_causal_bar_version(wr_d, dec_ep=dec_ep)
+        if w_sel is None:
+            continue
+        w_view, _w_kind, _w_rnum, _w_guarded = w_sel
+        wb, ws, wt, wcov = (
+            w_view.get("aggr_buy_ntl"),
+            w_view.get("aggr_sell_ntl"),
+            w_view.get("trade_count"),
+            w_view.get("source_coverage"),
+        )
         if wb is None or ws is None or wt is None or wcov == "DISCONNECTED_MISSING":
             continue
         win_buy += float(wb)
@@ -1740,6 +1950,9 @@ def causal_ws_flow_asof(
         "available": True,
         "availability": "VERIFIED_FINALIZED_PRE_REVISION_SNAPSHOT" if used_pre_revision_snapshot else "VERIFIED_FINALIZED_BEFORE_DECISION",
         "post_decision_revision_guarded": used_pre_revision_snapshot,
+        "selected_version_kind": selected_version_kind,
+        "selected_revision_num": selected_rev_num,
+        "finalized_revision_count": int(r_dict.get("finalized_revision_count") or 0),
         "source_stream": "WS_PUBLIC_TRADES_CONTINUOUS",
         "source_coverage": coverage,
         "completeness_proven": False,
@@ -1769,16 +1982,25 @@ def causal_ws_flow_asof(
 def plan_retention_archive(
     *,
     derivatives_db_path: Path | str = DEFAULT_DERIVATIVES_DB,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
     now_epoch: float | None = None,
 ) -> dict[str, Any]:
-    """Compute empirical storage usage, annual projections, and bounded retention plan (0 deletions)."""
+    """Compute empirical storage usage (separating 24h dedup vs permanent bars + indexes/WAL/archive) and 0-deletion plan."""
     p = assert_research_path(Path(derivatives_db_path))
+    arch_p = assert_research_path(Path(archive_dir))
     moment = float(now_epoch if now_epoch is not None else time.time())
     hot_cutoff_epoch = int(moment - RETENTION_POLICY_SPEC["ws_bars_1m_hot_window_days"] * 86_400)
     db_bytes = p.stat().st_size if p.exists() else 0
+    wal_path = Path(f"{p}-wal")
+    shm_path = Path(f"{p}-shm")
+    wal_bytes = wal_path.stat().st_size if wal_path.exists() else 0
+    shm_bytes = shm_path.stat().st_size if shm_path.exists() else 0
+    archive_bytes = sum(f.stat().st_size for f in arch_p.rglob("*") if f.is_file()) if arch_p.exists() else 0
+    tmp_bytes = sum(f.stat().st_size for f in p.parent.glob("*.tmp") if f.is_file()) if p.parent.exists() else 0
     disk_free = shutil.disk_usage(p.parent if p.parent.exists() else Path("/")).free
 
     ws_bars = rest_snaps = ws_seen = rest_seen = fund_rows = eligible_archive_ws_bars = 0
+    dbstat_by_name: dict[str, int] = {}
     if p.exists():
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
         try:
@@ -1799,24 +2021,60 @@ def plan_retention_archive(
                 rest_seen = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_seen_trades").fetchone()[0])
             if "hyperliquid_funding_history" in tables:
                 fund_rows = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_funding_history").fetchone()[0])
+            with contextlib.suppress(sqlite3.Error):
+                for name, total_b in conn.execute("SELECT name, SUM(pgsize) FROM dbstat GROUP BY name").fetchall():
+                    dbstat_by_name[str(name)] = int(total_b or 0)
         finally:
             conn.close()
 
-    # Exact steady-state daily/annual math:
-    # 1) 1m WS bars: 4 coins * 1,440 bars/day = 5,760 rows/day (~390 B/row incl. B-tree & snapshot JSON -> 2.25 MB/day)
-    # 2) 5m REST snapshots: 4 coins * 288 rows/day = 1,152 rows/day (~330 B/row -> 0.38 MB/day)
-    # 3) 24h rolling seen-trade dedup tables: bounded at 24h (0 MB/yr cumulative growth after day 1; ~35-75 MB steady cap)
-    raw_daily_mb = round((5760 * 390 + 1152 * 330) / (1024 * 1024), 3)
+    ws_dedup_table_b = dbstat_by_name.get("hyperliquid_ws_seen_trades", 0)
+    ws_dedup_idx_b = dbstat_by_name.get("sqlite_autoindex_hyperliquid_ws_seen_trades_1", 0) + dbstat_by_name.get("ix_hl_ws_seen_coin_time", 0)
+    ws_dedup_total_b = ws_dedup_table_b + ws_dedup_idx_b
+
+    rest_dedup_table_b = dbstat_by_name.get("hyperliquid_seen_trades", 0)
+    rest_dedup_idx_b = dbstat_by_name.get("sqlite_autoindex_hyperliquid_seen_trades_1", 0) + dbstat_by_name.get("ix_hl_seen_trades_coin_time", 0)
+    rest_dedup_total_b = rest_dedup_table_b + rest_dedup_idx_b
+
+    ws_bars_table_b = dbstat_by_name.get("hyperliquid_ws_bars_1m", 0)
+    ws_bars_idx_b = dbstat_by_name.get("sqlite_autoindex_hyperliquid_ws_bars_1m_1", 0) + dbstat_by_name.get("ix_hl_ws_bars_coin_close", 0) + dbstat_by_name.get("ix_hl_ws_bars_fin", 0)
+    ws_bars_total_b = ws_bars_table_b + ws_bars_idx_b
+
+    rest_snaps_total_b = (
+        dbstat_by_name.get("hyperliquid_snapshots", 0)
+        + dbstat_by_name.get("sqlite_autoindex_hyperliquid_snapshots_1", 0)
+        + dbstat_by_name.get("ix_hl_snapshots_coin_avail", 0)
+        + dbstat_by_name.get("ix_hl_snapshots_coin_bucket", 0)
+    )
+
+    emp_ws_bar_b_per_row = (ws_bars_total_b / ws_bars) if (ws_bars >= 100 and ws_bars_total_b > 0) else 1371.0
+    emp_rest_snap_b_per_row = (rest_snaps_total_b / rest_snaps) if (rest_snaps >= 100 and rest_snaps_total_b > 0) else 945.0
+
+    raw_daily_mb = round((5760 * emp_ws_bar_b_per_row + 1152 * emp_rest_snap_b_per_row) / (1024 * 1024), 3)
     unbounded_annual_mb = round(raw_daily_mb * 365.0, 2)
-    hot_90d_cap_mb = round(raw_daily_mb * 90.0 + 70.0, 2)  # 90d bars/snaps + 24h seen-trades steady ceiling
-    compressed_cold_annual_mb = round(unbounded_annual_mb / 8.0, 2)  # ~8:1 gzip compression on JSONL partitions
+    hot_90d_cap_mb = round(raw_daily_mb * 90.0 + 75.0, 2)
+    compressed_cold_annual_mb = round(unbounded_annual_mb / 8.0, 2)
 
     return {
         "policy": RETENTION_POLICY_SPEC,
         "current_db_size_bytes": db_bytes,
         "current_db_size_mb": round(db_bytes / (1024 * 1024), 3),
+        "wal_size_bytes": wal_bytes,
+        "shm_size_bytes": shm_bytes,
+        "archive_size_bytes": archive_bytes,
+        "temp_files_bytes": tmp_bytes,
+        "total_on_disk_bytes": db_bytes + wal_bytes + shm_bytes + archive_bytes + tmp_bytes,
         "disk_free_bytes": disk_free,
         "disk_free_gib": round(disk_free / (1024**3), 3),
+        "storage_breakdown_bytes": {
+            "rolling_24h_ws_dedup_table_bytes": ws_dedup_table_b,
+            "rolling_24h_ws_dedup_indexes_bytes": ws_dedup_idx_b,
+            "rolling_24h_ws_dedup_total_bytes": ws_dedup_total_b,
+            "rolling_24h_rest_dedup_total_bytes": rest_dedup_total_b,
+            "permanent_ws_bars_1m_table_bytes": ws_bars_table_b,
+            "permanent_ws_bars_1m_indexes_bytes": ws_bars_idx_b,
+            "permanent_ws_bars_1m_total_bytes": ws_bars_total_b,
+            "permanent_rest_snapshots_total_bytes": rest_snaps_total_b,
+        },
         "row_counts": {
             "hyperliquid_ws_bars_1m": ws_bars,
             "hyperliquid_snapshots": rest_snaps,
@@ -1825,6 +2083,7 @@ def plan_retention_archive(
             "hyperliquid_funding_history": fund_rows,
         },
         "projections": {
+            "empirical_ws_bar_bytes_per_row": round(emp_ws_bar_b_per_row, 2),
             "steady_daily_bar_and_snapshot_growth_mb": raw_daily_mb,
             "unarchived_annual_bar_and_snapshot_growth_mb": unbounded_annual_mb,
             "naive_10mb_day_upper_bound_annual_gb": 3.65,
