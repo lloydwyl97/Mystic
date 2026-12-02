@@ -82,7 +82,7 @@ def test_concurrent_reads_never_see_missing_timestamp_under_writer_churn(engine_
                     "feature_version": "5",
                 }
                 pipe = client.pipeline(transaction=True)
-                pipe.hmset(key, mapping)
+                pipe.hset(key, mapping=mapping)
                 pipe.expire(key, 30)
                 pipe.execute()
                 time.sleep(0.02)

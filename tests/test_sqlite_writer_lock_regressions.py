@@ -236,7 +236,7 @@ def test_signal_redis_before_db_persist() -> None:
     from backend.services.ai_signal_generator import RealTimeAISignalGenerator
 
     source = inspect.getsource(RealTimeAISignalGenerator._generate_signal_for_symbol)
-    redis_idx = source.index("pipe.hmset(key")
+    redis_idx = source.index("pipe.hset(key")
     db_idx = source.index("_save_signal_to_database")
     assert redis_idx < db_idx
     assert "redis signal preserved" in source

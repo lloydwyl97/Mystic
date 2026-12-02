@@ -53,6 +53,12 @@ class _FakeRedis:
             def hmset(self, key, mapping):
                 self.ops.append(("hmset", key, mapping))
 
+            def hset(self, key, key_field=None, value=None, mapping=None):
+                m = dict(mapping or {})
+                if key_field is not None:
+                    m[str(key_field)] = value
+                self.ops.append(("hmset", key, m))
+
             def expire(self, key, ttl):
                 self.ops.append(("expire", key, ttl))
 

@@ -287,7 +287,8 @@ def _simulate_path(
         "mae_min": float(mae_min),
         "first_pos_min": first_pos_min,
         "hold_min": float(exit_step),
-        "profit_per_cap_min": float(net / (0.5 * hold_min)),
+        "return_per_dollar_min": float(net / hold_min),
+        "profit_per_cap_min": float((0.25 * net) / hold_min),
         "btc_hold": float(btc_ret),
         "persist_y": 1 if btc_ret > 0.0 else 0,
         "converge": 1 if gross > btc_ret else 0,
@@ -770,6 +771,7 @@ def _match_live_execution(
     if not buys:
         return "NONE", None
     buy = buys[0]
+    buy_tid = str(buy["trade_id"] or "")
     buy_ts = _parse_epoch(buy["timestamp"])
     buy_px = float(buy["price"] or 0.0)
     buy_qty = float(buy["quantity"] or 0.0)
@@ -781,18 +783,34 @@ def _match_live_execution(
     if raw_diag and ("partial" in str(raw_diag).lower() or "incomplete" in str(raw_diag).lower()):
         partial_flag = 1
 
-    sells = conn.execute(
-        f"""
-        SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}
-        FROM paper_trades
-        WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
-          AND symbol IN (?,?,?)
-          AND timestamp>?
-        ORDER BY timestamp ASC
-        LIMIT 1
-        """,
-        (engine_id, *variants, str(buy["timestamp"])),
-    ).fetchall()
+    has_entry_ts_col = "entry_timestamp" in cols
+    if has_entry_ts_col:
+        sells = conn.execute(
+            f"""
+            SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}
+            FROM paper_trades
+            WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
+              AND symbol IN (?,?,?)
+              AND timestamp>?
+              AND (trade_id=? OR entry_timestamp=? OR entry_timestamp IS NULL)
+            ORDER BY CASE WHEN trade_id=? OR entry_timestamp=? THEN 0 ELSE 1 END, timestamp ASC
+            LIMIT 1
+            """,
+            (engine_id, *variants, str(buy["timestamp"]), buy_tid, str(buy["timestamp"]), buy_tid, str(buy["timestamp"])),
+        ).fetchall()
+    else:
+        sells = conn.execute(
+            f"""
+            SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}
+            FROM paper_trades
+            WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
+              AND symbol IN (?,?,?)
+              AND timestamp>?
+            ORDER BY timestamp ASC
+            LIMIT 1
+            """,
+            (engine_id, *variants, str(buy["timestamp"])),
+        ).fetchall()
     if not sells:
         return "OPEN_LIVE_POSITION", None
     sell = sells[0]
@@ -807,10 +825,20 @@ def _match_live_execution(
     gross = (sell_px / buy_px - 1.0) if buy_px > 0.0 else 0.0
     total_fees_usd = buy_fee + sell_fee
     pnl_usd = sell["pnl_usd_net"]
+    realized_usd: float
     if pnl_usd is not None and sold_notional > 0.0:
-        net = float(pnl_usd) / sold_notional
+        realized_usd = float(pnl_usd)
+        net = realized_usd / sold_notional
     else:
         net = gross - (total_fees_usd / sold_notional if sold_notional > 0.0 else BASELINE_COST)
+        realized_usd = net * sold_notional
+    total_eq_usd: float | None = None
+    try:
+        eq_row = conn.execute("SELECT total_equity FROM portfolio_engine_ledger WHERE id=1").fetchone()
+        if eq_row is not None and eq_row[0] is not None and float(eq_row[0]) > 0.0:
+            total_eq_usd = float(eq_row[0])
+    except sqlite3.Error:
+        total_eq_usd = None
     return (
         "CLOSED_LIVE_TRADE",
         {
@@ -818,6 +846,8 @@ def _match_live_execution(
             "sell_ts": sell_ts,
             "buy_px": buy_px,
             "sold_notional": float(sold_notional),
+            "pnl_usd": float(realized_usd),
+            "account_equity_usd": total_eq_usd,
             "gross": float(gross),
             "net": float(net),
             "fees_usd": float(total_fees_usd),
@@ -909,7 +939,18 @@ def _resolve_pending_rows(
                     "realized_mfe_min": float(min(mfe_min, hold_min)),
                     "realized_mae_min": float(min(mae_min, hold_min)),
                     "realized_first_pos_min": first_pos_min,
-                    "realized_profit_per_cap_min": float(net / (0.5 * hold_min)),
+                    "realized_return_per_dollar_min": float(net / hold_min),
+                    "realized_usd_per_pos_min": float(float(live_info["pnl_usd"]) / hold_min),
+                    "realized_account_ret_per_eq_min": (
+                        float(float(live_info["pnl_usd"]) / (float(live_info["account_equity_usd"]) * hold_min))
+                        if live_info.get("account_equity_usd") and float(live_info["account_equity_usd"]) > 0.0
+                        else float((0.25 * net) / hold_min)
+                    ),
+                    "realized_profit_per_cap_min": (
+                        float(float(live_info["pnl_usd"]) / (float(live_info["account_equity_usd"]) * hold_min))
+                        if live_info.get("account_equity_usd") and float(live_info["account_equity_usd"]) > 0.0
+                        else float((0.25 * net) / hold_min)
+                    ),
                 },
             )
             resolved_count += 1
@@ -950,6 +991,9 @@ def _resolve_pending_rows(
                 "realized_mfe_min": float(sim["mfe_min"]),
                 "realized_mae_min": float(sim["mae_min"]),
                 "realized_first_pos_min": sim["first_pos_min"],
+                "realized_return_per_dollar_min": float(sim["return_per_dollar_min"]),
+                "realized_usd_per_pos_min": None,
+                "realized_account_ret_per_eq_min": float(sim["profit_per_cap_min"]),
                 "realized_profit_per_cap_min": float(sim["profit_per_cap_min"]),
             },
         )
@@ -1061,7 +1105,10 @@ def run_collection_cycle(
                 asof_parts.append(f"btc_flow_first_available={flow_meta['btc_flow_first_available_at_utc'] or 'UNVERIFIED'}")
                 asof_parts.append(f"btc_flow_first_finalized={flow_meta['btc_flow_first_finalized_at_utc'] or 'UNFINALIZED'}")
             horizon_min = float(STRATEGY_HORIZON_MIN[sig.setup])
-            turnover_score = float(preds["predicted_net"]) / (0.5 * horizon_min)
+            pos_ret_per_dollar_min = float(preds["predicted_net"]) / horizon_min
+            slot_alloc_frac = 0.25
+            acct_ret_per_eq_min = (slot_alloc_frac * float(preds["predicted_net"])) / horizon_min
+            turnover_score = pos_ret_per_dollar_min
             risk_turnover_score = turnover_score / max(float(preds["predicted_mae"]), 1e-6)
             deriv_ctx = {
                 "btc": causal_derivatives_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin="BTC"),
@@ -1074,6 +1121,10 @@ def run_collection_cycle(
                 "close_price": float(sig.close_price),
                 "atr_15m": float(sig.atr_15m),
                 "detail": sig.detail,
+                "predicted_hold_min": horizon_min,
+                "slot_alloc_frac": slot_alloc_frac,
+                "pos_return_per_dollar_min": pos_ret_per_dollar_min,
+                "account_return_per_eq_min": acct_ret_per_eq_min,
                 "turnover_score": turnover_score,
                 "risk_turnover_score": risk_turnover_score,
                 "ohlcv_features": feats,

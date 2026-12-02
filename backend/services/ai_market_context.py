@@ -976,7 +976,7 @@ class AIMarketContextService:
                 if self.redis is not None:
                     key = REDIS_KEY_AI_CONTEXT.format(symbol=symbol)
                     async with self.redis.pipeline(transaction=True) as pipe:
-                        pipe.hmset(key, {k: str(v) for k, v in payload.items()})
+                        pipe.hset(key, mapping={k: str(v) for k, v in payload.items()})
                         pipe.expire(key, REDIS_TTL_AI_CONTEXT_SEC)
                         await pipe.execute()
 

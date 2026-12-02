@@ -1425,9 +1425,9 @@ class RealTimeAISignalGenerator:
                 key = redis_ai_signal_key(strategy_id, symbol)
                 # Add writer metadata for single-writer enforcement
                 enhanced_signal_data = create_writer_payload(WRITER_ROLES["AI_SIGNALS"], signal_data)
-                # Atomic pipeline: hmset + expire in one round-trip
+                # Atomic pipeline: hset + expire in one round-trip
                 async with self.redis.pipeline(transaction=True) as pipe:
-                    pipe.hmset(key, {field: str(value) for field, value in enhanced_signal_data.items()})
+                    pipe.hset(key, mapping={field: str(value) for field, value in enhanced_signal_data.items()})
                     pipe.expire(key, self._signal_redis_ttl_sec())
                     await pipe.execute()
 

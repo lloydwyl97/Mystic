@@ -92,6 +92,38 @@ def _candle_open_epoch(candle: dict[str, Any]) -> float:
     return dt.timestamp()
 
 
+def max_post_entry_1m_high_with_ts(entry_epoch: float, candles: list[dict[str, Any]] | None) -> tuple[float, float]:
+    """Return ``(max_high, earliest_peak_candle_epoch)`` from strictly post-entry 1m candles."""
+    full_min = first_full_minute_epoch(entry_epoch)
+    persist_cutoff = full_min + 60.0 if full_min > 0 else 0.0
+    best = 0.0
+    best_ts = 0.0
+    for candle in candles or []:
+        if not isinstance(candle, dict):
+            continue
+        has_open = candle.get("open_time") is not None
+        if has_open:
+            ts = _candle_open_epoch({"open_time": candle.get("open_time")})
+            cutoff = full_min
+            bar_ref_ts = ts
+        else:
+            ts = _candle_open_epoch(candle)
+            cutoff = persist_cutoff
+            bar_ref_ts = max(entry_epoch, ts - 60.0) if ts > 0 else 0.0
+        if cutoff > 0 and ts + 1e-9 < cutoff:
+            continue
+        try:
+            high = float(candle.get("high") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if high > best + 1e-12:
+            best = high
+            best_ts = bar_ref_ts
+        elif best > 0 and abs(high - best) <= 1e-12 and bar_ref_ts > 0 and (best_ts <= 0 or bar_ref_ts < best_ts):
+            best_ts = bar_ref_ts
+    return best, best_ts
+
+
 def max_post_entry_1m_high(entry_epoch: float, candles: list[dict[str, Any]] | None) -> float:
     """Max 1m high from candles that cannot include a pre-entry print.
 
@@ -102,26 +134,7 @@ def max_post_entry_1m_high(entry_epoch: float, candles: list[dict[str, Any]] | N
     or after first_full_minute+60s so an entry-minute bar flushed after the
     minute close cannot leak a pre-entry wick.
     """
-    full_min = first_full_minute_epoch(entry_epoch)
-    persist_cutoff = full_min + 60.0 if full_min > 0 else 0.0
-    best = 0.0
-    for candle in candles or []:
-        if not isinstance(candle, dict):
-            continue
-        has_open = candle.get("open_time") is not None
-        if has_open:
-            ts = _candle_open_epoch({"open_time": candle.get("open_time")})
-            cutoff = full_min
-        else:
-            ts = _candle_open_epoch(candle)
-            cutoff = persist_cutoff
-        if cutoff > 0 and ts + 1e-9 < cutoff:
-            continue
-        try:
-            high = float(candle.get("high") or 0.0)
-        except (TypeError, ValueError):
-            continue
-        best = max(best, high)
+    best, _ = max_post_entry_1m_high_with_ts(entry_epoch, candles)
     return best
 
 

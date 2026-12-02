@@ -102,6 +102,9 @@ _MIGRATION_COLUMNS: tuple[tuple[str, str], ...] = (
     ("realized_mae_min", "REAL"),
     ("realized_first_pos_min", "REAL"),
     ("realized_profit_per_cap_min", "REAL"),
+    ("realized_return_per_dollar_min", "REAL"),
+    ("realized_usd_per_pos_min", "REAL"),
+    ("realized_account_ret_per_eq_min", "REAL"),
 )
 
 
@@ -306,7 +309,10 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
             realized_mfe_min=?,
             realized_mae_min=?,
             realized_first_pos_min=?,
-            realized_profit_per_cap_min=?
+            realized_profit_per_cap_min=?,
+            realized_return_per_dollar_min=?,
+            realized_usd_per_pos_min=?,
+            realized_account_ret_per_eq_min=?
         WHERE prediction_id=? AND outcome_status='PENDING'
         """,
         (
@@ -329,6 +335,9 @@ def resolve(conn: sqlite3.Connection, prediction_key: str, outcome: dict[str, An
             outcome.get("realized_mae_min"),
             outcome.get("realized_first_pos_min"),
             outcome.get("realized_profit_per_cap_min"),
+            outcome.get("realized_return_per_dollar_min"),
+            outcome.get("realized_usd_per_pos_min"),
+            outcome.get("realized_account_ret_per_eq_min"),
             prediction_key,
         ),
     )
@@ -424,6 +433,9 @@ CREATE TABLE IF NOT EXISTS research_predictions (
     realized_mae_min REAL,
     realized_first_pos_min REAL,
     realized_profit_per_cap_min REAL,
+    realized_return_per_dollar_min REAL,
+    realized_usd_per_pos_min REAL,
+    realized_account_ret_per_eq_min REAL,
     execution_provenance TEXT NOT NULL,
     authority TEXT NOT NULL,
     UNIQUE(model_version, strategy, symbol, decision_time_utc)
@@ -476,6 +488,9 @@ WHEN OLD.outcome_status != 'PENDING'
     OR OLD.realized_mae_min IS NOT NEW.realized_mae_min
     OR OLD.realized_first_pos_min IS NOT NEW.realized_first_pos_min
     OR OLD.realized_profit_per_cap_min IS NOT NEW.realized_profit_per_cap_min
+    OR OLD.realized_return_per_dollar_min IS NOT NEW.realized_return_per_dollar_min
+    OR OLD.realized_usd_per_pos_min IS NOT NEW.realized_usd_per_pos_min
+    OR OLD.realized_account_ret_per_eq_min IS NOT NEW.realized_account_ret_per_eq_min
  )
 BEGIN
     SELECT RAISE(ABORT, 'outcome already resolved');

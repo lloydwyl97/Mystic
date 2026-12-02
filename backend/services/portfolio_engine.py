@@ -8004,7 +8004,9 @@ class PortfolioEngine:
                 elif hi <= float(entry_px or 0.0) + 1e-12 and _entry_epoch > 0.0:
                     _time_to_mfe_min = 0.0
                 else:
-                    _time_to_mfe_min = _hold_min_val
+                    # Missing highest_price_at on a positive-MFE legacy/recovered lot:
+                    # leave None rather than fabricating hold_min as MFE peak time.
+                    _time_to_mfe_min = None
                 _learn_kwargs = {
                     "engine": str(_prov.get("engine_id") or ""),
                     "symbol": symbol,
@@ -10456,7 +10458,7 @@ class PortfolioEngine:
                 current_low = float(getattr(pos, "lowest_price", 0) or 0)
                 if current_low > 0:
                     low = min(low, current_low)
-        peak_print_ts = max(
+        peak_print_ts = min(
             (float(item.trade_ts) for item in prints if float(item.price) >= high - 1e-12),
             default=float(fill_ts),
         )
@@ -10464,8 +10466,10 @@ class PortfolioEngine:
             if str(getattr(pos, "trade_id", "") or "") == str(trade_id):
                 prev_hi = float(getattr(pos, "highest_price", 0) or 0)
                 pos.highest_price = high
-                if high > prev_hi or float(getattr(pos, "highest_price_at", 0.0) or 0.0) <= 0.0:
+                if high > prev_hi:
                     pos.highest_price_at = peak_print_ts
+                elif float(getattr(pos, "highest_price_at", 0.0) or 0.0) <= 0.0 and high <= float(fill_price) + 1e-12:
+                    pos.highest_price_at = float(fill_ts)
                 pos.lowest_price = low
         with contextlib.suppress(Exception), connect_rw(self.db_path) as conn:
             conn.execute(
@@ -19098,7 +19102,7 @@ class PortfolioEngine:
                     first_full_minute_epoch,
                     fold_high_water,
                     load_feature_1m_candles,
-                    max_post_entry_1m_high,
+                    max_post_entry_1m_high_with_ts,
                     usable_kline_high,
                 )
 
@@ -19111,11 +19115,10 @@ class PortfolioEngine:
                     mark_info.get("kline_1m_high"),
                 )
                 hist_high = 0.0
+                hist_high_ts = 0.0
                 if not getattr(position, "_hw_1m_backfilled", False):
-                    hist_high = max_post_entry_1m_high(
-                        entry_ts,
-                        load_feature_1m_candles(symbol, first_full_minute_epoch(entry_ts)),
-                    )
+                    _hist_candles = load_feature_1m_candles(symbol, first_full_minute_epoch(entry_ts))
+                    hist_high, hist_high_ts = max_post_entry_1m_high_with_ts(entry_ts, _hist_candles)
                     position._hw_1m_backfilled = True
                 position.highest_price = fold_high_water(
                     position.highest_price,
@@ -19124,8 +19127,15 @@ class PortfolioEngine:
                     hist_high,
                 )
                 if position.highest_price > old_high:
-                    position.highest_price_at = float(obs_ts) if isinstance(obs_ts, (int, float)) and float(obs_ts) > 0 else time.time()
-                elif float(getattr(position, "highest_price_at", 0.0) or 0.0) <= 0.0 and entry_ts > 0.0:
+                    if hist_high > 0.0 and abs(position.highest_price - hist_high) <= 1e-12 and hist_high_ts > 0.0:
+                        position.highest_price_at = hist_high_ts
+                    elif kline_high and abs(position.highest_price - float(kline_high)) <= 1e-12 and mark_info.get("kline_1m_open_time"):
+                        _ko = float(mark_info["kline_1m_open_time"])
+                        _ko = _ko / 1000.0 if _ko > 1e12 else _ko
+                        position.highest_price_at = max(entry_ts, _ko)
+                    else:
+                        position.highest_price_at = float(obs_ts) if isinstance(obs_ts, (int, float)) and float(obs_ts) > 0 else time.time()
+                elif float(getattr(position, "highest_price_at", 0.0) or 0.0) <= 0.0 and entry_ts > 0.0 and position.highest_price <= float(position.entry_price or 0.0) + 1e-12:
                     position.highest_price_at = entry_ts
                 if not hasattr(position, "lowest_price") or position.lowest_price <= 0:
                     position.lowest_price = min(position.entry_price, current_price)
