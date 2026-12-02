@@ -13522,7 +13522,11 @@ class PortfolioEngine:
         # =================================================================
         from backend.services.ai_entry_context_gate import evaluate_explainability_at_execution
 
-        self._hydrate_explainability_entry_context_from_redis_if_missing(normalize_symbol(symbol), explainability)
+        await asyncio.to_thread(
+            self._hydrate_explainability_entry_context_from_redis_if_missing,
+            normalize_symbol(symbol),
+            explainability,
+        )
 
         ok_ec, ec_code, ec_detail = evaluate_explainability_at_execution(explainability)
         if not ok_ec and trailing_confirmed:
@@ -21160,7 +21164,13 @@ class PortfolioEngine:
     # broadly changing the Redis client architecture.
     _SIGNAL_FETCH_RETRY_BACKOFF_SEC: tuple[float, ...] = (0.05, 0.15, 0.3, 0.6, 1.0)
 
-    def _fetch_redis_ai_signal_string_map(self, strategy_id: str, symbol_bus_no_slash: str) -> dict[str, str]:
+    def _fetch_redis_ai_signal_string_map(
+        self,
+        strategy_id: str,
+        symbol_bus_no_slash: str,
+        *,
+        retry_empty: bool = True,
+    ) -> dict[str, str]:
         """
         Sync HGETALL of canonical ai_signal:<strategy>:<BUS> Redis hash.
 
@@ -21180,6 +21190,7 @@ class PortfolioEngine:
         attempts = len(self._SIGNAL_FETCH_RETRY_BACKOFF_SEC) + 1
         for attempt in range(attempts):
             dd: dict[str, str] = {}
+            last_exc = None
             try:
                 redis_client = get_redis_client()
                 sig_raw = redis_client.hgetall(key) if redis_client else {}
@@ -21191,6 +21202,8 @@ class PortfolioEngine:
                     return dd
             except Exception as exc:
                 last_exc = exc
+            if last_exc is None and not retry_empty:
+                return {}
             if attempt < len(self._SIGNAL_FETCH_RETRY_BACKOFF_SEC):
                 time.sleep(self._SIGNAL_FETCH_RETRY_BACKOFF_SEC[attempt])
         if last_exc is not None:
@@ -21305,7 +21318,11 @@ class PortfolioEngine:
 
         sym_bus_nf = normalize_symbol(symbol).replace("/", "").strip()
         if sym_bus_nf:
-            sig = self._fetch_redis_ai_signal_string_map(strategy_id, sym_bus_nf)
+            sig = self._fetch_redis_ai_signal_string_map(
+                strategy_id,
+                sym_bus_nf,
+                retry_empty=(strategy_id == "day"),
+            )
             # allweather_breakout_pullback overwrites live_ai_strategy in decision_data
             # (via apply_signal_to_decision_data) but its own Redis key is never written.
             # Fall back to the base "day" key so entry-context validation can find the
@@ -21373,7 +21390,11 @@ class PortfolioEngine:
         sym_bus = normalize_symbol(ccxt_symbol).replace("/", "").strip()
         strategy_id = str(dd.get("live_ai_strategy") or "day").strip().lower()
         if sym_bus:
-            sig = self._fetch_redis_ai_signal_string_map(strategy_id, sym_bus)
+            sig = self._fetch_redis_ai_signal_string_map(
+                strategy_id,
+                sym_bus,
+                retry_empty=(strategy_id == "day"),
+            )
             if not sig and strategy_id != "day":
                 sig = self._fetch_redis_ai_signal_string_map("day", sym_bus)
             if sig:

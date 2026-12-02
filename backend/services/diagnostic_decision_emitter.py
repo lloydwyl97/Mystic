@@ -11,6 +11,7 @@ Design invariants:
 
 from __future__ import annotations
 
+import atexit
 import hashlib
 import json
 import math
@@ -18,6 +19,7 @@ import os
 import queue
 import threading
 import time
+import weakref
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -118,13 +120,23 @@ class DecisionEventEmitter:
         self._overflow_drop_count = 0
         self._invalid_drop_count = 0
         self._write_failure_count = 0
+        self._partial_line_repairs_count = 0
         self._queue_high_water = 0
         self._last_emitted_at_utc: str | None = None
         self._last_persisted_at_utc: str | None = None
         self._last_error: str | None = None
+        self._repaired_files: set[str] = set()
 
         self._stop_event = threading.Event()
         self._writer_thread: threading.Thread | None = None
+        weak_self = weakref.ref(self)
+
+        def _atexit_drain() -> None:
+            inst = weak_self()
+            if inst is not None:
+                inst.close(timeout_sec=1.0)
+
+        atexit.register(_atexit_drain)
         if auto_start:
             self.start()
 
@@ -163,6 +175,7 @@ class DecisionEventEmitter:
                 "invalid_drop_count": self._invalid_drop_count,
                 "total_drop_count": self._overflow_drop_count + self._invalid_drop_count,
                 "write_failure_count": self._write_failure_count,
+                "partial_line_repairs_count": self._partial_line_repairs_count,
                 "last_emitted_at_utc": self._last_emitted_at_utc,
                 "last_persisted_at_utc": self._last_persisted_at_utc,
                 "last_error": self._last_error,
@@ -198,6 +211,7 @@ class DecisionEventEmitter:
         available_cash_usd: float | None = None,
         sleeve_remaining_usd: float | None = None,
         open_engine_symbols: list[str] | tuple[str, ...] | set[str] | None = None,
+        frozen_features: dict[str, float] | None = None,
         emitted_epoch: float | None = None,
     ) -> str:
         """Nonblocking in-memory capture of a live decision candidate before order submission.
@@ -230,6 +244,8 @@ class DecisionEventEmitter:
                     "available_cash_usd": available_cash_usd,
                     "sleeve_remaining_usd": sleeve_remaining_usd,
                     "open_engine_symbols": list(open_engine_symbols) if open_engine_symbols is not None else [],
+                    "frozen_features": dict(frozen_features) if isinstance(frozen_features, dict) else None,
+                    "frozen_model_version": "research_ridge_continuous_v1",
                 }
             )
             snap_bytes = json.dumps(input_snapshot, sort_keys=True, separators=(",", ":")).encode("utf-8")
@@ -444,6 +460,32 @@ class DecisionEventEmitter:
             if stop_seen and self._queue.empty():
                 break
 
+    def _ensure_trailing_newline(self, spool_file: Path) -> None:
+        key = str(spool_file)
+        if key in self._repaired_files:
+            return
+        self._repaired_files.add(key)
+        if not spool_file.exists():
+            return
+        size = spool_file.stat().st_size
+        if size <= 0:
+            return
+        rfd = os.open(spool_file, os.O_RDONLY)
+        try:
+            os.lseek(rfd, size - 1, os.SEEK_SET)
+            last_byte = os.read(rfd, 1)
+        finally:
+            os.close(rfd)
+        if last_byte != b"\n":
+            wfd = os.open(spool_file, os.O_WRONLY | os.O_APPEND)
+            try:
+                os.write(wfd, b"\n")
+                os.fsync(wfd)
+            finally:
+                os.close(wfd)
+            with self._lock:
+                self._partial_line_repairs_count += 1
+
     def _persist_batch(self, batch: list[dict[str, Any]]) -> None:
         persisted_ep = time.time()
         persisted_iso = _utc_iso(persisted_ep)
@@ -451,6 +493,7 @@ class DecisionEventEmitter:
         try:
             self._spool_dir.mkdir(parents=True, exist_ok=True)
             spool_file = self._spool_dir / f"decisions_{day_tag}.jsonl"
+            self._ensure_trailing_newline(spool_file)
             lines_bytes = bytearray()
             for item in batch:
                 enriched = dict(item)

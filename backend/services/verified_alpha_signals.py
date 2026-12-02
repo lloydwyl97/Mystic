@@ -80,6 +80,7 @@ class VerifiedAlphaSignal:
     atr_15m: float
     detail: str
     opportunity_id: str
+    frozen_features: dict[str, float] | None = None
 
 
 def _parse_ts_epoch(raw: Any) -> float:
@@ -215,10 +216,100 @@ def _aligned_return(bars: list[tuple[float, float, float, float, float, float]],
     return (latest[4] / prior[4]) - 1.0
 
 
+def _compute_frozen_spec_features(
+    btc_bars: list[tuple[float, float, float, float, float, float]],
+    alt_bars: list[tuple[float, float, float, float, float, float]],
+    bar_open_ts: int,
+) -> dict[str, float] | None:
+    """Compute the exact 13 closed-bar primitives required to reproduce ``research_ridge_continuous_v1``.
+
+    Uses only already-loaded closed 1m bars in memory (zero I/O, zero model inference, zero live authority).
+    """
+    btc_map = {round(b[0]): (b[1], b[2], b[3], b[4], b[5]) for b in btc_bars}
+    alt_map = {round(b[0]): (b[1], b[2], b[3], b[4], b[5]) for b in alt_bars}
+    bar = alt_map.get(bar_open_ts)
+    if bar is None or bar_open_ts not in btc_map:
+        return None
+
+    def _ret_map(book: dict[int, tuple[float, float, float, float, float]], mins: int) -> float | None:
+        a = book.get(bar_open_ts)
+        b = book.get(bar_open_ts - mins * 60)
+        if not a or not b or b[3] <= 0.0:
+            return None
+        return a[3] / b[3] - 1.0
+
+    b5, b15, b60 = _ret_map(btc_map, 5), _ret_map(btc_map, 15), _ret_map(btc_map, 60)
+    a5, a15, a60 = _ret_map(alt_map, 5), _ret_map(alt_map, 15), _ret_map(alt_map, 60)
+    if None in (b5, b15, b60, a5, a15, a60):
+        return None
+    vols = [alt_map[bar_open_ts - k * 60][4] for k in range(30) if (bar_open_ts - k * 60) in alt_map]
+    rel = bar[4] / (sum(vols) / len(vols)) if vols and sum(vols) > 0.0 else 1.0
+    closes = [alt_map[bar_open_ts - k * 60][3] for k in range(31) if (bar_open_ts - k * 60) in alt_map]
+    rets = [closes[i] / closes[i + 1] - 1.0 for i in range(len(closes) - 1) if closes[i + 1] > 0.0]
+    vol30 = math.sqrt(sum(x * x for x in rets) / len(rets)) if rets else 0.0
+    rng = (bar[1] - bar[2]) / bar[3] if bar[3] > 0.0 else 0.0
+    assert b5 is not None and b15 is not None and b60 is not None
+    assert a5 is not None and a15 is not None and a60 is not None
+    return {
+        "b5": float(b5),
+        "b15": float(b15),
+        "b60": float(b60),
+        "a5": float(a5),
+        "a15": float(a15),
+        "a60": float(a60),
+        "accel": float(b5 - b15),
+        "persist": float(b5 * b15),
+        "relvol": float(rel),
+        "vol30": float(vol30),
+        "range": float(rng),
+        "rs5": float(a5 - b5),
+        "rs15": float(a15 - b15),
+    }
+
+
+def latest_synchronized_closed_1m_bar_open(db_path: str, *, now_ts: float | None = None) -> int | None:
+    """Return the latest closed 1m ``bar_open_ts`` present across BTC and all 3 follower symbols (`< 1ms`)."""
+    moment = float(now_ts if now_ts is not None else time.time())
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return None
+    try:
+        latest_by_sym: dict[str, int] = {}
+        for sym in ("BTCUSDT", *ALT_UNIVERSE):
+            variants = _symbol_variants(sym)
+            placeholders = ",".join("?" for _ in variants)
+            rows = conn.execute(
+                f"SELECT ts FROM feature_ohlcv WHERE symbol IN ({placeholders}) AND interval = '1m' ORDER BY ts DESC LIMIT 3",
+                variants,
+            ).fetchall()
+            closed_open: int | None = None
+            for (raw_ts,) in rows:
+                t_open = _parse_ts_epoch(raw_ts)
+                if t_open > 0.0 and (t_open + 60.0) <= moment:
+                    closed_open = round(t_open)
+                    break
+            if closed_open is None:
+                return None
+            latest_by_sym[sym] = closed_open
+    except sqlite3.Error:
+        return None
+    finally:
+        conn.close()
+
+    min_open = min(latest_by_sym.values())
+    max_open = max(latest_by_sym.values())
+    if (max_open - min_open) > 120:
+        return None
+    if (moment - (min_open + 60.0)) > MAX_BAR_CLOSE_STALE_SEC:
+        return None
+    return min_open
+
+
 def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Evaluate verified DAY_V2 BTC lead-lag catch-up signals on closed 1m bars."""
     moment = float(now_ts if now_ts is not None else time.time())
-    btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=45, as_of=moment)
+    btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=75, as_of=moment)
     if not _btc_market_healthy(btc_bars, moment):
         return []
     btc_ret15 = _aligned_return(btc_bars, 15)
@@ -228,7 +319,7 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
     btc_open_ts = round(btc_bars[-1][0])
     signals: list[VerifiedAlphaSignal] = []
     for sym in ALT_UNIVERSE:
-        alt_bars = _load_closed_1m_bars(db_path, sym, limit=45, as_of=moment)
+        alt_bars = _load_closed_1m_bars(db_path, sym, limit=75, as_of=moment)
         if len(alt_bars) < 20:
             continue
         latest = alt_bars[-1]
@@ -246,6 +337,7 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
         if lag15 < DAY_ALT_15M_MIN_LAG:
             continue
         bar_open = round(latest[0])
+        frozen_feats = _compute_frozen_spec_features(btc_bars, alt_bars, bar_open)
         signals.append(
             VerifiedAlphaSignal(
                 engine_id="DAY_V2",
@@ -258,6 +350,7 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
                 atr_15m=_estimate_atr_15m(alt_bars),
                 detail=f"btc15m={btc_ret15 * 1e4:+.1f}bp alt15m={alt_ret15 * 1e4:+.1f}bp lag={lag15 * 1e4:+.1f}bp",
                 opportunity_id=_make_opportunity_id("DAY_V2", sym, DAY_VERIFIED_LEAD_LAG_SETUP, bar_open),
+                frozen_features=frozen_feats,
             )
         )
     signals.sort(key=lambda s: s.score, reverse=True)
@@ -288,6 +381,7 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
 
         bar_open = round(latest[0])
         atr_val = _estimate_atr_15m(alt_bars)
+        frozen_feats = _compute_frozen_spec_features(btc_bars, alt_bars, bar_open)
         cand_list: list[VerifiedAlphaSignal] = []
 
         # Signal 1: 60m capitulation flush rebound
@@ -305,6 +399,7 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
                     atr_15m=atr_val,
                     detail=f"alt60m={alt_ret60 * 1e4:+.1f}bp",
                     opportunity_id=_make_opportunity_id("SCALP_V2", sym, SCALP_VERIFIED_CAPITULATION_SETUP, bar_open),
+                    frozen_features=frozen_feats,
                 )
             )
 
@@ -326,6 +421,7 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
                             atr_15m=atr_val,
                             detail=f"btc5m={btc_ret5 * 1e4:+.1f}bp alt5m={alt_ret5 * 1e4:+.1f}bp lag={lag5 * 1e4:+.1f}bp",
                             opportunity_id=_make_opportunity_id("SCALP_V2", sym, SCALP_VERIFIED_LEAD_LAG_SETUP, bar_open),
+                            frozen_features=frozen_feats,
                         )
                     )
 
@@ -439,6 +535,7 @@ __all__ = [
     "evaluate_day_verified_signals",
     "evaluate_scalp_verified_signals",
     "is_symbol_on_verified_cooldown",
+    "latest_synchronized_closed_1m_bar_open",
     "verified_alpha_only_enabled",
     "verified_scalp_executable_edge",
 ]

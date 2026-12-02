@@ -265,7 +265,7 @@ def _serialize_features(raw: Any) -> str:
     raise LedgerError("features_json must be a mapping or JSON string")
 
 
-def submit(conn: sqlite3.Connection, row: dict[str, Any]) -> str:
+def submit(conn: sqlite3.Connection, row: dict[str, Any], *, commit: bool = True) -> str:
     """Insert one prediction. A second submit of the same decision is a no-op."""
     required = (
         "strategy",
@@ -371,7 +371,8 @@ def submit(conn: sqlite3.Connection, row: dict[str, Any]) -> str:
             AUTHORITY,
         ),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return "inserted"
 
 
@@ -619,7 +620,14 @@ def verify_unique_executed_trade_attribution(conn: sqlite3.Connection) -> dict[s
     }
 
 
-def mark_spool_event_consumed(conn: sqlite3.Connection, event_id: str, event_kind: str, decision_key: str = "") -> bool:
+def mark_spool_event_consumed(
+    conn: sqlite3.Connection,
+    event_id: str,
+    event_kind: str,
+    decision_key: str = "",
+    *,
+    commit: bool = True,
+) -> bool:
     """Idempotently record consumption of one background spool event. Returns True on first consumption."""
     cur = conn.execute(
         """
@@ -628,8 +636,119 @@ def mark_spool_event_consumed(conn: sqlite3.Connection, event_id: str, event_kin
         """,
         (str(event_id), str(event_kind), str(decision_key or ""), _utcnow()),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
     return cur.rowcount > 0
+
+
+def stage_spool_order_event(
+    conn: sqlite3.Connection,
+    event_payload: dict[str, Any],
+    *,
+    decision_key: str = "",
+    commit: bool = True,
+) -> None:
+    """Persist an ``ORDER_LIFECYCLE`` spool event into durable research staging before marking consumed."""
+    ident = event_payload.get("identities") if isinstance(event_payload.get("identities"), dict) else {}
+    ev_id = str(event_payload.get("event_id") or "")
+    setup = str(event_payload.get("setup") or "")
+    sym_raw = str(event_payload.get("symbol") or "").upper().replace("/", "").replace("-", "")
+    base_sym = sym_raw[:-4] if sym_raw.endswith("USDT") else sym_raw
+    dec_ep = int(float(event_payload.get("decision_epoch") or 0))
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO staged_spool_order_events (
+            event_id, decision_key, setup, base_sym, decision_epoch,
+            disposition, order_submitted_at_utc, order_filled_at_utc,
+            decision_id, opportunity_id, intent_id, client_order_id,
+            exchange_order_id, mystic_trade_id, staged_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        """,
+        (
+            ev_id,
+            str(decision_key or f"{setup}|{base_sym}|{dec_ep}"),
+            setup,
+            base_sym,
+            dec_ep,
+            str(event_payload.get("disposition") or ""),
+            event_payload.get("order_submitted_at_utc"),
+            event_payload.get("order_filled_at_utc"),
+            str(ident.get("decision_id") or "") or None,
+            str(ident.get("opportunity_id") or "") or None,
+            str(ident.get("intent_id") or "") or None,
+            str(ident.get("client_order_id") or "") or None,
+            str(ident.get("exchange_order_id") or "") or None,
+            str(ident.get("mystic_trade_id") or "") or None,
+            _utcnow(),
+        ),
+    )
+    if commit:
+        conn.commit()
+
+
+def audit_prospective_net_integrity(conn: sqlite3.Connection) -> dict[str, Any]:
+    """Audit gross-vs-net separation, efficiency formulas, and immutability triggers across effective predictions."""
+    rows = read_effective_predictions(conn)
+    triggers = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='trigger'").fetchall()}
+    expected_triggers = {
+        "research_predictions_immutable",
+        "research_predictions_no_delete",
+        "research_predictions_outcome_once",
+        "attribution_corrections_no_update",
+        "attribution_corrections_no_delete",
+    }
+    missing_triggers = sorted(expected_triggers - triggers)
+    gross_as_net_violations: list[str] = []
+    efficiency_formula_violations: list[str] = []
+    resolved_rows = [r for r in rows if r.get("outcome_status") == "RESOLVED" and r.get("effective_realized_net") is not None]
+    for r in resolved_rows:
+        pid = str(r["prediction_id"])
+        eff_net = float(r["effective_realized_net"])
+        eff_gross = float(r["effective_realized_gross"]) if r.get("effective_realized_gross") is not None else None
+        fees_usd = float(r["resolved_fees_usd"]) if r.get("resolved_fees_usd") is not None else 0.0
+        eff_prov = str(r.get("effective_resolved_provenance") or "")
+        if eff_gross is not None:
+            if (eff_prov == "LIVE_EXECUTED" and fees_usd > 1e-9 and (eff_gross - eff_net) <= 1e-9) or (eff_prov == "UNFUNDED_COUNTERFACTUAL" and (eff_gross - eff_net) <= 1e-9):
+                gross_as_net_violations.append(pid)
+        hold_m = float(r["effective_hold_min"]) if r.get("effective_hold_min") is not None else None
+        ret_pm = float(r["effective_return_per_dollar_min"]) if r.get("effective_return_per_dollar_min") is not None else None
+        if hold_m is not None and ret_pm is not None:
+            denom = max(1.0, hold_m)
+            expected_net_pm = eff_net / denom
+            if abs(ret_pm - expected_net_pm) > 1e-7:
+                efficiency_formula_violations.append(pid)
+
+    def _group_metrics(subset: list[dict[str, Any]]) -> dict[str, Any]:
+        if not subset:
+            return {"count": 0, "mean_predicted_net_bps": None, "mean_realized_net_bps": None, "mean_realized_gross_bps": None, "mae_net_bps": None, "net_sign_hit_rate": None}
+        n = len(subset)
+        p_nets = [float(x["predicted_net"]) for x in subset if x.get("predicted_net") is not None]
+        r_nets = [float(x["effective_realized_net"]) for x in subset]
+        r_gross = [float(x["effective_realized_gross"]) for x in subset if x.get("effective_realized_gross") is not None]
+        abs_errs = [abs(float(x["predicted_net"]) - float(x["effective_realized_net"])) for x in subset if x.get("predicted_net") is not None]
+        sign_hits = [1 if (float(x["predicted_net"]) > 0.0) == (float(x["effective_realized_net"]) > 0.0) else 0 for x in subset if x.get("predicted_net") is not None]
+        return {
+            "count": n,
+            "mean_predicted_net_bps": (sum(p_nets) / len(p_nets) * 1e4) if p_nets else None,
+            "mean_realized_net_bps": (sum(r_nets) / len(r_nets) * 1e4) if r_nets else None,
+            "mean_realized_gross_bps": (sum(r_gross) / len(r_gross) * 1e4) if r_gross else None,
+            "mae_net_bps": (sum(abs_errs) / len(abs_errs) * 1e4) if abs_errs else None,
+            "net_sign_hit_rate": (sum(sign_hits) / len(sign_hits)) if sign_hits else None,
+        }
+
+    live_sub = [r for r in resolved_rows if r.get("effective_resolved_provenance") == "LIVE_EXECUTED"]
+    cf_sub = [r for r in resolved_rows if r.get("effective_resolved_provenance") == "UNFUNDED_COUNTERFACTUAL"]
+    by_strategy = {strat: _group_metrics([r for r in resolved_rows if r.get("strategy") == strat]) for strat in ("DAY", "SCALP_LAG", "SCALP_CAP")}
+    return {
+        "net_integrity_ok": not missing_triggers and not gross_as_net_violations and not efficiency_formula_violations,
+        "missing_immutability_triggers": missing_triggers,
+        "gross_as_net_violations": gross_as_net_violations,
+        "efficiency_formula_violations": efficiency_formula_violations,
+        "resolved_effective_total": len(resolved_rows),
+        "live_executed_net_vs_net": _group_metrics(live_sub),
+        "counterfactual_net_vs_net": _group_metrics(cf_sub),
+        "by_strategy_net_vs_net": by_strategy,
+    }
 
 
 def record_collector_heartbeat(conn: sqlite3.Connection, state: dict[str, Any]) -> None:
@@ -769,6 +888,23 @@ CREATE TABLE IF NOT EXISTS consumed_spool_events (
     decision_key TEXT,
     consumed_at_utc TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS staged_spool_order_events (
+    event_id TEXT PRIMARY KEY,
+    decision_key TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    base_sym TEXT NOT NULL,
+    decision_epoch INTEGER NOT NULL,
+    disposition TEXT,
+    order_submitted_at_utc TEXT,
+    order_filled_at_utc TEXT,
+    decision_id TEXT,
+    opportunity_id TEXT,
+    intent_id TEXT,
+    client_order_id TEXT,
+    exchange_order_id TEXT,
+    mystic_trade_id TEXT,
+    staged_at_utc TEXT NOT NULL
+);
 CREATE TABLE IF NOT EXISTS collector_heartbeat (
     id INTEGER PRIMARY KEY CHECK (id = 1),
     last_run_at_utc TEXT NOT NULL,
@@ -895,6 +1031,8 @@ SELECT
     p.execution_provenance AS raw_execution_provenance,
     p.resolved_execution_provenance AS raw_resolved_provenance,
     p.resolved_trade_id AS raw_resolved_trade_id,
+    p.resolved_fees_usd,
+    p.realized_alloc_frac,
     COALESCE(lc.invalidates_live_execution, 0) AS is_invalidated_live_claim,
     lc.correction_id AS applied_correction_id,
     lc.correction_type AS applied_correction_type,
@@ -907,19 +1045,53 @@ SELECT
     CASE
         WHEN COALESCE(lc.invalidates_live_execution, 0) = 1
         THEN COALESCE(lc.counterfactual_outcome_time_utc, p.outcome_resolved_at_utc)
-        ELSE p.outcome_resolved_at_utc
+        ELSE COALESCE(lc.counterfactual_outcome_time_utc, p.outcome_resolved_at_utc)
     END AS effective_outcome_time_utc,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN COALESCE(lc.counterfactual_exit_reason, 'COUNTERFACTUAL_HORIZON') ELSE p.resolved_exit_reason END AS effective_exit_reason,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_net ELSE p.realized_net END AS effective_realized_net,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_gross ELSE p.realized_gross END AS effective_realized_gross,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_converge ELSE p.realized_converge END AS effective_realized_converge,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_reversal ELSE p.realized_reversal END AS effective_realized_reversal,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_mae ELSE p.realized_mae END AS effective_realized_mae,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_mfe ELSE p.realized_mfe END AS effective_realized_mfe,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_btc_return ELSE p.realized_btc_return END AS effective_realized_btc_return,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_hold_min ELSE p.realized_hold_min END AS effective_hold_min,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_return_per_dollar_min ELSE p.realized_return_per_dollar_min END AS effective_return_per_dollar_min,
-    CASE WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_profit_per_cap_min ELSE p.realized_profit_per_cap_min END AS effective_profit_per_cap_min
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1
+        THEN COALESCE(lc.counterfactual_exit_reason, 'COUNTERFACTUAL_HORIZON')
+        ELSE COALESCE(lc.counterfactual_exit_reason, p.resolved_exit_reason)
+    END AS effective_exit_reason,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_net
+        ELSE COALESCE(lc.counterfactual_realized_net, p.realized_net)
+    END AS effective_realized_net,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_gross
+        ELSE COALESCE(lc.counterfactual_realized_gross, p.realized_gross)
+    END AS effective_realized_gross,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_converge
+        ELSE COALESCE(lc.counterfactual_realized_converge, p.realized_converge)
+    END AS effective_realized_converge,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_reversal
+        ELSE COALESCE(lc.counterfactual_realized_reversal, p.realized_reversal)
+    END AS effective_realized_reversal,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_mae
+        ELSE COALESCE(lc.counterfactual_realized_mae, p.realized_mae)
+    END AS effective_realized_mae,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_mfe
+        ELSE COALESCE(lc.counterfactual_realized_mfe, p.realized_mfe)
+    END AS effective_realized_mfe,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_realized_btc_return
+        ELSE COALESCE(lc.counterfactual_realized_btc_return, p.realized_btc_return)
+    END AS effective_realized_btc_return,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_hold_min
+        ELSE COALESCE(lc.counterfactual_hold_min, p.realized_hold_min)
+    END AS effective_hold_min,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_return_per_dollar_min
+        ELSE COALESCE(lc.counterfactual_return_per_dollar_min, p.realized_return_per_dollar_min)
+    END AS effective_return_per_dollar_min,
+    CASE
+        WHEN COALESCE(lc.invalidates_live_execution, 0) = 1 THEN lc.counterfactual_profit_per_cap_min
+        ELSE COALESCE(lc.counterfactual_profit_per_cap_min, p.realized_profit_per_cap_min)
+    END AS effective_profit_per_cap_min
 FROM research_predictions p
 LEFT JOIN latest_correction lc ON p.prediction_id = lc.prediction_id;
 """

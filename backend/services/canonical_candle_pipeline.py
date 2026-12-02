@@ -13,6 +13,7 @@ import asyncio
 import contextlib
 import json
 import logging
+import math
 import time
 from collections.abc import Awaitable, Callable
 from typing import Any
@@ -77,6 +78,8 @@ FetchFn = Callable[..., Awaitable[list[list[Any]]]]
 # from exchange-native klines to the DAY bundle depth instead.
 HTF_HISTORY_INTERVALS: tuple[str, ...] = ("1d", "1w")
 HTF_DEPTH_RETRY_SEC = 6 * 3600
+MINUTE_BOUNDARY_1M_OFFSET_SEC = 0.35
+MINUTE_BOUNDARY_1M_RETRY_SEC = 0.80
 
 
 def htf_history_depth(interval: str) -> int:
@@ -98,12 +101,35 @@ class CanonicalCandlePipeline:
         self._cached_start_ms: int | None = None
         self._hydrate_done = False
         self._htf_depth_attempt: dict[str, float] = {}
+        self._http_client: httpx.AsyncClient | None = None
+        self._http_client_loop: asyncio.AbstractEventLoop | None = None
+        self._next_due: dict[str, float] = {}
 
     def set_fetch_fn(self, fn: FetchFn | None) -> None:
         self._fetch_fn = fn
 
     def _stream_key(self, symbol: str, interval: str) -> str:
         return f"{api_symbol(symbol)}:{interval}"
+
+    def _get_persistent_http_client(self) -> httpx.AsyncClient | None:
+        client_cls = httpx.AsyncClient
+        if not getattr(client_cls, "__module__", "").startswith("httpx"):
+            return None
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return None
+        if self._http_client is None or self._http_client.is_closed or self._http_client_loop is not loop:
+            self._http_client = client_cls(timeout=20.0)
+            self._http_client_loop = loop
+        return self._http_client
+
+    async def _http_get_klines(self, params: dict[str, Any]) -> httpx.Response:
+        persistent = self._get_persistent_http_client()
+        if persistent is not None:
+            return await persistent.get(BINANCE_KLINES, params=params)
+        async with httpx.AsyncClient(timeout=20.0) as client:
+            return await client.get(BINANCE_KLINES, params=params)
 
     async def fetch_binance(
         self,
@@ -150,15 +176,14 @@ class CanonicalCandlePipeline:
                     wait=True,
                     timeout=12.0,
                 )
-                async with httpx.AsyncClient(timeout=20.0) as client:
-                    response = await client.get(BINANCE_KLINES, params=params)
-                    await observe_headers(getattr(response, "headers", None))
-                    if response.status_code == 429:
-                        retries += 1
-                        await asyncio.sleep(min(8.0, 1.5 * retries))
-                        continue
-                    response.raise_for_status()
-                    data = response.json()
+                response = await self._http_get_klines(params)
+                await observe_headers(getattr(response, "headers", None))
+                if response.status_code == 429:
+                    retries += 1
+                    await asyncio.sleep(min(8.0, 1.5 * retries))
+                    continue
+                response.raise_for_status()
+                data = response.json()
                 return data if isinstance(data, list) else []
             except (RateLimited, CircuitOpen):
                 self._errors[self._stream_key(symbol, interval)] = "request_weight"
@@ -167,6 +192,10 @@ class CanonicalCandlePipeline:
                 last_exc = exc
                 retries += 1
                 self._reconnects += 1
+                if self._http_client is not None:
+                    with contextlib.suppress(Exception):
+                        await self._http_client.aclose()
+                    self._http_client = None
                 await asyncio.sleep(min(8.0, 1.5 * retries))
         self._errors[self._stream_key(symbol, interval)] = str(last_exc or "fetch_failed")
         return []
@@ -489,11 +518,88 @@ class CanonicalCandlePipeline:
             "streams": rows,
         }
 
+    async def refresh_1m_boundary_batch(
+        self,
+        symbols: list[str] | None = None,
+        *,
+        expected_completed_open_ms: int | None = None,
+    ) -> dict[str, Any]:
+        """Concurrently fetch & persist closed 1m klines for all canonical symbols right after `:00` close."""
+        target_syms = list(symbols or CANONICAL_SYMBOLS)
+        exp_ms = int(expected_completed_open_ms if expected_completed_open_ms is not None else self._completed_open_ms("1m"))
+
+        async def _pull_one(sym: str) -> tuple[str, bool]:
+            klines = await self.fetch_binance(sym, "1m", limit=3)
+            if not klines:
+                return sym, False
+            await self.ingest_klines(sym, "1m", klines, persist=True)
+            self._next_due[self._stream_key(sym, "1m")] = time.time() + refresh_sec("1m")
+            now_ms = self._now_ms()
+            got_target = any(int(k[0]) == exp_ms and int(k[6]) < now_ms for k in klines if len(k) >= 7)
+            return sym, got_target
+
+        first_pass = await asyncio.gather(*(_pull_one(s) for s in target_syms), return_exceptions=True)
+        missing_syms: list[str] = []
+        ready_syms: list[str] = []
+        for sym, res in zip(target_syms, first_pass, strict=False):
+            if isinstance(res, BaseException):
+                self._errors[self._stream_key(sym, "1m")] = str(res)
+                missing_syms.append(sym)
+            else:
+                _, ok = res
+                if ok:
+                    ready_syms.append(sym)
+                else:
+                    missing_syms.append(sym)
+
+        if missing_syms and self._running:
+            await asyncio.sleep(MINUTE_BOUNDARY_1M_RETRY_SEC)
+            retry_pass = await asyncio.gather(*(_pull_one(s) for s in missing_syms), return_exceptions=True)
+            still_missing: list[str] = []
+            for sym, res in zip(missing_syms, retry_pass, strict=False):
+                if isinstance(res, BaseException):
+                    self._errors[self._stream_key(sym, "1m")] = str(res)
+                    still_missing.append(sym)
+                else:
+                    _, ok = res
+                    if ok:
+                        ready_syms.append(sym)
+                    else:
+                        still_missing.append(sym)
+            missing_syms = still_missing
+
+        return {
+            "expected_completed_open_ms": exp_ms,
+            "ready_symbols": ready_syms,
+            "missing_symbols": missing_syms,
+        }
+
+    async def _minute_boundary_1m_loop(self) -> None:
+        """Wake immediately after each UTC minute boundary (`:00.35s`) to finalize all 4 1m candles."""
+        while self._running:
+            now = time.time()
+            next_minute = (math.floor(now / 60.0) + 1.0) * 60.0
+            sleep_sec = max(0.05, (next_minute + MINUTE_BOUNDARY_1M_OFFSET_SEC) - now)
+            try:
+                await asyncio.sleep(sleep_sec)
+            except asyncio.CancelledError:
+                break
+            if not self._running:
+                break
+            expected_open_ms = int((next_minute - 60.0) * 1000.0)
+            try:
+                await self.refresh_1m_boundary_batch(expected_completed_open_ms=expected_open_ms)
+            except asyncio.CancelledError:
+                break
+            except Exception as exc:
+                logger.warning("canonical 1m boundary batch failed: %s", exc)
+
     async def _refresh_loop(self) -> None:
         pairs = [(s, i) for s in CANONICAL_SYMBOLS for i in CANONICAL_CANDLE_INTERVALS]
         trading = {"1m", "3m", "5m", "15m", "1h", "4h"}
         now = time.time()
-        next_due = {self._stream_key(s, i): (0.0 if i in trading else now + refresh_sec(i)) for s, i in pairs}
+        self._next_due = {self._stream_key(s, i): (0.0 if i in trading else now + refresh_sec(i)) for s, i in pairs}
+        next_due = self._next_due
         while self._running:
             symbol, interval, wait = next_refresh_pair(pairs, next_due, time.time())
             if wait > 0:
@@ -556,6 +662,7 @@ class CanonicalCandlePipeline:
         self._running = True
         self._tasks = [
             asyncio.create_task(self._hydrate_background(), name="canonical_candle:hydrate"),
+            asyncio.create_task(self._minute_boundary_1m_loop(), name="canonical_candle:1m_boundary"),
             asyncio.create_task(self._refresh_loop(), name="canonical_candle:refresh"),
             asyncio.create_task(self._integrity_loop(), name="canonical_candle:integrity"),
         ]
@@ -566,6 +673,11 @@ class CanonicalCandlePipeline:
         for task in self._tasks:
             task.cancel()
         self._tasks.clear()
+        if self._http_client is not None:
+            with contextlib.suppress(Exception):
+                await self._http_client.aclose()
+            self._http_client = None
+            self._http_client_loop = None
 
 
 def align_week_ago() -> int:

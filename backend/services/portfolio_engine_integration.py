@@ -238,6 +238,9 @@ class PortfolioEngineIntegration:
         self._bar_processor_task: asyncio.Task | None = None
         self._ledger_mtm_task: asyncio.Task | None = None
         self._scalp_v2_task: asyncio.Task | None = None
+        self._verified_alpha_bar_task: asyncio.Task | None = None
+        self._verified_alpha_eval_lock = asyncio.Lock()
+        self._last_verified_alpha_bar_open: int = 0
 
         # Bar timing: 1m keeps cooldown/"N bars" semantics; entries decide on 15m closes.
         self.bar_interval = 60  # 1-minute bars (cooldown units)
@@ -375,6 +378,14 @@ class PortfolioEngineIntegration:
                 )
             except Exception:
                 logger.warning("CANONICAL_NLE_SEED_FAILED (non-fatal — will retry in first monitor tick)", exc_info=True)
+            if getattr(self.engine, "live_trading_enabled", False) and not os.getenv("PYTEST_CURRENT_TEST"):
+                try:
+                    from backend.services.live_market_data import warm_public_book_client
+
+                    warmed = await asyncio.to_thread(warm_public_book_client)
+                    logger.info("PUBLIC_BOOK_CLIENT_WARMUP ok=%s", warmed)
+                except Exception:
+                    logger.debug("PUBLIC_BOOK_CLIENT_WARMUP skipped", exc_info=True)
 
     async def start(self) -> None:
         """Start the integration layer with background tasks"""
@@ -408,6 +419,10 @@ class PortfolioEngineIntegration:
             # Only active when SCALP_LIVE=true AND SCALP_LIVE_ARMED=true (structural_mode=LIVE).
             # No-ops silently when those flags are false so paper/test environments are unaffected.
             self._scalp_v2_task = asyncio.create_task(self._scalp_v2_live_loop(), name="portfolio_engine:scalp_v2_live")
+            self._verified_alpha_bar_task = asyncio.create_task(
+                self._verified_alpha_bar_loop(),
+                name="portfolio_engine:verified_alpha_bar",
+            )
             self._scalp_momentum_task = asyncio.create_task(self._scalp_momentum_sampler_loop(), name="portfolio_engine:scalp_momentum_sampler")
             try:
                 from backend.services.simplified_pnl_observation import ENABLED as _PNLOB
@@ -555,6 +570,18 @@ class PortfolioEngineIntegration:
             self._day_4h_label_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._day_4h_label_task
+        if getattr(self, "_verified_alpha_bar_task", None):
+            self._verified_alpha_bar_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._verified_alpha_bar_task
+        if getattr(self, "_scalp_v2_task", None):
+            self._scalp_v2_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._scalp_v2_task
+        if getattr(self, "_scalp_momentum_task", None):
+            self._scalp_momentum_task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await self._scalp_momentum_task
 
         if getattr(self, "_pnl_observation_task", None):
             self._pnl_observation_task.cancel()
@@ -2355,13 +2382,78 @@ class PortfolioEngineIntegration:
         """
         import asyncio as _asyncio
 
+    async def _run_verified_alpha_bar_pass(self, bar_open_hint: int | None = None) -> bool:
+        """Evaluate verified DAY_V2 and SCALP_V2 signals at most once per closed 1m bar."""
+        engine = getattr(self, "engine", None)
+        if engine is None:
+            return False
+        lock = getattr(self, "_verified_alpha_eval_lock", None)
+        if lock is None:
+            self._verified_alpha_eval_lock = asyncio.Lock()
+            lock = self._verified_alpha_eval_lock
+        async with lock:
+            db_path = getattr(engine, "db_path", None)
+            cur_bar = bar_open_hint
+            if cur_bar is None and db_path:
+                from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
+
+                cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
+            last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
+            if cur_bar is not None and cur_bar <= last_done:
+                return False
+            await self._process_day_v2_verified_signals()
+            await self._process_scalp_v2_verified_signals()
+            if cur_bar is not None:
+                self._last_verified_alpha_bar_open = max(last_done, int(cur_bar))
+            return True
+
+    async def _verified_alpha_bar_loop(self) -> None:
+        """Low-latency watcher triggering Verified-Alpha DAY_V2 & SCALP_V2 immediately on 1m bar persist."""
+        from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
+
+        await asyncio.sleep(2.0)
+        while self.is_running:
+            try:
+                engine = getattr(self, "engine", None)
+                db_path = getattr(engine, "db_path", None) if engine is not None else None
+                if db_path:
+                    cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
+                    last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
+                    if cur_bar is not None and cur_bar > last_done:
+                        lag_s = time.time() - (float(cur_bar) + 60.0)
+                        ran = await self._run_verified_alpha_bar_pass(bar_open_hint=cur_bar)
+                        if ran:
+                            logger.info(
+                                "VERIFIED_ALPHA_BAR_TRIGGER bar_open=%d close_to_detect_sec=%.3f close_to_finish_sec=%.3f",
+                                cur_bar,
+                                lag_s,
+                                time.time() - (float(cur_bar) + 60.0),
+                            )
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.warning("VERIFIED_ALPHA_BAR_LOOP_ERROR", exc_info=True)
+
+            sec_in_min = time.time() % 60.0
+            poll_sleep = 0.35 if (0.25 <= sec_in_min <= 16.0) else 1.25
+            try:
+                await asyncio.sleep(poll_sleep)
+            except asyncio.CancelledError:
+                break
+
+    async def _scalp_v2_live_loop(self) -> None:
+        """
+        Periodically evaluate SCALP V2 live entry candidates and submit real
+        Binance.US market buys when SCALP_LIVE=true AND SCALP_LIVE_ARMED=true.
+        """
+        import asyncio as _asyncio
+
         from backend.services.task_health_monitor import SCALP_V2_LIVE_LOOP_TASK, beat
 
         await _asyncio.sleep(30)  # Allow portfolio engine to fully initialise first
         while True:
             try:
-                await self._process_day_v2_verified_signals()
-                await self._process_scalp_v2_verified_signals()
+                await self._run_verified_alpha_bar_pass()
                 await self._process_scalp_v2_signals()
                 await beat(
                     SCALP_V2_LIVE_LOOP_TASK,
@@ -2441,6 +2533,7 @@ class PortfolioEngineIntegration:
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                 return
 
@@ -2466,6 +2559,7 @@ class PortfolioEngineIntegration:
                             equity_usd=eq_now,
                             available_cash_usd=avail_now,
                             open_engine_symbols=already_open,
+                            frozen_features=rem_sig.frozen_features,
                         )
                     break
                 norm = sig.symbol
@@ -2487,6 +2581,7 @@ class PortfolioEngineIntegration:
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                     continue
                 if await asyncio.to_thread(is_symbol_on_verified_cooldown, db_path, "DAY_V2", norm, now_ts=now_ts):
@@ -2507,6 +2602,7 @@ class PortfolioEngineIntegration:
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                     continue
                 ask_price, book_age = await self._resolve_day_executable_price(norm)
@@ -2530,6 +2626,7 @@ class PortfolioEngineIntegration:
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                     logger.warning("DAY_V2_VERIFIED_STALE_ASK symbol=%s ask=%.8f age=%s", norm, ask_price, book_age)
                     continue
@@ -2573,6 +2670,7 @@ class PortfolioEngineIntegration:
                         available_cash_usd=avail_now,
                         sleeve_remaining_usd=day_remaining,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                     continue
                 can_open, gate_reason = await self.engine._can_open_position(norm, notional, engine_id="DAY_V2")
@@ -2599,6 +2697,7 @@ class PortfolioEngineIntegration:
                         available_cash_usd=avail_now,
                         sleeve_remaining_usd=day_remaining,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                     logger.info("DAY_V2_VERIFIED_BLOCKED symbol=%s reason=%s", norm, gate_reason)
                     continue
@@ -2642,6 +2741,7 @@ class PortfolioEngineIntegration:
                         available_cash_usd=avail_now,
                         sleeve_remaining_usd=day_remaining,
                         open_engine_symbols=already_open,
+                        frozen_features=sig.frozen_features,
                     )
                     logger.info("DAY_V2_VERIFIED_CLAIM_BLOCKED symbol=%s reason=%s", norm, claim_reason)
                     continue
@@ -2671,6 +2771,7 @@ class PortfolioEngineIntegration:
                     available_cash_usd=avail_now,
                     sleeve_remaining_usd=day_remaining,
                     open_engine_symbols=already_open,
+                    frozen_features=sig.frozen_features,
                 )
                 day_sig = DayV2Signal(
                     symbol=norm,
@@ -2771,6 +2872,7 @@ class PortfolioEngineIntegration:
                         detail=sig.detail,
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
+                        frozen_features=sig.frozen_features,
                     )
                 return
 
@@ -2796,6 +2898,7 @@ class PortfolioEngineIntegration:
                             detail=rem_sig.detail,
                             equity_usd=eq_now,
                             available_cash_usd=avail_now,
+                            frozen_features=rem_sig.frozen_features,
                         )
                     break
                 norm_key = sig.symbol
@@ -2818,6 +2921,7 @@ class PortfolioEngineIntegration:
                         detail=sig.detail,
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
+                        frozen_features=sig.frozen_features,
                     )
                     continue
                 if await asyncio.to_thread(is_symbol_on_verified_cooldown, db_path, "SCALP_V2", norm_key, now_ts=now_ts):
@@ -2837,6 +2941,7 @@ class PortfolioEngineIntegration:
                         detail=sig.detail,
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
+                        frozen_features=sig.frozen_features,
                     )
                     continue
                 ask_price, book_age = await self._resolve_day_executable_price(norm_key)
@@ -2859,6 +2964,7 @@ class PortfolioEngineIntegration:
                         book_age_sec=book_age,
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
+                        frozen_features=sig.frozen_features,
                     )
                     logger.warning("SCALP_V2_VERIFIED_STALE_ASK symbol=%s ask=%.8f age=%s", norm_key, ask_price, book_age)
                     continue
@@ -2882,6 +2988,7 @@ class PortfolioEngineIntegration:
                         book_age_sec=book_age,
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
+                        frozen_features=sig.frozen_features,
                     )
                     continue
                 snap_cap = compute_snapshot(
@@ -2925,6 +3032,7 @@ class PortfolioEngineIntegration:
                         equity_usd=eq_now,
                         available_cash_usd=avail_now,
                         sleeve_remaining_usd=float(snap_cap.scalp.remaining_budget),
+                        frozen_features=sig.frozen_features,
                     )
                     mark_opportunity(db_path, norm, opp_id, "EXPIRED")
                     continue
@@ -2950,6 +3058,7 @@ class PortfolioEngineIntegration:
                     equity_usd=eq_now,
                     available_cash_usd=avail_now,
                     sleeve_remaining_usd=float(snap_cap.scalp.remaining_budget),
+                    frozen_features=sig.frozen_features,
                 )
                 logger.warning("SCALP_V2_VERIFIED_SIGNAL symbol=%s setup=%s %s ask=%.6f notional=%.2f", norm, sig.setup, sig.detail, ask_price, notional)
                 sub_started_utc = datetime.now(timezone.utc).isoformat()

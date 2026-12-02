@@ -40,6 +40,7 @@ from backend.research.prospective_ledger import (
     DEFAULT_PATH,
     MODEL_DIGEST,
     MODEL_VERSION,
+    audit_prospective_net_integrity,
     connect,
     record_collector_heartbeat,
 )
@@ -57,8 +58,11 @@ def _print_summary(ledger_path: Path, health_path: Path) -> int:
         total, pending, resolved = conn.execute(
             "SELECT COUNT(*), SUM(CASE WHEN outcome_status='PENDING' THEN 1 ELSE 0 END), SUM(CASE WHEN outcome_status='RESOLVED' THEN 1 ELSE 0 END) FROM research_predictions"
         ).fetchone()
-        by_prov = conn.execute("SELECT COALESCE(resolved_execution_provenance, execution_provenance), outcome_status, COUNT(*) FROM research_predictions GROUP BY 1, 2 ORDER BY 1, 2").fetchall()
-        by_timing = conn.execute("SELECT COALESCE(capture_timing_class, 'UNKNOWN'), COUNT(*) FROM research_predictions GROUP BY 1 ORDER BY 1").fetchall()
+        by_prov = conn.execute(
+            "SELECT COALESCE(effective_resolved_provenance, effective_execution_provenance), outcome_status, COUNT(*) FROM effective_research_predictions GROUP BY 1, 2 ORDER BY 1, 2"
+        ).fetchall()
+        by_timing = conn.execute("SELECT COALESCE(effective_forecast_timing_class, 'UNKNOWN'), COUNT(*) FROM effective_research_predictions GROUP BY 1 ORDER BY 1").fetchall()
+        net_audit = audit_prospective_net_integrity(conn)
         hb = conn.execute("SELECT * FROM collector_heartbeat WHERE id=1").fetchone()
         integrity = conn.execute("PRAGMA quick_check").fetchone()[0]
     finally:
@@ -77,6 +81,7 @@ def _print_summary(ledger_path: Path, health_path: Path) -> int:
                 "resolved": int(resolved or 0),
                 "capture_timing_groups": [{"timing_class": r[0], "count": int(r[1])} for r in by_timing],
                 "groups": [{"provenance": r[0], "status": r[1], "count": int(r[2])} for r in by_prov],
+                "net_integrity_audit": net_audit,
                 "heartbeat": dict(hb) if hb is not None else None,
             }
         )

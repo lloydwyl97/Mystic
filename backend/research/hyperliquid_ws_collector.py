@@ -2076,7 +2076,13 @@ def plan_retention_archive(
     unbounded_annual_mb = round(raw_daily_mb * 365.0, 2)
     steady_24h_dedup_plateau_mb = round(max(72.8, (ws_dedup_total_b + rest_dedup_total_b) / (1024 * 1024)), 2)
     hot_90d_cap_mb = round(raw_daily_mb * 90.0 + steady_24h_dedup_plateau_mb, 2)
-    compressed_cold_annual_mb = round(unbounded_annual_mb / 8.0, 2)
+    compressed_cold_annual_mb = round((ws_bars_daily_mb / 4.843 + rest_snaps_daily_mb / 4.160) * 365.0, 2)
+    reconciled_ws_hot_days = 24
+    reconciled_rest_hot_days = 30
+    reconciled_hot_steady_mb = round(
+        steady_24h_dedup_plateau_mb + ws_bars_daily_mb * reconciled_ws_hot_days + rest_snaps_daily_mb * reconciled_rest_hot_days + rev_daily_mb * reconciled_ws_hot_days + 4.8,
+        2,
+    )
     hard_guard_mb = float(RETENTION_POLICY_SPEC["hot_db_hard_cap_mb"])
     soft_budget_mb = float(RETENTION_POLICY_SPEC["hot_db_soft_budget_mb"])
     current_mb = db_bytes / (1024 * 1024)
@@ -2130,6 +2136,19 @@ def plan_retention_archive(
             "naive_10mb_day_upper_bound_annual_gb": 3.65,
             "bounded_90d_hot_sqlite_ceiling_mb": hot_90d_cap_mb,
             "compressed_monthly_cold_archive_annual_mb": compressed_cold_annual_mb,
+            "reconciled_two_tier_proposal": {
+                "requires_explicit_operator_authorization_to_prune": True,
+                "ws_bars_1m_hot_sqlite_days": reconciled_ws_hot_days,
+                "rest_snapshots_5m_hot_sqlite_days": reconciled_rest_hot_days,
+                "funding_history_hot_sqlite_days": 365,
+                "seen_trades_rolling_hours": 24,
+                "projected_reconciled_hot_sqlite_steady_mb": reconciled_hot_steady_mb,
+                "within_300mb_soft_budget": reconciled_hot_steady_mb <= soft_budget_mb,
+                "unified_hot_plus_cold_query_window_days": 365,
+                "satisfies_90d_research_window_via_hot_plus_cold": True,
+                "prediction_ledger_hot_retention": "indefinite_append_only_under_15mb_per_year",
+                "decision_spool_jsonl_hot_days_before_gzip": 14,
+            },
         },
         "eligible_ws_bars_older_than_90d": eligible_archive_ws_bars,
         "records_deleted": 0,
@@ -2305,6 +2324,223 @@ def read_cold_archive_bars(
     return results
 
 
+def export_snapshots_cold_archive_partition(
+    *,
+    derivatives_db_path: Path | str = DEFAULT_DERIVATIVES_DB,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
+    month_utc: str,
+) -> dict[str, Any]:
+    """Non-destructively export one ``YYYY-MM`` partition of REST 5m snapshots to ``.jsonl.gz`` + SHA-256 manifest."""
+    db_file = assert_research_path(Path(derivatives_db_path))
+    out_dir = assert_research_path(Path(archive_dir)) / month_utc
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    start_dt = datetime.strptime(f"{month_utc}-01", "%Y-%m-%d").replace(tzinfo=timezone.utc)
+    end_dt = start_dt.replace(year=start_dt.year + 1, month=1) if start_dt.month == 12 else start_dt.replace(month=start_dt.month + 1)
+
+    conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=10.0)
+    conn.row_factory = sqlite3.Row
+    try:
+        tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if "hyperliquid_snapshots" not in tables:
+            rows = []
+        else:
+            rows = conn.execute(
+                """
+                SELECT * FROM hyperliquid_snapshots
+                WHERE bucket_epoch >= ? AND bucket_epoch < ?
+                ORDER BY bucket_epoch ASC, coin ASC
+                """,
+                (int(start_dt.timestamp()), int(end_dt.timestamp())),
+            ).fetchall()
+    finally:
+        conn.close()
+
+    gz_path = out_dir / f"hyperliquid_snapshots_{month_utc}.jsonl.gz"
+    gz_tmp = out_dir / f".hyperliquid_snapshots_{month_utc}.jsonl.gz.tmp"
+    hasher = hashlib.sha256()
+    with gzip.open(gz_tmp, "wb", compresslevel=6) as fh:
+        for r in rows:
+            line = (json.dumps(dict(r), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
+            hasher.update(line)
+            fh.write(line)
+    gz_tmp.replace(gz_path)
+
+    manifest = {
+        "month_utc": month_utc,
+        "exported_at_utc": _iso_utc(time.time()),
+        "row_count": len(rows),
+        "uncompressed_sha256": hasher.hexdigest(),
+        "compressed_bytes": gz_path.stat().st_size if gz_path.exists() else 0,
+        "records_deleted_from_hot_db": 0,
+    }
+    manifest_path = out_dir / f"hyperliquid_snapshots_{month_utc}.manifest.json"
+    manifest_tmp = out_dir / f".hyperliquid_snapshots_{month_utc}.manifest.json.tmp"
+    manifest_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    manifest_tmp.replace(manifest_path)
+    return manifest
+
+
+def verify_snapshots_cold_archive_partition(
+    *,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
+    month_utc: str,
+) -> dict[str, Any]:
+    """Stream-verify cold REST snapshot archive ``.jsonl.gz`` against its SHA-256 manifest."""
+    part_dir = assert_research_path(Path(archive_dir)) / month_utc
+    gz_path = part_dir / f"hyperliquid_snapshots_{month_utc}.jsonl.gz"
+    manifest_path = part_dir / f"hyperliquid_snapshots_{month_utc}.manifest.json"
+    if not gz_path.exists() or not manifest_path.exists():
+        return {"verified": False, "month_utc": month_utc, "error": "missing archive or manifest file"}
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    hasher = hashlib.sha256()
+    row_count = 0
+    monotonic_ok = True
+    prev_key: tuple[int, str] | None = None
+    with gzip.open(gz_path, "rb") as fh:
+        for raw_line in fh:
+            hasher.update(raw_line)
+            obj = json.loads(raw_line.decode("utf-8"))
+            row_count += 1
+            cur_key = (int(obj.get("bucket_epoch") or 0), str(obj.get("coin") or "").upper())
+            if prev_key is not None and cur_key < prev_key:
+                monotonic_ok = False
+            prev_key = cur_key
+
+    actual_sha = hasher.hexdigest()
+    expected_sha = str(manifest.get("uncompressed_sha256") or "")
+    expected_rows = int(manifest.get("row_count") or 0)
+    actual_comp = gz_path.stat().st_size
+    expected_comp = int(manifest.get("compressed_bytes") or 0)
+    ok = actual_sha == expected_sha and row_count == expected_rows and actual_comp == expected_comp and monotonic_ok
+    return {
+        "verified": bool(ok),
+        "month_utc": month_utc,
+        "row_count": row_count,
+        "sha256_match": actual_sha == expected_sha,
+        "compressed_bytes_match": actual_comp == expected_comp,
+        "monotonic_order_ok": monotonic_ok,
+    }
+
+
+def read_ws_bars_hot_and_cold(
+    *,
+    derivatives_db_path: Path | str = DEFAULT_DERIVATIVES_DB,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
+    coin: str | None = None,
+    start_epoch: int | float | None = None,
+    end_epoch: int | float | None = None,
+    verify_manifest: bool = True,
+) -> list[dict[str, Any]]:
+    """Unified deduplicated retrieval of finalized 1m WS bars seamlessly spanning cold archives and hot SQLite."""
+    merged: dict[tuple[int, str], dict[str, Any]] = {}
+    for rec in read_cold_archive_bars(
+        archive_dir=archive_dir,
+        coin=coin,
+        start_epoch=start_epoch,
+        end_epoch=end_epoch,
+        verify_manifest=verify_manifest,
+    ):
+        merged[(int(rec["bar_open_epoch"]), str(rec["coin"]).upper())] = rec
+
+    db_file = assert_research_path(Path(derivatives_db_path))
+    if db_file.exists():
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "hyperliquid_ws_bars_1m" in tables:
+                clauses = ["first_finalized_available_at_utc IS NOT NULL"]
+                params: list[Any] = []
+                if coin:
+                    clauses.append("UPPER(coin)=?")
+                    params.append(str(coin).upper())
+                if start_epoch is not None:
+                    clauses.append("bar_open_epoch >= ?")
+                    params.append(int(start_epoch))
+                if end_epoch is not None:
+                    clauses.append("bar_open_epoch < ?")
+                    params.append(int(end_epoch))
+                q = f"SELECT * FROM hyperliquid_ws_bars_1m WHERE {' AND '.join(clauses)} ORDER BY bar_open_epoch ASC, coin ASC"
+                for row in conn.execute(q, params).fetchall():
+                    d = dict(row)
+                    merged[(int(d["bar_open_epoch"]), str(d["coin"]).upper())] = d
+        finally:
+            conn.close()
+
+    return [merged[k] for k in sorted(merged)]
+
+
+def read_snapshots_hot_and_cold(
+    *,
+    derivatives_db_path: Path | str = DEFAULT_DERIVATIVES_DB,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
+    coin: str | None = None,
+    start_epoch: int | float | None = None,
+    end_epoch: int | float | None = None,
+    verify_manifest: bool = True,
+) -> list[dict[str, Any]]:
+    """Unified deduplicated retrieval of 5m REST snapshots seamlessly spanning cold archives and hot SQLite."""
+    root = assert_research_path(Path(archive_dir))
+    coin_up = str(coin).upper() if coin else None
+    s_ep = int(start_epoch) if start_epoch is not None else None
+    e_ep = int(end_epoch) if end_epoch is not None else None
+    merged: dict[tuple[int, str], dict[str, Any]] = {}
+
+    if root.exists():
+        for m in sorted(p.name for p in root.iterdir() if p.is_dir()):
+            gz_path = root / m / f"hyperliquid_snapshots_{m}.jsonl.gz"
+            if not gz_path.exists():
+                continue
+            if verify_manifest:
+                ver = verify_snapshots_cold_archive_partition(archive_dir=root, month_utc=m)
+                if not ver.get("verified"):
+                    raise RuntimeError(f"snapshot cold archive verification failed for {m}: {ver}")
+            with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+                for raw_ln in fh:
+                    ln = raw_ln.strip()
+                    if not ln:
+                        continue
+                    rec = json.loads(ln)
+                    c_val = str(rec.get("coin") or "").upper()
+                    b_ep = int(rec.get("bucket_epoch") or 0)
+                    if coin_up and c_val != coin_up:
+                        continue
+                    if s_ep is not None and b_ep < s_ep:
+                        continue
+                    if e_ep is not None and b_ep >= e_ep:
+                        continue
+                    merged[(b_ep, c_val)] = rec
+
+    db_file = assert_research_path(Path(derivatives_db_path))
+    if db_file.exists():
+        conn = sqlite3.connect(f"file:{db_file}?mode=ro", uri=True, timeout=10.0)
+        conn.row_factory = sqlite3.Row
+        try:
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "hyperliquid_snapshots" in tables:
+                clauses: list[str] = []
+                params: list[Any] = []
+                if coin_up:
+                    clauses.append("UPPER(coin)=?")
+                    params.append(coin_up)
+                if s_ep is not None:
+                    clauses.append("bucket_epoch >= ?")
+                    params.append(s_ep)
+                if e_ep is not None:
+                    clauses.append("bucket_epoch < ?")
+                    params.append(e_ep)
+                where_sql = f" WHERE {' AND '.join(clauses)}" if clauses else ""
+                for row in conn.execute(f"SELECT * FROM hyperliquid_snapshots{where_sql} ORDER BY bucket_epoch ASC, coin ASC", params).fetchall():
+                    d = dict(row)
+                    merged[(int(d["bucket_epoch"]), str(d["coin"]).upper())] = d
+        finally:
+            conn.close()
+
+    return [merged[k] for k in sorted(merged)]
+
+
 __all__ = [
     "BAR_SEC",
     "DEFAULT_WS_ARCHIVE_DIR",
@@ -2327,9 +2563,13 @@ __all__ = [
     "connect_ws_research_db",
     "current_rss_mb",
     "export_cold_archive_partition",
+    "export_snapshots_cold_archive_partition",
     "plan_retention_archive",
     "read_cold_archive_bars",
+    "read_snapshots_hot_and_cold",
+    "read_ws_bars_hot_and_cold",
     "run_ws_collector",
     "sanitize_ws_trade",
     "verify_cold_archive_partition",
+    "verify_snapshots_cold_archive_partition",
 ]

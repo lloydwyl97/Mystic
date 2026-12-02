@@ -126,6 +126,32 @@ def _fetch_public_order_book(symbol: str, limit: int) -> tuple[dict[str, Any], f
         return ob, call_started, received_ts, getattr(client, "lastRestRequestTimestamp", None)
 
 
+def warm_public_book_client() -> bool:
+    """Pre-load Binance.US public market metadata off the live entry hot path.
+
+    Without startup warming, the first ``fetch_order_book`` after process start
+    synchronously executes ``/api/v3/exchangeInfo`` (~780ms) inside ``run_protected_preflight``.
+    """
+    global _PUBLIC_BOOK_CLIENT
+    from backend.utils.binance_weight_limiter import observe_headers_sync, try_consume_sync
+
+    with _PUBLIC_BOOK_LOCK:
+        if _PUBLIC_BOOK_CLIENT is not None and getattr(_PUBLIC_BOOK_CLIENT, "markets", None):
+            return True
+        if not try_consume_sync("/api/v3/exchangeInfo", 20, "background"):
+            return False
+        if _PUBLIC_BOOK_CLIENT is None:
+            _PUBLIC_BOOK_CLIENT = ccxt.binanceus({"enableRateLimit": True, "options": {"defaultType": "spot"}})
+        started = time.time()
+        try:
+            _PUBLIC_BOOK_CLIENT.load_markets()
+            observe_headers_sync(getattr(_PUBLIC_BOOK_CLIENT, "last_response_headers", None), started_at=started)
+            return True
+        except Exception:
+            _PUBLIC_BOOK_CLIENT = None
+            return False
+
+
 def _to_binance_pair(s: str) -> str:
     """Normalize to Binance pair without slash, default quote USDT."""
     if to_ccxt_symbol is None or to_exchange_symbol is None:
