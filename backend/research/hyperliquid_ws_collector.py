@@ -2000,11 +2000,16 @@ def plan_retention_archive(
     disk_free = shutil.disk_usage(p.parent if p.parent.exists() else Path("/")).free
 
     ws_bars = rest_snaps = ws_seen = rest_seen = fund_rows = eligible_archive_ws_bars = 0
+    rev_history_bytes = revised_bar_count = freelist_bytes = 0
     dbstat_by_name: dict[str, int] = {}
     if p.exists():
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
         try:
             tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            with contextlib.suppress(sqlite3.Error):
+                ps = int(conn.execute("PRAGMA page_size").fetchone()[0] or 4096)
+                fc = int(conn.execute("PRAGMA freelist_count").fetchone()[0] or 0)
+                freelist_bytes = ps * fc
             if "hyperliquid_ws_bars_1m" in tables:
                 ws_bars = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_ws_bars_1m").fetchone()[0])
                 eligible_archive_ws_bars = int(
@@ -2013,6 +2018,17 @@ def plan_retention_archive(
                         (hot_cutoff_epoch,),
                     ).fetchone()[0]
                 )
+                ws_cols = {r[1] for r in conn.execute("PRAGMA table_info(hyperliquid_ws_bars_1m)")}
+                if "revision_history_json" in ws_cols:
+                    rev_row = conn.execute(
+                        """
+                        SELECT COALESCE(SUM(LENGTH(revision_history_json)), 0),
+                               COALESCE(SUM(CASE WHEN COALESCE(finalized_revision_count, 0) > 0 THEN 1 ELSE 0 END), 0)
+                        FROM hyperliquid_ws_bars_1m
+                        """
+                    ).fetchone()
+                    rev_history_bytes = int(rev_row[0] or 0)
+                    revised_bar_count = int(rev_row[1] or 0)
             if "hyperliquid_snapshots" in tables:
                 rest_snaps = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_snapshots").fetchone()[0])
             if "hyperliquid_ws_seen_trades" in tables:
@@ -2045,21 +2061,36 @@ def plan_retention_archive(
         + dbstat_by_name.get("ix_hl_snapshots_coin_avail", 0)
         + dbstat_by_name.get("ix_hl_snapshots_coin_bucket", 0)
     )
+    total_index_b = sum(v for k, v in dbstat_by_name.items() if k.startswith(("ix_", "sqlite_autoindex_")))
+    total_table_b = sum(v for k, v in dbstat_by_name.items() if not k.startswith(("ix_", "sqlite_autoindex_")))
 
     emp_ws_bar_b_per_row = (ws_bars_total_b / ws_bars) if (ws_bars >= 100 and ws_bars_total_b > 0) else 1371.0
     emp_rest_snap_b_per_row = (rest_snaps_total_b / rest_snaps) if (rest_snaps >= 100 and rest_snaps_total_b > 0) else 945.0
+    ws_bars_daily_mb = round((5760 * emp_ws_bar_b_per_row) / (1024 * 1024), 4)
+    rest_snaps_daily_mb = round((1152 * emp_rest_snap_b_per_row) / (1024 * 1024), 4)
+    # Revision history overhead: empirical bytes per bar if observed, plus conservative 1% revised-bar allowance (~420B each = ~0.023 MB/day)
+    emp_rev_b_per_bar = (rev_history_bytes / ws_bars) if ws_bars > 0 else 2.0
+    rev_daily_mb = round(max(5760 * emp_rev_b_per_bar, 58 * 420.0) / (1024 * 1024), 4)
 
-    raw_daily_mb = round((5760 * emp_ws_bar_b_per_row + 1152 * emp_rest_snap_b_per_row) / (1024 * 1024), 3)
+    raw_daily_mb = round(ws_bars_daily_mb + rest_snaps_daily_mb + rev_daily_mb, 3)
     unbounded_annual_mb = round(raw_daily_mb * 365.0, 2)
-    hot_90d_cap_mb = round(raw_daily_mb * 90.0 + 75.0, 2)
+    steady_24h_dedup_plateau_mb = round(max(72.8, (ws_dedup_total_b + rest_dedup_total_b) / (1024 * 1024)), 2)
+    hot_90d_cap_mb = round(raw_daily_mb * 90.0 + steady_24h_dedup_plateau_mb, 2)
     compressed_cold_annual_mb = round(unbounded_annual_mb / 8.0, 2)
+    hard_guard_mb = float(RETENTION_POLICY_SPEC["hot_db_hard_cap_mb"])
+    soft_budget_mb = float(RETENTION_POLICY_SPEC["hot_db_soft_budget_mb"])
+    current_mb = db_bytes / (1024 * 1024)
+    eff_baseline_mb = max(current_mb, steady_24h_dedup_plateau_mb + (ws_bars_total_b + rest_snaps_total_b) / (1024 * 1024))
+    days_to_1gb_guard = round(max(0.0, hard_guard_mb - eff_baseline_mb) / max(raw_daily_mb, 1e-6), 2)
+    days_to_300mb_soft = round(max(0.0, soft_budget_mb - eff_baseline_mb) / max(raw_daily_mb, 1e-6), 2)
 
     return {
         "policy": RETENTION_POLICY_SPEC,
         "current_db_size_bytes": db_bytes,
-        "current_db_size_mb": round(db_bytes / (1024 * 1024), 3),
+        "current_db_size_mb": round(current_mb, 3),
         "wal_size_bytes": wal_bytes,
         "shm_size_bytes": shm_bytes,
+        "freelist_bytes": freelist_bytes,
         "archive_size_bytes": archive_bytes,
         "temp_files_bytes": tmp_bytes,
         "total_on_disk_bytes": db_bytes + wal_bytes + shm_bytes + archive_bytes + tmp_bytes,
@@ -2073,10 +2104,14 @@ def plan_retention_archive(
             "permanent_ws_bars_1m_table_bytes": ws_bars_table_b,
             "permanent_ws_bars_1m_indexes_bytes": ws_bars_idx_b,
             "permanent_ws_bars_1m_total_bytes": ws_bars_total_b,
+            "permanent_ws_revision_history_payload_bytes": rev_history_bytes,
             "permanent_rest_snapshots_total_bytes": rest_snaps_total_b,
+            "total_sqlite_table_bytes": total_table_b,
+            "total_sqlite_index_bytes": total_index_b,
         },
         "row_counts": {
             "hyperliquid_ws_bars_1m": ws_bars,
+            "hyperliquid_ws_revised_bars": revised_bar_count,
             "hyperliquid_snapshots": rest_snaps,
             "hyperliquid_ws_seen_trades_24h": ws_seen,
             "hyperliquid_seen_trades_24h": rest_seen,
@@ -2084,7 +2119,13 @@ def plan_retention_archive(
         },
         "projections": {
             "empirical_ws_bar_bytes_per_row": round(emp_ws_bar_b_per_row, 2),
+            "ws_bars_1m_daily_growth_mb": ws_bars_daily_mb,
+            "rest_snapshots_5m_daily_growth_mb": rest_snaps_daily_mb,
+            "revision_history_daily_growth_mb": rev_daily_mb,
+            "rolling_24h_dedup_steady_plateau_mb": steady_24h_dedup_plateau_mb,
             "steady_daily_bar_and_snapshot_growth_mb": raw_daily_mb,
+            "projected_days_to_300mb_soft_budget": days_to_300mb_soft,
+            "projected_days_to_1gb_write_guard": days_to_1gb_guard,
             "unarchived_annual_bar_and_snapshot_growth_mb": unbounded_annual_mb,
             "naive_10mb_day_upper_bound_annual_gb": 3.65,
             "bounded_90d_hot_sqlite_ceiling_mb": hot_90d_cap_mb,
@@ -2131,12 +2172,14 @@ def export_cold_archive_partition(
         conn.close()
 
     gz_path = out_dir / f"hyperliquid_ws_bars_1m_{month_utc}.jsonl.gz"
+    gz_tmp = out_dir / f".hyperliquid_ws_bars_1m_{month_utc}.jsonl.gz.tmp"
     hasher = hashlib.sha256()
-    with gzip.open(gz_path, "wb", compresslevel=6) as fh:
+    with gzip.open(gz_tmp, "wb", compresslevel=6) as fh:
         for r in rows:
             line = (json.dumps(dict(r), sort_keys=True, separators=(",", ":")) + "\n").encode("utf-8")
             hasher.update(line)
             fh.write(line)
+    gz_tmp.replace(gz_path)
 
     manifest = {
         "month_utc": month_utc,
@@ -2147,8 +2190,119 @@ def export_cold_archive_partition(
         "records_deleted_from_hot_db": 0,
     }
     manifest_path = out_dir / f"hyperliquid_ws_bars_1m_{month_utc}.manifest.json"
-    manifest_path.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    manifest_tmp = out_dir / f".hyperliquid_ws_bars_1m_{month_utc}.manifest.json.tmp"
+    manifest_tmp.write_text(json.dumps(manifest, indent=2, sort_keys=True))
+    manifest_tmp.replace(manifest_path)
     return manifest
+
+
+def verify_cold_archive_partition(
+    *,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
+    month_utc: str,
+) -> dict[str, Any]:
+    """Stream-verify cold archive `.jsonl.gz` against its SHA-256 manifest, schema, ordering, and wallet-free invariant."""
+    part_dir = assert_research_path(Path(archive_dir)) / month_utc
+    gz_path = part_dir / f"hyperliquid_ws_bars_1m_{month_utc}.jsonl.gz"
+    manifest_path = part_dir / f"hyperliquid_ws_bars_1m_{month_utc}.manifest.json"
+    if not gz_path.exists() or not manifest_path.exists():
+        return {
+            "verified": False,
+            "month_utc": month_utc,
+            "error": "missing archive or manifest file",
+        }
+
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    hasher = hashlib.sha256()
+    row_count = 0
+    wallet_hits = 0
+    monotonic_ok = True
+    prev_key: tuple[int, str] | None = None
+    coins_seen: set[str] = set()
+
+    with gzip.open(gz_path, "rb") as fh:
+        for raw_line in fh:
+            hasher.update(raw_line)
+            text = raw_line.decode("utf-8")
+            low = text.lower()
+            if "0x" in low or '"users"' in low or '"wallet"' in low:
+                wallet_hits += 1
+            obj = json.loads(text)
+            row_count += 1
+            c_up = str(obj.get("coin") or "").upper()
+            coins_seen.add(c_up)
+            cur_key = (int(obj.get("bar_open_epoch") or 0), c_up)
+            if prev_key is not None and cur_key < prev_key:
+                monotonic_ok = False
+            prev_key = cur_key
+
+    actual_sha = hasher.hexdigest()
+    expected_sha = str(manifest.get("uncompressed_sha256") or "")
+    expected_rows = int(manifest.get("row_count") or 0)
+    actual_comp_bytes = gz_path.stat().st_size
+    expected_comp_bytes = int(manifest.get("compressed_bytes") or 0)
+    ok = actual_sha == expected_sha and row_count == expected_rows and actual_comp_bytes == expected_comp_bytes and wallet_hits == 0 and monotonic_ok
+    return {
+        "verified": bool(ok),
+        "month_utc": month_utc,
+        "row_count": row_count,
+        "expected_row_count": expected_rows,
+        "sha256_match": actual_sha == expected_sha,
+        "uncompressed_sha256": actual_sha,
+        "compressed_bytes_match": actual_comp_bytes == expected_comp_bytes,
+        "compressed_bytes": actual_comp_bytes,
+        "wallet_or_0x_hits": wallet_hits,
+        "monotonic_order_ok": monotonic_ok,
+        "coins": sorted(coins_seen),
+        "records_deleted_from_hot_db": int(manifest.get("records_deleted_from_hot_db") or 0),
+    }
+
+
+def read_cold_archive_bars(
+    *,
+    archive_dir: Path | str = DEFAULT_WS_ARCHIVE_DIR,
+    month_utc: str | None = None,
+    coin: str | None = None,
+    start_epoch: int | float | None = None,
+    end_epoch: int | float | None = None,
+    verify_manifest: bool = True,
+) -> list[dict[str, Any]]:
+    """Retrieve finalized 1m WS bars from verified cold `.jsonl.gz` partitions."""
+    root = assert_research_path(Path(archive_dir))
+    if not root.exists():
+        return []
+    coin_filter = str(coin).upper() if coin else None
+    s_ep = int(start_epoch) if start_epoch is not None else None
+    e_ep = int(end_epoch) if end_epoch is not None else None
+
+    months = [month_utc] if month_utc else sorted(p.name for p in root.iterdir() if p.is_dir())
+    results: list[dict[str, Any]] = []
+    for m in months:
+        if not m:
+            continue
+        if verify_manifest:
+            ver = verify_cold_archive_partition(archive_dir=root, month_utc=m)
+            if not ver.get("verified"):
+                raise RuntimeError(f"cold archive verification failed for {m}: {ver}")
+        gz_path = root / m / f"hyperliquid_ws_bars_1m_{m}.jsonl.gz"
+        if not gz_path.exists():
+            continue
+        with gzip.open(gz_path, "rt", encoding="utf-8") as fh:
+            for raw_ln in fh:
+                ln = raw_ln.strip()
+                if not ln:
+                    continue
+                rec = json.loads(ln)
+                if coin_filter and str(rec.get("coin") or "").upper() != coin_filter:
+                    continue
+                b_open = int(rec.get("bar_open_epoch") or 0)
+                if s_ep is not None and b_open < s_ep:
+                    continue
+                if e_ep is not None and b_open >= e_ep:
+                    continue
+                results.append(rec)
+    results.sort(key=lambda r: (int(r.get("bar_open_epoch") or 0), str(r.get("coin") or "")))
+    return results
 
 
 __all__ = [
@@ -2174,6 +2328,8 @@ __all__ = [
     "current_rss_mb",
     "export_cold_archive_partition",
     "plan_retention_archive",
+    "read_cold_archive_bars",
     "run_ws_collector",
     "sanitize_ws_trade",
+    "verify_cold_archive_partition",
 ]

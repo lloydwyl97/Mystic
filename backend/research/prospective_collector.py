@@ -44,10 +44,13 @@ from backend.research.prospective_ledger import (
     MODEL_DIGEST,
     MODEL_VERSION,
     assert_research_path,
+    classify_forecast_timing,
     feature_availability,
+    mark_spool_event_consumed,
     record_collector_heartbeat,
     resolve,
     submit,
+    verify_unique_executed_trade_attribution,
 )
 from backend.research.prospective_ledger import (
     connect as ledger_connect,
@@ -82,6 +85,8 @@ RECENT_SCAN_BARS = 3
 
 DEFAULT_WEIGHTS_PATH = Path("/home/mystic/mystic_research/frozen_ridge_v1.json")
 DEFAULT_HEALTH_PATH = Path("/home/mystic/mystic_research/collector_health.json")
+DEFAULT_SPOOL_DIR = Path("/home/mystic/mystic_research/decision_spool")
+DEFAULT_SPOOL_HEALTH_PATH = Path("/home/mystic/mystic_research/decision_spool_health.json")
 TARGETS: tuple[str, ...] = ("net", "gross", "converge", "reversal", "persist_y", "net_pos", "mae")
 
 SETUP_TO_STRATEGY = {
@@ -640,33 +645,52 @@ def _ensure_ts_udf(conn: sqlite3.Connection) -> None:
 
 
 def _open_engine_positions_asof(conn: sqlite3.Connection, engine_id: str, decision_ts: float) -> dict[str, float]:
-    """Return `{symbol: open_notional_usd}` for `engine_id` strictly at `decision_ts`."""
+    """Return ``{symbol: open_notional_usd}`` for ``engine_id`` strictly at ``decision_ts``.
+
+    Accounts for legacy administrative/migration closes (`LEGACY_EXIT_ONLY`, `ADMIN_POSITION_CLEAR`)
+    and bounds lot age to 7 days so ancient pre-migration unmatched rows cannot create permanent
+    ghost open positions while preserving exact causal state on recent and synthetic fixtures.
+    """
     _ensure_ts_udf(conn)
     live_clause = _paper_trades_live_clause(conn)
-    lots: dict[str, list[float]] = {}
+    eng_up = engine_id.upper()
+    lots: dict[str, list[tuple[float, float]]] = {}
+    stale_cutoff = float(decision_ts) - 7.0 * 86_400.0
     try:
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)")}
+        sel_exit = "exit_reason" if "exit_reason" in cols else "'' AS exit_reason"
         rows = conn.execute(
             f"""
-            SELECT symbol, side, quantity, price
+            SELECT symbol, side, quantity, price, UPPER(COALESCE(engine_id,'')) AS eng,
+                   mystic_ts_epoch(timestamp) AS ts_ep, {sel_exit}
             FROM paper_trades
-            WHERE UPPER(COALESCE(engine_id,''))=?
-              AND mystic_ts_epoch(timestamp) > 0.0
+            WHERE mystic_ts_epoch(timestamp) > 0.0
               AND mystic_ts_epoch(timestamp) <= ?{live_clause}
-            ORDER BY mystic_ts_epoch(timestamp) ASC, rowid ASC
+            ORDER BY ts_ep ASC, rowid ASC
             """,
-            (engine_id.upper(), float(decision_ts)),
+            (float(decision_ts),),
         ).fetchall()
         for r in rows:
             sym = str(r["symbol"])
             side = str(r["side"] or "").upper()
+            row_eng = str(r["eng"] or "")
+            ts_ep = float(r["ts_ep"] or 0.0)
+            exit_rsn = str(r["exit_reason"] or "").upper()
             ntl = max(0.0, float(r["quantity"] or 0.0) * float(r["price"] or 0.0))
             if side == "BUY":
-                lots.setdefault(sym, []).append(ntl)
+                if row_eng == eng_up:
+                    lots.setdefault(sym, []).append((ts_ep, ntl))
             elif side == "SELL" and lots.get(sym):
-                lots[sym].pop(0)
+                if row_eng == eng_up or row_eng in ("LEGACY_EXIT_ONLY", "") or exit_rsn in ("ADMIN_POSITION_CLEAR", "STALE_PRE_CORRECTION_POSITION_CLEAR"):
+                    lots[sym].pop(0)
     except sqlite3.Error:
         return {}
-    return {sym: sum(vals) for sym, vals in lots.items() if vals}
+    out: dict[str, float] = {}
+    for sym, vals in lots.items():
+        fresh = [ntl for ts_ep, ntl in vals if ts_ep >= stale_cutoff]
+        if fresh:
+            out[sym] = sum(fresh)
+    return out
 
 
 def _causal_cooldown_active_asof(
@@ -805,6 +829,99 @@ def _decision_capital_allocation_asof(
     }
 
 
+def _consume_spool_index(
+    ledger_conn: sqlite3.Connection,
+    spool_dir: Path | str | None,
+    spool_health_path: Path | str | None = None,
+) -> tuple[dict[tuple[str, str, int], dict[str, Any]], dict[str, Any]]:
+    """Idempotently consume background decision spool JSONL files without touching trading runtime."""
+    index: dict[tuple[str, str, int], dict[str, Any]] = {}
+    stats: dict[str, Any] = {
+        "spool_files_scanned": 0,
+        "spool_events_seen": 0,
+        "spool_events_newly_consumed": 0,
+        "spool_events_duplicate_skipped": 0,
+        "spool_corrupt_lines": 0,
+        "emitter_overflow_drop_count": 0,
+        "emitter_invalid_drop_count": 0,
+        "emitter_write_failure_count": 0,
+    }
+    if spool_health_path is not None:
+        hp = assert_research_path(Path(spool_health_path))
+        if hp.exists():
+            try:
+                hdata = json.loads(hp.read_text())
+                stats["emitter_overflow_drop_count"] = int(hdata.get("overflow_drop_count") or 0)
+                stats["emitter_invalid_drop_count"] = int(hdata.get("invalid_drop_count") or 0)
+                stats["emitter_write_failure_count"] = int(hdata.get("write_failure_count") or 0)
+            except (OSError, ValueError, TypeError):
+                pass
+    if spool_dir is None:
+        return index, stats
+    sdir = assert_research_path(Path(spool_dir))
+    if not sdir.exists():
+        return index, stats
+
+    for fp in sorted(sdir.glob("decisions_*.jsonl")):
+        if not fp.is_file():
+            continue
+        stats["spool_files_scanned"] += 1
+        try:
+            raw_lines = fp.read_text(encoding="utf-8", errors="replace").splitlines()
+        except OSError:
+            continue
+        for raw_ln in raw_lines:
+            ln = raw_ln.strip()
+            if not ln:
+                continue
+            try:
+                ev = json.loads(ln)
+            except ValueError:
+                stats["spool_corrupt_lines"] += 1
+                continue
+            ev_id = str(ev.get("event_id") or "")
+            ev_kind = str(ev.get("event_kind") or "")
+            setup = str(ev.get("setup") or "")
+            sym_raw = str(ev.get("symbol") or "").upper().replace("/", "").replace("-", "")
+            base_sym = sym_raw[:-4] if sym_raw.endswith("USDT") else sym_raw
+            dec_ep = int(float(ev.get("decision_epoch") or _parse_epoch(ev.get("decision_time_utc")) or 0))
+            if not ev_id or not setup or not base_sym or dec_ep <= 0:
+                continue
+            stats["spool_events_seen"] += 1
+            dkey = f"{setup}|{base_sym}|{dec_ep}"
+            if mark_spool_event_consumed(ledger_conn, ev_id, ev_kind, dkey):
+                stats["spool_events_newly_consumed"] += 1
+            else:
+                stats["spool_events_duplicate_skipped"] += 1
+
+            bucket = index.setdefault((setup, base_sym, dec_ep), {})
+            ident = ev.get("identities") if isinstance(ev.get("identities"), dict) else {}
+            if ev_kind == "DECISION_CAPTURED":
+                # Prefer ELIGIBLE disposition if multiple candidate events exist on same bar
+                prev_disp = str(bucket.get("disposition") or "")
+                new_disp = str(ev.get("disposition") or "")
+                if not prev_disp or new_disp == "PROSPECTIVE_ELIGIBLE_AT_DECISION":
+                    bucket["disposition"] = new_disp
+                    bucket["block_reason"] = str(ev.get("block_reason") or "")
+                    bucket["event_emitted_at_utc"] = ev.get("event_emitted_at_utc")
+                    bucket["spool_persisted_at_utc"] = ev.get("spool_persisted_at_utc")
+                    bucket["input_snapshot_sha256"] = ev.get("input_snapshot_sha256")
+                    bucket["input_snapshot"] = ev.get("input_snapshot")
+                    for ik in ("decision_id", "opportunity_id", "intent_id", "reservation_id", "client_order_id"):
+                        if ident.get(ik):
+                            bucket[ik] = str(ident[ik])
+            elif ev_kind == "ORDER_LIFECYCLE":
+                bucket["order_outcome"] = str(ev.get("disposition") or "")
+                if ev.get("order_submitted_at_utc"):
+                    bucket["order_submitted_at_utc"] = str(ev["order_submitted_at_utc"])
+                if ev.get("order_filled_at_utc"):
+                    bucket["order_filled_at_utc"] = str(ev["order_filled_at_utc"])
+                for ik in ("decision_id", "opportunity_id", "intent_id", "client_order_id", "exchange_order_id", "mystic_trade_id"):
+                    if ident.get(ik):
+                        bucket[ik] = str(ident[ik])
+    return index, stats
+
+
 def _order_timing_near_decision(
     conn: sqlite3.Connection,
     engine_id: str,
@@ -813,37 +930,53 @@ def _order_timing_near_decision(
     captured_ts: float,
     *,
     provenance: str = "PROSPECTIVE_ELIGIBLE_AT_DECISION",
-) -> tuple[str, str | None, str | None]:
-    """Audit order submission/fill timestamps strictly on or after ``decision_ts`` vs collector capture timestamp."""
+    spool_entry: dict[str, Any] | None = None,
+) -> tuple[str, str, str | None, str | None]:
+    """Audit order submission/fill timestamps strictly on or after ``decision_ts`` vs forecast calculation timestamp."""
+    emitted_iso = str(spool_entry["event_emitted_at_utc"]) if (spool_entry and spool_entry.get("event_emitted_at_utc")) else None
+    forecast_iso = _iso_utc(captured_ts)
     if str(provenance or "").startswith("PROSPECTIVE_BLOCKED_"):
-        return "GENUINE_PRE_EXECUTION_FORECAST", None, None
+        cap_cls, fc_cls = classify_forecast_timing(
+            forecast_calculated_at_utc=forecast_iso,
+            event_emitted_at_utc=emitted_iso,
+            order_submitted_at_utc=None,
+            order_filled_at_utc=None,
+            execution_provenance=provenance,
+        )
+        return cap_cls, fc_cls, None, None
     _ensure_ts_udf(conn)
     variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
     hi_ep = float(decision_ts) + 65.0
-    order_sub_iso: str | None = None
-    order_fill_iso: str | None = None
-    earliest_exec_ts: float | None = None
+    order_sub_iso: str | None = str(spool_entry["order_submitted_at_utc"]) if (spool_entry and spool_entry.get("order_submitted_at_utc")) else None
+    order_fill_iso: str | None = str(spool_entry["order_filled_at_utc"]) if (spool_entry and spool_entry.get("order_filled_at_utc")) else None
     live_clause = _paper_trades_live_clause(conn)
     try:
-        buy = conn.execute(
-            f"""
-            SELECT trade_id, timestamp
-            FROM paper_trades
-            WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
-              AND symbol IN (?,?,?)
-              AND mystic_ts_epoch(timestamp) >= ?
-              AND mystic_ts_epoch(timestamp) <= ?{live_clause}
-            ORDER BY mystic_ts_epoch(timestamp) ASC, rowid ASC
-            LIMIT 1
-            """,
-            (engine_id, *variants, float(decision_ts) - 1e-6, hi_ep),
-        ).fetchone()
+        pref_tid = str(spool_entry.get("mystic_trade_id") or "") if spool_entry else ""
+        buy = None
+        if pref_tid:
+            buy = conn.execute(
+                "SELECT trade_id, timestamp FROM paper_trades WHERE side='BUY' AND trade_id=? LIMIT 1",
+                (pref_tid,),
+            ).fetchone()
+        if buy is None:
+            buy = conn.execute(
+                f"""
+                SELECT trade_id, timestamp
+                FROM paper_trades
+                WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
+                  AND symbol IN (?,?,?)
+                  AND mystic_ts_epoch(timestamp) >= ?
+                  AND mystic_ts_epoch(timestamp) <= ?{live_clause}
+                ORDER BY mystic_ts_epoch(timestamp) ASC, rowid ASC
+                LIMIT 1
+                """,
+                (engine_id, *variants, float(decision_ts) - 1e-6, hi_ep),
+            ).fetchone()
         if buy is not None:
             tid = str(buy["trade_id"] or "")
             pt_ep = _parse_epoch(buy["timestamp"])
-            if pt_ep > 0.0:
+            if pt_ep > 0.0 and not order_fill_iso:
                 order_fill_iso = _iso_utc(pt_ep)
-                earliest_exec_ts = pt_ep
             cols = {r[1] for r in conn.execute("PRAGMA table_info(live_exchange_fills)")}
             if cols and tid:
                 lf = conn.execute(
@@ -855,16 +988,19 @@ def _order_timing_near_decision(
                     ex_ep = _parse_epoch(lf["event_ts_exchange"])
                     if sub_ep > 0.0:
                         order_sub_iso = _iso_utc(sub_ep)
-                        earliest_exec_ts = min(earliest_exec_ts or sub_ep, sub_ep)
                     if ex_ep > 0.0:
                         order_fill_iso = _iso_utc(ex_ep)
-                        earliest_exec_ts = min(earliest_exec_ts or ex_ep, ex_ep)
     except sqlite3.Error:
         pass
 
-    if earliest_exec_ts is not None and captured_ts > earliest_exec_ts:
-        return "DELAYED_DECISION_RECONSTRUCTION_POST_EXECUTION", order_sub_iso, order_fill_iso
-    return "GENUINE_PRE_EXECUTION_FORECAST", order_sub_iso, order_fill_iso
+    cap_cls, fc_cls = classify_forecast_timing(
+        forecast_calculated_at_utc=forecast_iso,
+        event_emitted_at_utc=emitted_iso,
+        order_submitted_at_utc=order_sub_iso,
+        order_filled_at_utc=order_fill_iso,
+        execution_provenance=provenance,
+    )
+    return cap_cls, fc_cls, order_sub_iso, order_fill_iso
 
 
 def _predict_signal(
@@ -921,9 +1057,10 @@ def _match_live_execution(
         cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)")}
         sel_diag = "diagnostics_json" if "diagnostics_json" in cols else "NULL AS diagnostics_json"
         sel_exit = "exit_reason" if "exit_reason" in cols else "NULL AS exit_reason"
+        sel_oid = "order_id" if "order_id" in cols else "NULL AS order_id"
         buys = conn.execute(
             f"""
-            SELECT trade_id, timestamp, quantity, price, fees_paid, {sel_diag}
+            SELECT trade_id, timestamp, quantity, price, fees_paid, {sel_diag}, {sel_oid}
             FROM paper_trades
             WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
@@ -938,6 +1075,7 @@ def _match_live_execution(
         return "NONE", None
     buy = None
     buy_tid = ""
+    buy_oid = ""
     buy_ts = 0.0
     for cand in buys:
         c_tid = str(cand["trade_id"] or "")
@@ -948,6 +1086,7 @@ def _match_live_execution(
             continue
         buy = cand
         buy_tid = c_tid
+        buy_oid = str(cand["order_id"] or "")
         buy_ts = c_ts
         break
     if buy is None:
@@ -962,11 +1101,30 @@ def _match_live_execution(
     if raw_diag and ("partial" in str(raw_diag).lower() or "incomplete" in str(raw_diag).lower()):
         partial_flag = 1
 
+    ord_sub_iso: str | None = None
+    ord_fill_iso: str | None = _iso_utc(buy_ts) if buy_ts > 0.0 else None
+    try:
+        lf_cols = {r[1] for r in conn.execute("PRAGMA table_info(live_exchange_fills)")}
+        if lf_cols and buy_tid:
+            lf = conn.execute(
+                "SELECT event_ts_submitted, event_ts_exchange FROM live_exchange_fills WHERE mystic_trade_id=? LIMIT 1",
+                (buy_tid,),
+            ).fetchone()
+            if lf is not None:
+                s_ep = _parse_epoch(lf["event_ts_submitted"])
+                e_ep = _parse_epoch(lf["event_ts_exchange"])
+                if s_ep > 0.0:
+                    ord_sub_iso = _iso_utc(s_ep)
+                if e_ep > 0.0:
+                    ord_fill_iso = _iso_utc(e_ep)
+    except sqlite3.Error:
+        pass
+
     has_entry_ts_col = "entry_timestamp" in cols
     if has_entry_ts_col:
         sells = conn.execute(
             f"""
-            SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}
+            SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}, {sel_oid}
             FROM paper_trades
             WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
@@ -980,7 +1138,7 @@ def _match_live_execution(
     else:
         sells = conn.execute(
             f"""
-            SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}
+            SELECT trade_id, timestamp, quantity, price, fees_paid, pnl_usd_net, {sel_exit}, {sel_oid}
             FROM paper_trades
             WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
@@ -994,6 +1152,7 @@ def _match_live_execution(
         return "OPEN_LIVE_POSITION", {"buy_trade_id": buy_tid}
     sell = sells[0]
     sell_tid = str(sell["trade_id"] or "")
+    sell_oid = str(sell["order_id"] or "")
     if sell_tid and sell_tid in claimed:
         return "NONE", None
     sell_ts = _parse_epoch(sell["timestamp"])
@@ -1039,6 +1198,10 @@ def _match_live_execution(
             "trade_id": str(sell_tid or buy_tid or ""),
             "buy_trade_id": buy_tid,
             "sell_trade_id": sell_tid,
+            "buy_order_id": buy_oid or None,
+            "sell_order_id": sell_oid or None,
+            "order_submitted_at_utc": ord_sub_iso,
+            "order_filled_at_utc": ord_fill_iso,
             "outcome_time_utc": _iso_utc(sell_ts),
         },
     )
@@ -1052,9 +1215,23 @@ def _resolve_pending_rows(
     pending = ledger_conn.execute("SELECT * FROM research_predictions WHERE outcome_status='PENDING' ORDER BY decision_time_utc ASC").fetchall()
     if not pending:
         return 0, None
-    claimed_trade_ids: set[str] = {
-        str(r[0]) for r in ledger_conn.execute("SELECT resolved_trade_id FROM research_predictions WHERE resolved_trade_id IS NOT NULL AND resolved_trade_id != ''").fetchall() if r[0]
-    }
+    claimed_trade_ids: set[str] = set()
+    for r in ledger_conn.execute(
+        """
+        SELECT p.resolved_trade_id, p.resolved_buy_trade_id
+        FROM research_predictions p
+        WHERE p.resolved_execution_provenance = 'LIVE_EXECUTED'
+          AND NOT EXISTS (
+              SELECT 1 FROM prediction_attribution_corrections c
+              WHERE c.prediction_id = p.prediction_id
+                AND c.invalidates_live_execution = 1
+          )
+        """
+    ).fetchall():
+        if r[0]:
+            claimed_trade_ids.add(str(r[0]))
+        if r[1]:
+            claimed_trade_ids.add(str(r[1]))
     earliest_decision = min(_parse_epoch(r["decision_time_utc"]) for r in pending)
     bars = _load_bars(trading_conn, since_epoch=max(0.0, earliest_decision - 3600.0), until_epoch=now_ts)
     btc = bars.get("BTC", {})
@@ -1196,6 +1373,11 @@ def _resolve_pending_rows(
                     "realized_btc_return": float(btc_ret),
                     "resolved_execution_provenance": "LIVE_EXECUTED",
                     "resolved_trade_id": str(live_info["trade_id"]),
+                    "resolved_buy_trade_id": live_info.get("buy_trade_id") or None,
+                    "resolved_buy_order_id": live_info.get("buy_order_id"),
+                    "resolved_sell_order_id": live_info.get("sell_order_id"),
+                    "resolved_order_submitted_at_utc": live_info.get("order_submitted_at_utc"),
+                    "resolved_order_filled_at_utc": live_info.get("order_filled_at_utc"),
                     "resolved_exit_reason": str(live_info["exit_reason"]),
                     "resolved_fees_usd": float(live_info["fees_usd"]),
                     "resolved_dust_qty": float(live_info["dust_qty"]),
@@ -1314,6 +1496,8 @@ def run_collection_cycle(
     ledger_path: str | Path = DEFAULT_PATH,
     health_path: str | Path | None = DEFAULT_HEALTH_PATH,
     derivatives_db_path: str | Path = DEFAULT_DERIVATIVES_DB,
+    spool_dir: str | Path | None = None,
+    spool_health_path: str | Path | None = None,
     now_ts: float | None = None,
     models: dict[str, FrozenStrategyModels] | None = None,
     recent_scan_bars: int = RECENT_SCAN_BARS,
@@ -1324,12 +1508,20 @@ def run_collection_cycle(
     if Path(trading_db_path).expanduser().resolve() == ledger_target:
         raise ValueError("ledger_path must differ from trading_db_path")
 
+    eff_spool_dir: Path | str | None = spool_dir
+    eff_spool_health: Path | str | None = spool_health_path
+    if eff_spool_dir is None and ledger_target == assert_research_path(DEFAULT_PATH):
+        eff_spool_dir = DEFAULT_SPOOL_DIR
+    if eff_spool_health is None and ledger_target == assert_research_path(DEFAULT_PATH):
+        eff_spool_health = DEFAULT_SPOOL_HEALTH_PATH
+
     active_models = models if models is not None else fit_frozen_models(trading_db_path)
     trading_conn = _open_trading_ro(trading_db_path)
     ledger_conn = ledger_connect(ledger_target)
     inserted = duplicate = skipped_expired = 0
     seen_signals = 0
     try:
+        spool_index, spool_stats = _consume_spool_index(ledger_conn, eff_spool_dir, eff_spool_health)
         eval_closes = _candidate_decision_closes(trading_conn, moment, scan_bars=recent_scan_bars)
         seen_keys: set[tuple[str, str, int]] = set()
         all_sigs: list[VerifiedAlphaSignal] = []
@@ -1363,26 +1555,35 @@ def run_collection_cycle(
             feats = _extract_feature_dict(bars_asof, base_sym, int(sig.bar_open_ts))
             if feats is None:
                 continue
+            spool_entry = spool_index.get((sig.setup, base_sym, int(decision_ts)))
             flow_avail, flow_meta = _closed_flow_provenance(trading_conn, decision_ts)
+            forecast_calc_ep = float(now_ts if now_ts is not None else time.time())
             preds = _predict_signal(active_models, strategy, feats)
+            forecast_calc_iso = _iso_utc(forecast_calc_ep)
             symbol_slash = f"{base_sym}/USDT"
             ewma_net = _adaptive_ewma_net_asof(trading_conn, sig.engine_id, sig.setup, symbol_slash, decision_ts)
-            prov = _provisional_provenance_asof(trading_conn, str(trading_db_path), sig, decision_ts)
-            timing_cls, ord_sub_utc, ord_fill_utc = _order_timing_near_decision(
+            prov = str(spool_entry["disposition"]) if (spool_entry and spool_entry.get("disposition")) else _provisional_provenance_asof(trading_conn, str(trading_db_path), sig, decision_ts)
+            timing_cls, fc_timing_cls, ord_sub_utc, ord_fill_utc = _order_timing_near_decision(
                 trading_conn,
                 sig.engine_id,
                 base_sym,
                 decision_ts,
-                moment,
+                forecast_calc_ep,
                 provenance=prov,
+                spool_entry=spool_entry,
             )
-            captured_iso = _iso_utc(moment)
+            submit_iso = _iso_utc(float(now_ts if now_ts is not None else time.time()))
             decision_iso = _iso_utc(decision_ts)
-            capture_latency = max(0.0, moment - decision_ts)
+            capture_latency = max(0.0, forecast_calc_ep - decision_ts)
+            emitted_utc = str(spool_entry["event_emitted_at_utc"]) if (spool_entry and spool_entry.get("event_emitted_at_utc")) else None
+            persisted_utc = str(spool_entry["spool_persisted_at_utc"]) if (spool_entry and spool_entry.get("spool_persisted_at_utc")) else None
             asof_parts = [
                 f"signal_bar_open={_iso_utc(sig.bar_open_ts)}",
                 f"signal_bar_close={decision_iso}",
-                f"captured_at={captured_iso}",
+                f"event_emitted_at={emitted_utc or 'NOT_EMITTED'}",
+                f"spool_persisted_at={persisted_utc or 'NOT_SPOOLED'}",
+                f"forecast_calculated_at={forecast_calc_iso}",
+                f"captured_at={submit_iso}",
                 f"capture_latency_s={capture_latency:.3f}",
             ]
             if flow_meta:
@@ -1440,20 +1641,42 @@ def run_collection_cycle(
                 "ohlcv_features": feats,
                 "order_flow_context": flow_meta,
                 "derivatives_context": deriv_ctx,
+                "spool_decision_snapshot": (
+                    {
+                        "input_snapshot_sha256": spool_entry.get("input_snapshot_sha256"),
+                        "input_snapshot": spool_entry.get("input_snapshot"),
+                        "block_reason": spool_entry.get("block_reason"),
+                    }
+                    if spool_entry
+                    else None
+                ),
             }
+            orig_did = str((spool_entry or {}).get("decision_id") or sig.opportunity_id)
+            opp_id = str((spool_entry or {}).get("opportunity_id") or sig.opportunity_id)
+            intent_id = str((spool_entry or {}).get("intent_id") or "") or None
+            client_oid = str((spool_entry or {}).get("client_order_id") or "") or None
+            exch_oid = str((spool_entry or {}).get("exchange_order_id") or "") or None
             status = submit(
                 ledger_conn,
                 {
-                    "original_decision_id": sig.opportunity_id,
+                    "original_decision_id": orig_did,
+                    "opportunity_id": opp_id,
+                    "intent_id": intent_id,
+                    "client_order_id": client_oid,
+                    "exchange_order_id": exch_oid,
                     "population": "PROSPECTIVE_LIVE_OBSERVATION",
                     "model_version": MODEL_VERSION,
                     "model_digest": MODEL_DIGEST,
                     "strategy": strategy,
                     "symbol": base_sym,
                     "decision_time_utc": decision_iso,
-                    "submitted_at_utc": captured_iso,
+                    "event_emitted_at_utc": emitted_utc,
+                    "spool_persisted_at_utc": persisted_utc,
+                    "forecast_calculated_at_utc": forecast_calc_iso,
+                    "submitted_at_utc": submit_iso,
                     "capture_latency_sec": capture_latency,
                     "capture_timing_class": timing_cls,
+                    "forecast_timing_class": fc_timing_cls,
                     "order_submitted_at_utc": ord_sub_utc,
                     "order_filled_at_utc": ord_fill_utc,
                     "feature_asof_utc": ";".join(asof_parts),
@@ -1477,6 +1700,7 @@ def run_collection_cycle(
                 duplicate += 1
 
         resolved, last_res_utc = _resolve_pending_rows(trading_conn, ledger_conn, moment)
+        uniq_check = verify_unique_executed_trade_attribution(ledger_conn)
         now_iso = _iso_utc(moment)
         record_collector_heartbeat(
             ledger_conn,
@@ -1510,6 +1734,8 @@ def run_collection_cycle(
         "ledger_total": int(totals[0] or 0),
         "ledger_pending": int(totals[1] or 0),
         "ledger_resolved": int(totals[2] or 0),
+        "unique_executed_trade_attribution_ok": bool(uniq_check["unique_invariant_ok"]),
+        "spool_telemetry": spool_stats,
         "db_integrity_ok": bool(integrity_ok),
         "db_size_bytes": ledger_target.stat().st_size if ledger_target.exists() else 0,
         "last_success_at_utc": hb_row["last_success_at_utc"] if hb_row else _iso_utc(moment),

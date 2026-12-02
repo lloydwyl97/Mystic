@@ -333,6 +333,170 @@ def _stats(pnls: list[float]) -> dict[str, Any]:
     }
 
 
+def _is_verified_alpha_close(exit_reason: str, diagnostics_json: str | None) -> bool:
+    rsn = str(exit_reason or "").upper()
+    if "VERIFIED" in rsn:
+        return True
+    return bool(diagnostics_json and ("verified_alpha" in str(diagnostics_json) or "verified_lead_lag" in str(diagnostics_json)))
+
+
+def reconcile_verified_roundtrips(db_path: str) -> dict[str, Any]:
+    """Reconcile closed live Verified-Alpha trades using durable BUY and SELL identities.
+
+    Uses a single consistent contract across engines and symbols:
+    - Live realized strategy closes only (`mode='live'`, `counts_toward_realized=1`, non-admin exits).
+    - Net return win/loss definition (`pnl_usd_net > 0` = win, `pnl_usd_net <= 0` = loss),
+      while reporting `gross_wins` / `gross_losses` beside it so fee-flipped trades are transparent.
+    - Full round-trip fee attribution (`buy_fee_usd + sell_fee_usd`), never SELL-leg fees alone.
+    - Explicit partial-lot / base-fee dust accounting (`buy_qty - sell_qty`).
+    """
+    per_engine: dict[str, dict[str, Any]] = {}
+    all_pairs: list[dict[str, Any]] = []
+    with sqlite3.connect(db_path, timeout=10) as conn:
+        conn.row_factory = sqlite3.Row
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(paper_trades)")}
+        if not cols:
+            return {"engines": {}, "round_trips": []}
+        pnl_expr = "COALESCE(pnl_usd_net, pnl)" if "pnl_usd_net" in cols else ("pnl" if "pnl" in cols else "0.0")
+        realized = "AND COALESCE(counts_toward_realized, 1) = 1" if "counts_toward_realized" in cols else ""
+        engine_col = "COALESCE(NULLIF(engine_id, ''), 'LEGACY_DAY_LIVE')" if "engine_id" in cols else "'LEGACY_DAY_LIVE'"
+        sel_id = "id" if "id" in cols else "rowid AS id"
+        ord_id = "id" if "id" in cols else "rowid"
+        sel_sym = "symbol" if "symbol" in cols else "'' AS symbol"
+        sel_tid = "trade_id" if "trade_id" in cols else "CAST(rowid AS TEXT) AS trade_id"
+        sel_oid = "order_id" if "order_id" in cols else "NULL AS order_id"
+        sel_did = "decision_id" if "decision_id" in cols else "NULL AS decision_id"
+        sel_ent = "entry_timestamp" if "entry_timestamp" in cols else "NULL AS entry_timestamp"
+        sel_ts = "timestamp" if "timestamp" in cols else "'' AS timestamp"
+        sel_qty = "quantity" if "quantity" in cols else "0.0 AS quantity"
+        sel_epx = "entry_price" if "entry_price" in cols else "NULL AS entry_price"
+        sel_px = "price" if "price" in cols else "0.0 AS price"
+        sel_diag = "diagnostics_json" if "diagnostics_json" in cols else "NULL AS diagnostics_json"
+        sel_fee = "COALESCE(fees_paid, 0.0)" if "fees_paid" in cols else "0.0"
+        sel_rsn = "COALESCE(exit_reason, '')" if "exit_reason" in cols else "''"
+        mode_pred = "AND LOWER(COALESCE(mode, '')) = 'live'" if "mode" in cols else ""
+        placeholders = ",".join("?" for _ in _NON_STRATEGY_EXITS)
+
+        sells = conn.execute(
+            f"""
+            SELECT {sel_id}, {engine_col} AS engine, {sel_sym}, {sel_tid}, {sel_oid}, {sel_did},
+                   {sel_ent}, {sel_ts}, {sel_qty}, {sel_epx}, {sel_px}, {sel_fee} AS sell_fee,
+                   {pnl_expr} AS pnl_net, {sel_rsn} AS exit_reason, {sel_diag}
+            FROM paper_trades
+            WHERE UPPER(side) = 'SELL' {mode_pred}
+              AND UPPER({sel_rsn}) NOT IN ({placeholders})
+              AND {pnl_expr} IS NOT NULL {realized}
+            ORDER BY {ord_id} ASC
+            """,
+            _NON_STRATEGY_EXITS,
+        ).fetchall()
+
+        buys = conn.execute(
+            f"""
+            SELECT {sel_id}, {engine_col} AS engine, {sel_sym}, {sel_tid}, {sel_oid}, {sel_did},
+                   {sel_ts}, {sel_qty}, {sel_px}, {sel_fee} AS buy_fee, {sel_diag}
+            FROM paper_trades
+            WHERE UPPER(side) = 'BUY' {mode_pred}
+            ORDER BY {ord_id} ASC
+            """
+        ).fetchall()
+
+    used_buy_ids: set[int] = set()
+    buys_by_eng_sym: dict[tuple[str, str], list[sqlite3.Row]] = {}
+    for b in buys:
+        buys_by_eng_sym.setdefault((str(b["engine"] or "").upper(), str(b["symbol"] or "")), []).append(b)
+
+    for s in sells:
+        eng = str(s["engine"] or "").upper()
+        sym = str(s["symbol"] or "")
+        s_ent = str(s["entry_timestamp"] or "")
+        s_did = str(s["decision_id"] or "")
+        s_ts = str(s["timestamp"] or "")
+
+        matched_buy: sqlite3.Row | None = None
+        cands = [b for b in buys_by_eng_sym.get((eng, sym), []) if int(b["id"]) not in used_buy_ids and int(b["id"]) < int(s["id"])]
+        for b in cands:
+            if (s_ent and str(b["timestamp"] or "") == s_ent) or (s_did and str(b["decision_id"] or "") == s_did):
+                matched_buy = b
+                break
+        if matched_buy is None and cands:
+            prior = [b for b in cands if str(b["timestamp"] or "") <= s_ts]
+            if prior:
+                matched_buy = prior[-1]
+
+        buy_diag = str(matched_buy["diagnostics_json"] or "") if matched_buy is not None else ""
+        if not (_is_verified_alpha_close(str(s["exit_reason"] or ""), str(s["diagnostics_json"] or "")) or _is_verified_alpha_close("", buy_diag)):
+            continue
+
+        if matched_buy is not None:
+            used_buy_ids.add(int(matched_buy["id"]))
+        buy_qty = float(matched_buy["quantity"] or 0.0) if matched_buy is not None else float(s["quantity"] or 0.0)
+        sell_qty = float(s["quantity"] or 0.0)
+        entry_px = float(s["entry_price"] or (matched_buy["price"] if matched_buy is not None else 0.0) or 0.0)
+        exit_px = float(s["price"] or 0.0)
+        buy_fee = float(matched_buy["buy_fee"] or 0.0) if matched_buy is not None else 0.0
+        sell_fee = float(s["sell_fee"] or 0.0)
+        rt_fee = buy_fee + sell_fee
+        gross_usd = (exit_px - entry_px) * sell_qty if (entry_px > 0.0 and sell_qty > 0.0) else 0.0
+        net_usd = float(s["pnl_net"])
+        dust_qty = max(0.0, buy_qty - sell_qty)
+
+        rec = {
+            "engine_id": eng,
+            "symbol": sym,
+            "buy_row_id": int(matched_buy["id"]) if matched_buy is not None else None,
+            "sell_row_id": int(s["id"]),
+            "buy_trade_id": str(matched_buy["trade_id"] or "") if matched_buy is not None else None,
+            "sell_trade_id": str(s["trade_id"] or ""),
+            "buy_order_id": str(matched_buy["order_id"] or "") if matched_buy is not None else None,
+            "sell_order_id": str(s["order_id"] or ""),
+            "decision_id": str(s["decision_id"] or (matched_buy["decision_id"] if matched_buy is not None else "") or ""),
+            "entry_timestamp": str(matched_buy["timestamp"] if matched_buy is not None else s_ent),
+            "exit_timestamp": s_ts,
+            "exit_reason": str(s["exit_reason"] or ""),
+            "buy_qty": round(buy_qty, 8),
+            "sell_qty": round(sell_qty, 8),
+            "dust_qty": round(dust_qty, 8),
+            "entry_price": entry_px,
+            "exit_price": exit_px,
+            "buy_fee_usd": round(buy_fee, 8),
+            "sell_fee_usd": round(sell_fee, 8),
+            "roundtrip_fee_usd": round(rt_fee, 8),
+            "gross_pnl_usd": round(gross_usd, 8),
+            "net_pnl_usd": round(net_usd, 8),
+            "net_win": bool(net_usd > 0.0),
+            "gross_win": bool(gross_usd > 0.0),
+        }
+        all_pairs.append(rec)
+
+    for eng_id in (DAY_ENGINE, SCALP_ENGINE):
+        eng_rows = [r for r in all_pairs if r["engine_id"] == eng_id]
+        pnls = [float(r["net_pnl_usd"]) for r in eng_rows]
+        st = _stats(pnls)
+        by_sym: dict[str, dict[str, Any]] = {}
+        for r in eng_rows:
+            sb = by_sym.setdefault(r["symbol"], {"trades": 0, "wins": 0, "losses": 0, "net_usd": 0.0, "gross_usd": 0.0, "roundtrip_fees_usd": 0.0})
+            sb["trades"] += 1
+            if r["net_win"]:
+                sb["wins"] += 1
+            else:
+                sb["losses"] += 1
+            sb["net_usd"] = round(sb["net_usd"] + float(r["net_pnl_usd"]), 6)
+            sb["gross_usd"] = round(sb["gross_usd"] + float(r["gross_pnl_usd"]), 6)
+            sb["roundtrip_fees_usd"] = round(sb["roundtrip_fees_usd"] + float(r["roundtrip_fee_usd"]), 6)
+        per_engine[eng_id] = {
+            **st,
+            "gross_wins": sum(1 for r in eng_rows if r["gross_win"]),
+            "gross_losses": sum(1 for r in eng_rows if not r["gross_win"]),
+            "gross_usd": round(sum(float(r["gross_pnl_usd"]) for r in eng_rows), 4),
+            "buy_fees_usd": round(sum(float(r["buy_fee_usd"]) for r in eng_rows), 4),
+            "sell_fees_usd": round(sum(float(r["sell_fee_usd"]) for r in eng_rows), 4),
+            "roundtrip_fees_usd": round(sum(float(r["roundtrip_fee_usd"]) for r in eng_rows), 4),
+            "by_symbol": by_sym,
+        }
+    return {"engines": per_engine, "round_trips": all_pairs}
+
+
 def performance_by_version(db_path: str) -> dict[str, Any]:
     """Current-version and legacy closed-trade performance, per engine.
 
@@ -340,6 +504,7 @@ def performance_by_version(db_path: str) -> dict[str, Any]:
     excluded from both buckets. Counts carry no permission consequence.
     """
     out: dict[str, Any] = {"engines": {}, "legacy_engines": {}}
+    verified_rec = reconcile_verified_roundtrips(db_path)
     with sqlite3.connect(db_path, timeout=10) as conn:
         conn.row_factory = sqlite3.Row
         cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(paper_trades)")}
@@ -369,6 +534,7 @@ def performance_by_version(db_path: str) -> dict[str, Any]:
             "adaptive_state_version": adaptive_format(engine_id),
             "current_version_start_utc": current_version_start(db_path, engine_id),
             "current": _stats(buckets.get((engine_id, True), [])),
+            "verified_alpha": verified_rec["engines"].get(engine_id, _stats([])),
             "legacy": _stats(buckets.get((engine_id, False), [])),
         }
     for (engine, current), pnls in buckets.items():
@@ -404,6 +570,7 @@ __all__ = [
     "learning_version_filter",
     "lot_versions",
     "performance_by_version",
+    "reconcile_verified_roundtrips",
     "register_version_boundaries",
     "stamp_buy_version",
     "stamp_sell_version",

@@ -2406,6 +2406,11 @@ class PortfolioEngineIntegration:
 
             if not DAY_V2_ENABLED:
                 return
+            import uuid as _uuid_diag
+
+            from backend.services.diagnostic_decision_emitter import get_decision_event_emitter
+
+            diag_emitter = get_decision_event_emitter()
             db_path = str(self.engine.db_path)
             now_ts = time.time()
             signals = await asyncio.to_thread(evaluate_day_verified_signals, db_path, now_ts=now_ts)
@@ -2413,20 +2418,119 @@ class PortfolioEngineIntegration:
                 return
 
             already_open = day_v2_held_symbols(self.engine.open_positions)
+            eq_now = float(getattr(self.engine, "_total_equity", 0) or getattr(self.engine, "cash_balance", 0) or 0)
+            avail_now = float(getattr(self.engine, "_available_balance", 0) or 0)
             if len(already_open) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
+                for sig in signals:
+                    block_reason = "SYMBOL_OPEN" if sig.symbol in already_open else "ENGINE_CAPACITY"
+                    disp = "PROSPECTIVE_BLOCKED_SYMBOL_OPEN" if sig.symbol in already_open else "PROSPECTIVE_BLOCKED_ENGINE_CAPACITY"
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=sig.symbol,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition=disp,
+                        block_reason=block_reason,
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        open_engine_symbols=already_open,
+                    )
                 return
 
             await self._await_exit_protection()
-            for sig in signals:
+            for idx_sig, sig in enumerate(signals):
                 if len(already_open) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
+                    for rem_sig in signals[idx_sig:]:
+                        disp = "PROSPECTIVE_BLOCKED_SYMBOL_OPEN" if rem_sig.symbol in already_open else "PROSPECTIVE_BLOCKED_ENGINE_CAPACITY"
+                        diag_emitter.emit_decision_event(
+                            engine_id="DAY_V2",
+                            strategy="DAY",
+                            setup=rem_sig.setup,
+                            symbol=rem_sig.symbol,
+                            signal_bar_open_ts=rem_sig.bar_open_ts,
+                            signal_bar_close_ts=rem_sig.bar_close_ts,
+                            disposition=disp,
+                            block_reason="ENGINE_CAPACITY_FILLED_IN_BATCH",
+                            opportunity_id=rem_sig.opportunity_id,
+                            signal_score=rem_sig.score,
+                            close_price=rem_sig.close_price,
+                            atr_15m=rem_sig.atr_15m,
+                            detail=rem_sig.detail,
+                            equity_usd=eq_now,
+                            available_cash_usd=avail_now,
+                            open_engine_symbols=already_open,
+                        )
                     break
                 norm = sig.symbol
                 if norm in already_open:
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=norm,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_SYMBOL_OPEN",
+                        block_reason="SYMBOL_ALREADY_OPEN",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        open_engine_symbols=already_open,
+                    )
                     continue
                 if await asyncio.to_thread(is_symbol_on_verified_cooldown, db_path, "DAY_V2", norm, now_ts=now_ts):
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=norm,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_COOLDOWN",
+                        block_reason="VERIFIED_COOLDOWN_ACTIVE",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        open_engine_symbols=already_open,
+                    )
                     continue
                 ask_price, book_age = await self._resolve_day_executable_price(norm)
                 if ask_price <= 0 or book_age is None or book_age > _DAY_V2_EXECUTABLE_PRICE_STALE_SEC:
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=norm,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_STALE_ASK",
+                        block_reason="STALE_OR_MISSING_ASK",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        open_engine_symbols=already_open,
+                    )
                     logger.warning("DAY_V2_VERIFIED_STALE_ASK symbol=%s ask=%.8f age=%s", norm, ask_price, book_age)
                     continue
                 atr_val = sig.atr_15m if sig.atr_15m > 0 else ask_price * 0.01
@@ -2447,9 +2551,55 @@ class PortfolioEngineIntegration:
                 qty = 0.0 if (float(qty) * ask_price >= 10.0 and day_remaining < 10.0) else clamp_to_sleeve(float(qty), ask_price, day_remaining)
                 notional = float(qty) * float(ask_price)
                 if qty <= 0 or notional < 10.0:
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=norm,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_MIN_NOTIONAL",
+                        block_reason="BELOW_10_USD_MIN_NOTIONAL",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        notional_usd=notional,
+                        quantity=qty,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        sleeve_remaining_usd=day_remaining,
+                        open_engine_symbols=already_open,
+                    )
                     continue
                 can_open, gate_reason = await self.engine._can_open_position(norm, notional, engine_id="DAY_V2")
                 if not can_open:
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=norm,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_ENGINE_GATE",
+                        block_reason=str(gate_reason or ""),
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        notional_usd=notional,
+                        quantity=qty,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        sleeve_remaining_usd=day_remaining,
+                        open_engine_symbols=already_open,
+                    )
                     logger.info("DAY_V2_VERIFIED_BLOCKED symbol=%s reason=%s", norm, gate_reason)
                     continue
 
@@ -2470,9 +2620,58 @@ class PortfolioEngineIntegration:
                     async with cash_lock:
                         claimed, claim_reason, reservation_id = _claim_verified_day()
                 if not claimed:
+                    diag_emitter.emit_decision_event(
+                        engine_id="DAY_V2",
+                        strategy="DAY",
+                        setup=sig.setup,
+                        symbol=norm,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_CLAIM",
+                        block_reason=str(claim_reason or ""),
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        notional_usd=notional,
+                        quantity=qty,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        sleeve_remaining_usd=day_remaining,
+                        open_engine_symbols=already_open,
+                    )
                     logger.info("DAY_V2_VERIFIED_CLAIM_BLOCKED symbol=%s reason=%s", norm, claim_reason)
                     continue
 
+                day_did = str(_uuid_diag.uuid4())
+                diag_emitter.emit_decision_event(
+                    engine_id="DAY_V2",
+                    strategy="DAY",
+                    setup=sig.setup,
+                    symbol=norm,
+                    signal_bar_open_ts=sig.bar_open_ts,
+                    signal_bar_close_ts=sig.bar_close_ts,
+                    disposition="PROSPECTIVE_ELIGIBLE_AT_DECISION",
+                    decision_id=day_did,
+                    opportunity_id=sig.opportunity_id,
+                    intent_id=str(reservation_id or ""),
+                    reservation_id=str(reservation_id or ""),
+                    signal_score=sig.score,
+                    close_price=sig.close_price,
+                    atr_15m=sig.atr_15m,
+                    detail=sig.detail,
+                    ask_price=ask_price,
+                    book_age_sec=book_age,
+                    notional_usd=notional,
+                    quantity=qty,
+                    equity_usd=eq_now,
+                    available_cash_usd=avail_now,
+                    sleeve_remaining_usd=day_remaining,
+                    open_engine_symbols=already_open,
+                )
                 day_sig = DayV2Signal(
                     symbol=norm,
                     setup=sig.setup,
@@ -2492,6 +2691,7 @@ class PortfolioEngineIntegration:
                     quantity=qty,
                     stop_price=day_sig.structural_anchor,
                     db_symbol=norm.replace("USDT", "-USDT"),
+                    decision_id=day_did,
                     reservation_id=str(reservation_id or ""),
                     adaptive={"setup": sig.setup, "regime": "verified_lead_lag", "verified_alpha": True, "detail": sig.detail},
                 )
@@ -2508,20 +2708,25 @@ class PortfolioEngineIntegration:
         if getattr(self, "engine", None) is None:
             return
         try:
+            from datetime import datetime, timezone
+
             from backend.config.day_entry_execution import ENTRY_AUTHORITY_SCALP_V2_CONFIRMED
             from backend.services.binance_scalp.config import get_scalp_config
             from backend.services.binance_scalp.structural_mode import live_entry_enabled
+            from backend.services.diagnostic_decision_emitter import get_decision_event_emitter
             from backend.services.scalp_v2.decision_log import record_scalp_decision
             from backend.services.scalp_v2.loss_breaker import check_scalp_loss_breaker
             from backend.services.scalp_v2.opportunity import arm_opportunity, mark_opportunity
             from backend.services.two_engine_capital import compute_snapshot, get_capital_shares, scalp_order_notional, symbol_marks
             from backend.services.verified_alpha_signals import (
+                SCALP_VERIFIED_CAPITULATION_SETUP,
                 VERIFIED_MAX_CONCURRENT_PER_ENGINE,
                 evaluate_scalp_verified_signals,
                 is_symbol_on_verified_cooldown,
                 verified_scalp_executable_edge,
             )
 
+            diag_emitter = get_decision_event_emitter()
             cfg = get_scalp_config()
             if not live_entry_enabled(cfg.resolved_structural_mode()):
                 return
@@ -2540,27 +2745,144 @@ class PortfolioEngineIntegration:
             if not signals:
                 return
 
+            eq_now = float(self.engine._total_equity or 0)
+            avail_now = float(self.engine._available_balance or 0)
             scalp_held = self.engine._engine_held_count("SCALP_V2")
             if scalp_held >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
+                for sig in signals:
+                    s_strat = "SCALP_CAP" if sig.setup == SCALP_VERIFIED_CAPITULATION_SETUP else "SCALP_LAG"
+                    norm_chk = sig.symbol[:-4] + "/USDT" if sig.symbol.endswith("USDT") else sig.symbol
+                    ex_pos = self.engine._find_position("SCALP_V2", norm_chk)
+                    is_open = ex_pos is not None and float(getattr(ex_pos, "quantity", 0) or 0) > 0 and str(getattr(ex_pos, "status", "ACTIVE") or "ACTIVE") != "DUST_PENDING"
+                    disp = "PROSPECTIVE_BLOCKED_SYMBOL_OPEN" if is_open else "PROSPECTIVE_BLOCKED_ENGINE_CAPACITY"
+                    diag_emitter.emit_decision_event(
+                        engine_id="SCALP_V2",
+                        strategy=s_strat,
+                        setup=sig.setup,
+                        symbol=sig.symbol,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition=disp,
+                        block_reason="SYMBOL_OPEN" if is_open else "ENGINE_CAPACITY",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                    )
                 return
 
             await self._await_exit_protection()
-            for sig in signals:
+            for idx_sig, sig in enumerate(signals):
+                s_strat = "SCALP_CAP" if sig.setup == SCALP_VERIFIED_CAPITULATION_SETUP else "SCALP_LAG"
                 if scalp_held >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
+                    for rem_sig in signals[idx_sig:]:
+                        rem_strat = "SCALP_CAP" if rem_sig.setup == SCALP_VERIFIED_CAPITULATION_SETUP else "SCALP_LAG"
+                        diag_emitter.emit_decision_event(
+                            engine_id="SCALP_V2",
+                            strategy=rem_strat,
+                            setup=rem_sig.setup,
+                            symbol=rem_sig.symbol,
+                            signal_bar_open_ts=rem_sig.bar_open_ts,
+                            signal_bar_close_ts=rem_sig.bar_close_ts,
+                            disposition="PROSPECTIVE_BLOCKED_ENGINE_CAPACITY",
+                            block_reason="ENGINE_CAPACITY_FILLED_IN_BATCH",
+                            opportunity_id=rem_sig.opportunity_id,
+                            signal_score=rem_sig.score,
+                            close_price=rem_sig.close_price,
+                            atr_15m=rem_sig.atr_15m,
+                            detail=rem_sig.detail,
+                            equity_usd=eq_now,
+                            available_cash_usd=avail_now,
+                        )
                     break
                 norm_key = sig.symbol
                 norm = norm_key[:-4] + "/USDT" if norm_key.endswith("USDT") else norm_key
                 existing = self.engine._find_position("SCALP_V2", norm)
                 if existing is not None and float(getattr(existing, "quantity", 0) or 0) > 0 and str(getattr(existing, "status", "ACTIVE") or "ACTIVE") != "DUST_PENDING":
+                    diag_emitter.emit_decision_event(
+                        engine_id="SCALP_V2",
+                        strategy=s_strat,
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_SYMBOL_OPEN",
+                        block_reason="SYMBOL_ALREADY_OPEN",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                    )
                     continue
                 if await asyncio.to_thread(is_symbol_on_verified_cooldown, db_path, "SCALP_V2", norm_key, now_ts=now_ts):
+                    diag_emitter.emit_decision_event(
+                        engine_id="SCALP_V2",
+                        strategy=s_strat,
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_COOLDOWN",
+                        block_reason="VERIFIED_COOLDOWN_ACTIVE",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                    )
                     continue
                 ask_price, book_age = await self._resolve_day_executable_price(norm_key)
                 if ask_price <= 0 or book_age is None or book_age > _DAY_V2_EXECUTABLE_PRICE_STALE_SEC:
+                    diag_emitter.emit_decision_event(
+                        engine_id="SCALP_V2",
+                        strategy=s_strat,
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_STALE_ASK",
+                        block_reason="STALE_OR_MISSING_ASK",
+                        opportunity_id=sig.opportunity_id,
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                    )
                     logger.warning("SCALP_V2_VERIFIED_STALE_ASK symbol=%s ask=%.8f age=%s", norm_key, ask_price, book_age)
                     continue
                 opp_id, blocked = arm_opportunity(db_path, norm, sig.setup, ask_price, engine_id="SCALP_V2")
                 if blocked:
+                    diag_emitter.emit_decision_event(
+                        engine_id="SCALP_V2",
+                        strategy=s_strat,
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_OPPORTUNITY",
+                        block_reason="OPPORTUNITY_ARM_BLOCKED",
+                        opportunity_id=str(opp_id or sig.opportunity_id),
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                    )
                     continue
                 snap_cap = compute_snapshot(
                     db_path,
@@ -2580,9 +2902,57 @@ class PortfolioEngineIntegration:
                     notional = 0.0
                 qty = notional / ask_price if ask_price > 0 else 0.0
                 if qty <= 0 or notional < 10.0:
+                    diag_emitter.emit_decision_event(
+                        engine_id="SCALP_V2",
+                        strategy=s_strat,
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_open_ts=sig.bar_open_ts,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        disposition="PROSPECTIVE_BLOCKED_MIN_NOTIONAL",
+                        block_reason="BELOW_10_USD_MIN_NOTIONAL",
+                        decision_id=str(opp_id or ""),
+                        opportunity_id=str(opp_id or sig.opportunity_id),
+                        intent_id=str(opp_id or ""),
+                        signal_score=sig.score,
+                        close_price=sig.close_price,
+                        atr_15m=sig.atr_15m,
+                        detail=sig.detail,
+                        ask_price=ask_price,
+                        book_age_sec=book_age,
+                        notional_usd=notional,
+                        quantity=qty,
+                        equity_usd=eq_now,
+                        available_cash_usd=avail_now,
+                        sleeve_remaining_usd=float(snap_cap.scalp.remaining_budget),
+                    )
                     mark_opportunity(db_path, norm, opp_id, "EXPIRED")
                     continue
+                diag_emitter.emit_decision_event(
+                    engine_id="SCALP_V2",
+                    strategy=s_strat,
+                    setup=sig.setup,
+                    symbol=norm_key,
+                    signal_bar_open_ts=sig.bar_open_ts,
+                    signal_bar_close_ts=sig.bar_close_ts,
+                    disposition="PROSPECTIVE_ELIGIBLE_AT_DECISION",
+                    decision_id=str(opp_id or ""),
+                    opportunity_id=str(opp_id or sig.opportunity_id),
+                    intent_id=str(opp_id or ""),
+                    signal_score=sig.score,
+                    close_price=sig.close_price,
+                    atr_15m=sig.atr_15m,
+                    detail=sig.detail,
+                    ask_price=ask_price,
+                    book_age_sec=book_age,
+                    notional_usd=notional,
+                    quantity=qty,
+                    equity_usd=eq_now,
+                    available_cash_usd=avail_now,
+                    sleeve_remaining_usd=float(snap_cap.scalp.remaining_budget),
+                )
                 logger.warning("SCALP_V2_VERIFIED_SIGNAL symbol=%s setup=%s %s ask=%.6f notional=%.2f", norm, sig.setup, sig.detail, ask_price, notional)
+                sub_started_utc = datetime.now(timezone.utc).isoformat()
                 result = await self.engine.execute_scalp_v2_buy_live(
                     norm,
                     qty,
@@ -2601,13 +2971,43 @@ class PortfolioEngineIntegration:
                 )
                 if result is not None:
                     scalp_held += 1
+                    res_dict = result if isinstance(result, dict) else {}
+                    diag_emitter.emit_order_lifecycle_event(
+                        engine_id="SCALP_V2",
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        outcome="ORDER_FILLED",
+                        decision_id=str(opp_id or ""),
+                        opportunity_id=str(opp_id or sig.opportunity_id),
+                        intent_id=str(opp_id or ""),
+                        exchange_order_id=str(res_dict.get("order_id") or ""),
+                        mystic_trade_id=str(res_dict.get("trade_id") or ""),
+                        order_submitted_at_utc=sub_started_utc,
+                        order_filled_at_utc=str(res_dict.get("timestamp") or datetime.now(timezone.utc).isoformat()),
+                        filled_price=float(res_dict.get("price") or ask_price),
+                        filled_qty=float(res_dict.get("quantity") or qty),
+                    )
                     record_scalp_decision(db_path, norm, "FILLED", sig.setup, cycle_ts=now_ts, detail={"setup": sig.setup, "detail": sig.detail, "opportunity_id": opp_id})
                 else:
+                    rej_reason = str(getattr(self.engine, "last_buy_reject_reason", "") or "")
+                    diag_emitter.emit_order_lifecycle_event(
+                        engine_id="SCALP_V2",
+                        setup=sig.setup,
+                        symbol=norm_key,
+                        signal_bar_close_ts=sig.bar_close_ts,
+                        outcome="ORDER_REJECTED",
+                        decision_id=str(opp_id or ""),
+                        opportunity_id=str(opp_id or sig.opportunity_id),
+                        intent_id=str(opp_id or ""),
+                        order_submitted_at_utc=sub_started_utc,
+                        reject_reason=rej_reason,
+                    )
                     logger.warning(
                         "SCALP_V2_VERIFIED_REJECTED symbol=%s setup=%s reason=%s opp=%s",
                         norm,
                         sig.setup,
-                        getattr(self.engine, "last_buy_reject_reason", ""),
+                        rej_reason,
                         opp_id,
                     )
                     mark_opportunity(db_path, norm, opp_id, "EXPIRED")

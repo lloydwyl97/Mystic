@@ -536,19 +536,54 @@ async def get_portfolio_performance() -> dict[str, Any]:
         cash = float(ledger.get("cash_balance", 0) or 0)
         positions = float(ledger.get("positions_value", 0) or 0)
 
+        acct_mode = str(ledger.get("account_execution_mode") or "").strip().lower()
+        non_strategy_exits = (
+            "DUST_WRITEOFF",
+            "ADMIN_POSITION_CLEAR",
+            "STALE_PRE_CORRECTION_POSITION_CLEAR",
+            "UNMATCHED_LOT_CLOSE",
+            "MANUAL_SELL",
+        )
+
         def _trades_from_sqlite():
             conn = None
             try:
                 conn = sqlite3.connect(DATABASE_PATH)
                 cursor = conn.cursor()
-                cursor.execute("""
-                    SELECT symbol, side, quantity, price, pnl, timestamp,
-                           COALESCE(sleeve, 'ACTIVE')
+                cols = {str(r[1]) for r in cursor.execute("PRAGMA table_info(paper_trades)").fetchall()}
+                pnl_expr = "COALESCE(pnl_usd_net, pnl)" if "pnl_usd_net" in cols else "pnl"
+                sleeve_expr = "COALESCE(sleeve, 'ACTIVE')" if "sleeve" in cols else "'ACTIVE'"
+                eng_expr = "COALESCE(engine_id, '')" if "engine_id" in cols else "''"
+                tid_expr = "COALESCE(trade_id, '')" if "trade_id" in cols else "''"
+                oid_expr = "COALESCE(order_id, '')" if "order_id" in cols else "''"
+                rsn_expr = "COALESCE(exit_reason, '')" if "exit_reason" in cols else "''"
+
+                clauses = ["UPPER(side) = 'SELL'", f"{pnl_expr} IS NOT NULL"]
+                params: list[Any] = []
+                if "mode" in cols and acct_mode in ("live", "paper"):
+                    clauses.append("LOWER(COALESCE(NULLIF(TRIM(mode), ''), ?)) = ?")
+                    params.extend([acct_mode, acct_mode])
+                if "counts_toward_realized" in cols:
+                    clauses.append("COALESCE(counts_toward_realized, 1) = 1")
+                ph = ",".join("?" for _ in non_strategy_exits)
+                if "exit_reason" in cols:
+                    clauses.append(f"UPPER(COALESCE(exit_reason, '')) NOT IN ({ph})")
+                    params.extend(non_strategy_exits)
+                if "exit_type" in cols:
+                    clauses.append(f"UPPER(COALESCE(exit_type, '')) NOT IN ({ph})")
+                    params.extend(non_strategy_exits)
+
+                cursor.execute(
+                    f"""
+                    SELECT symbol, side, quantity, price, {pnl_expr} AS net_pnl, timestamp,
+                           {sleeve_expr}, {eng_expr}, {tid_expr}, {oid_expr}, {rsn_expr}
                     FROM paper_trades
-                    WHERE UPPER(side) = 'SELL' AND pnl IS NOT NULL
+                    WHERE {" AND ".join(clauses)}
                     ORDER BY timestamp DESC
                     LIMIT 500
-                """)
+                    """,
+                    params,
+                )
                 return cursor.fetchall()
             except Exception as e:
                 logger.warning("Failed to fetch trades from SQLite for performance metrics: %s", e)
@@ -564,7 +599,7 @@ async def get_portfolio_performance() -> dict[str, Any]:
 
         total_trades = len(rows)
         wins = sum(1 for r in rows if r[4] is not None and float(r[4]) > 0)
-        losses = sum(1 for r in rows if r[4] is not None and float(r[4]) < 0)
+        losses = sum(1 for r in rows if r[4] is not None and float(r[4]) <= 0)
         win_rate = (wins / total_trades * 100) if total_trades > 0 else 0.0
 
         cutover_epoch = _get_sleeve_cutover_epoch()
@@ -577,6 +612,10 @@ async def get_portfolio_performance() -> dict[str, Any]:
                 "pnl": float(r[4]) if r[4] is not None else None,
                 "timestamp": r[5],
                 "sleeve": r[6] if len(r) > 6 else "ACTIVE",
+                "engine_id": r[7] if len(r) > 7 else "",
+                "trade_id": r[8] if len(r) > 8 else "",
+                "order_id": r[9] if len(r) > 9 else "",
+                "exit_reason": r[10] if len(r) > 10 else "",
                 "sleeve_era": "post" if cutover_epoch and _ts_after_cutover(r[5], cutover_epoch) else "legacy",
             }
             for r in rows[:50]

@@ -151,42 +151,88 @@ def _today_utc_start() -> datetime:
     return now.replace(hour=0, minute=0, second=0, microsecond=0)
 
 
-def _today_day_trade_stats() -> dict[str, Any]:
+def _build_strategy_sell_filter(
+    cols: set[str],
+    *,
+    acct_mode: str | None = None,
+    only_non_scalp: bool = False,
+) -> tuple[str, list[Any]]:
+    """Build consistent live/realized/non-admin SQL filter across both exit_type and exit_reason."""
+    pnl_expr = "COALESCE(pnl_usd_net, pnl)" if "pnl_usd_net" in cols else "pnl"
+    clauses = ["UPPER(side) = 'SELL'", f"{pnl_expr} IS NOT NULL"]
+    params: list[Any] = []
+    if "mode" in cols and acct_mode in ("live", "paper"):
+        clauses.append("LOWER(COALESCE(NULLIF(TRIM(mode), ''), ?)) = ?")
+        params.extend([acct_mode, acct_mode])
+    if "counts_toward_realized" in cols:
+        clauses.append("COALESCE(counts_toward_realized, 1) = 1")
+    ph = ",".join("?" for _ in _EXCLUDED_EXIT_TYPES)
+    if "exit_type" in cols:
+        clauses.append(f"UPPER(COALESCE(exit_type, '')) NOT IN ({ph})")
+        params.extend(_EXCLUDED_EXIT_TYPES)
+    if "exit_reason" in cols:
+        clauses.append(f"UPPER(COALESCE(exit_reason, '')) NOT IN ({ph})")
+        params.extend(_EXCLUDED_EXIT_TYPES)
+    if only_non_scalp and "engine_id" in cols:
+        clauses.append("UPPER(COALESCE(engine_id, '')) != 'SCALP_V2'")
+    return " AND ".join(clauses), params
+
+
+def _today_day_trade_stats(acct_mode: str | None = None) -> dict[str, Any]:
     import sqlite3
 
     from backend.database_schema import DATABASE_PATH
 
     today_start = _today_utc_start()
-    placeholders = ",".join("?" for _ in _EXCLUDED_EXIT_TYPES)
     conn = sqlite3.connect(DATABASE_PATH)
     try:
         cur = conn.cursor()
+        cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(paper_trades)").fetchall()}
+        pnl_expr = "COALESCE(pnl_usd_net, pnl)" if "pnl_usd_net" in cols else "pnl"
+        day_where, day_params = _build_strategy_sell_filter(cols, acct_mode=acct_mode, only_non_scalp=True)
         cur.execute(
-            f"""
-            SELECT pnl FROM paper_trades
-            WHERE side='SELL' AND timestamp >= ?
-              AND (exit_type IS NULL OR exit_type NOT IN ({placeholders}))
-            """,
-            (today_start.isoformat(), *_EXCLUDED_EXIT_TYPES),
+            f"SELECT {pnl_expr} FROM paper_trades WHERE timestamp >= ? AND {day_where}",
+            (today_start.isoformat(), *day_params),
         )
         pnls = [float(r[0]) for r in cur.fetchall() if r[0] is not None]
+
+        scalp_pnls: list[float] = []
+        if "engine_id" in cols:
+            all_where, all_params = _build_strategy_sell_filter(cols, acct_mode=acct_mode, only_non_scalp=False)
+            cur.execute(
+                f"SELECT {pnl_expr} FROM paper_trades WHERE timestamp >= ? AND UPPER(COALESCE(engine_id, '')) = 'SCALP_V2' AND {all_where}",
+                (today_start.isoformat(), *all_params),
+            )
+            scalp_pnls = [float(r[0]) for r in cur.fetchall() if r[0] is not None]
     finally:
         conn.close()
     sells = len(pnls)
     wins = sum(1 for p in pnls if p > 0)
+    losses = sum(1 for p in pnls if p <= 0)
     win_rate = (wins / sells * 100.0) if sells else 0.0
+    scalp_sells = len(scalp_pnls)
+    scalp_wins = sum(1 for p in scalp_pnls if p > 0)
+    scalp_losses = sum(1 for p in scalp_pnls if p <= 0)
+    scalp_win_rate = (scalp_wins / scalp_sells * 100.0) if scalp_sells else 0.0
     return {
         "today_start": today_start.isoformat(),
         "today_closed_sells": sells,
+        "today_wins": wins,
+        "today_losses": losses,
         "today_win_rate_pct": round(win_rate, 1),
-        "win_rate_basis": "sell_execution",
+        "today_scalp_closed_sells": scalp_sells,
+        "today_scalp_wins": scalp_wins,
+        "today_scalp_losses": scalp_losses,
+        "today_scalp_win_rate_pct": round(scalp_win_rate, 1),
+        "win_rate_basis": "net_pnl_after_fees",
     }
 
 
 def _performance_display_context() -> dict[str, Any]:
     """Current ledger + today (UTC) DAY stats only — no all-time figures."""
     ledger = _load_ledger_row()
-    today = _today_day_trade_stats()
+    acct_mode = str((ledger or {}).get("account_execution_mode") or "").strip().lower() or None
+    today = _today_day_trade_stats(acct_mode=acct_mode)
     if not ledger:
         return {
             "success": True,
@@ -269,18 +315,15 @@ def _historical_diagnostic_context() -> dict[str, Any]:
 
     base = _performance_display_context()
     data = dict(base.get("data") or {})
-    placeholders = ",".join("?" for _ in _EXCLUDED_EXIT_TYPES)
+    ledger = _load_ledger_row()
+    acct_mode = str((ledger or {}).get("account_execution_mode") or "").strip().lower() or None
     conn = sqlite3.connect(DATABASE_PATH)
     try:
         cur = conn.cursor()
-        cur.execute(
-            f"""
-            SELECT pnl FROM paper_trades
-            WHERE side='SELL'
-              AND (exit_type IS NULL OR exit_type NOT IN ({placeholders}))
-            """,
-            _EXCLUDED_EXIT_TYPES,
-        )
+        cols = {str(r[1]) for r in cur.execute("PRAGMA table_info(paper_trades)").fetchall()}
+        pnl_expr = "COALESCE(pnl_usd_net, pnl)" if "pnl_usd_net" in cols else "pnl"
+        where_sql, params = _build_strategy_sell_filter(cols, acct_mode=acct_mode, only_non_scalp=False)
+        cur.execute(f"SELECT {pnl_expr} FROM paper_trades WHERE {where_sql}", params)
         pnls = [float(r[0]) for r in cur.fetchall() if r[0] is not None]
     finally:
         conn.close()
@@ -292,7 +335,7 @@ def _historical_diagnostic_context() -> dict[str, Any]:
             "scope": _HISTORICAL_DIAGNOSTIC_SCOPE,
             "all_time_closed_sells": all_sells,
             "all_time_win_rate_pct": round(all_win_rate, 1),
-            "win_rate_basis": "sell_execution",
+            "win_rate_basis": "net_pnl_after_fees",
             "note": "HISTORICAL DIAGNOSTIC ONLY — not current operator performance.",
         }
     )
@@ -800,12 +843,15 @@ async def trade_pnl_hist(scope: str = Query("current")) -> Any:
 
             conn = None
             try:
+                ledger = _load_ledger_row()
+                acct_mode = str((ledger or {}).get("account_execution_mode") or "").strip().lower() or None
                 conn = sqlite3.connect(DATABASE_PATH)
+                cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(paper_trades)").fetchall()}
+                pnl_expr = "COALESCE(pnl_usd_net, pnl)" if "pnl_usd_net" in cols else "pnl"
+                where_sql, params = _build_strategy_sell_filter(cols, acct_mode=acct_mode, only_non_scalp=False)
                 cur = conn.execute(
-                    "SELECT pnl FROM paper_trades WHERE UPPER(side) = 'SELL' AND pnl IS NOT NULL "
-                    "AND COALESCE(exit_type, '') NOT IN "
-                    "('ADMIN_POSITION_CLEAR', 'STALE_PRE_CORRECTION_POSITION_CLEAR') "
-                    "ORDER BY timestamp DESC LIMIT 500"
+                    f"SELECT {pnl_expr} FROM paper_trades WHERE {where_sql} ORDER BY timestamp DESC LIMIT 500",
+                    params,
                 )
                 for row in cur.fetchall():
                     if row[0] is not None:

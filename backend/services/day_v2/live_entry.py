@@ -178,8 +178,13 @@ async def submit_day_v2_direct_entry(
         "ml_model_attribution": ml_attribution,
     }
 
+    from datetime import datetime, timezone
+
+    from backend.services.diagnostic_decision_emitter import get_decision_event_emitter
     from backend.services.portfolio_engine import normalize_symbol
 
+    client_oid = _uuid.uuid4().hex
+    submit_started_utc = datetime.now(timezone.utc).isoformat()
     result = await engine.execute_buy_fifo(
         symbol=normalize_symbol(symbol),
         quantity=qty,
@@ -192,19 +197,54 @@ async def submit_day_v2_direct_entry(
         decision_id=did,
         sleeve=str(sleeve or ""),
         entry_authority=ENTRY_AUTHORITY_DAY_V2_CONFIRMED,
-        client_order_id=_uuid.uuid4().hex,
+        client_order_id=client_oid,
         trailing_buy_intent_id="",
         fill_engine_id=DAY_V2_ENGINE_ID,
         fill_opportunity_id=str(signal.opportunity_id or ""),
     )
     if not result:
+        rej = day_v2_submit_reject_reason(engine)
+        get_decision_event_emitter().emit_order_lifecycle_event(
+            engine_id=DAY_V2_ENGINE_ID,
+            setup=str(signal.setup or ""),
+            symbol=symbol,
+            signal_bar_close_ts=int(signal.signal_bar_ts or 0) + 60,
+            outcome="ORDER_REJECTED",
+            decision_id=did,
+            opportunity_id=str(signal.opportunity_id or ""),
+            intent_id=str(reservation_id or ""),
+            reservation_id=str(reservation_id or ""),
+            client_order_id=client_oid,
+            order_submitted_at_utc=submit_started_utc,
+            reject_reason=str(rej or ""),
+        )
         logger.info(
             "DAY_V2_DIRECT_SUBMIT_REJECTED symbol=%s setup=%s reject=%s",
             symbol,
             signal.setup,
-            day_v2_submit_reject_reason(engine),
+            rej,
         )
         return None
+
+    filled_utc = str(result.get("timestamp") or datetime.now(timezone.utc).isoformat())
+    get_decision_event_emitter().emit_order_lifecycle_event(
+        engine_id=DAY_V2_ENGINE_ID,
+        setup=str(signal.setup or ""),
+        symbol=symbol,
+        signal_bar_close_ts=int(signal.signal_bar_ts or 0) + 60,
+        outcome="ORDER_FILLED",
+        decision_id=did,
+        opportunity_id=str(signal.opportunity_id or ""),
+        intent_id=str(reservation_id or ""),
+        reservation_id=str(reservation_id or ""),
+        client_order_id=client_oid,
+        exchange_order_id=str(result.get("order_id") or ""),
+        mystic_trade_id=str(result.get("trade_id") or ""),
+        order_submitted_at_utc=submit_started_utc,
+        order_filled_at_utc=filled_utc,
+        filled_price=float(result.get("price") or ask),
+        filled_qty=float(result.get("quantity") or qty),
+    )
 
     # Mark the DAY V2 opportunity consumed so the same move cannot re-enter.
     try:
