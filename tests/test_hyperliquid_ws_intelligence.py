@@ -540,3 +540,29 @@ def test_prospective_subsecond_ts_fix_ws_flow_before_decision_and_defect_regress
     )
     assert estimate(str(trading_db), "DAY_V2", "XRP/USDT", "BTC_LEAD_LAG_CATCHUP", "verified_lead_lag", "trade_net", now=decision_ts + 3610.0)["n"] > 0.0
     assert apply_resolved_entry_policy_labels(str(trading_db), now=decision_ts + 3610.0) == 0
+
+
+def test_historical_as_of_signal_eval_not_starved_by_subsequent_bars(tmp_path: Path) -> None:
+    """Regression: `_load_closed_1m_bars` must bound `ts <= as_of` before `LIMIT`."""
+    from backend.services.verified_alpha_signals import evaluate_day_verified_signals
+
+    trading_db = tmp_path / "mystic_trading_asof.db"
+    decision_ts = ((int(FREEZE_EPOCH) + 216000) // 900) * 900
+    with sqlite3.connect(str(trading_db)) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL, ts TEXT)")
+        for k in range(-95, 120):
+            ep = decision_ts + k * 60
+            ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+            if k < 0:
+                btc_px = 60000.0 if k < -15 else 60000.0 * (1.0 + 0.0075 * ((k + 16) / 16.0))
+                xrp_px = 0.9450 if k < -15 else 0.9450 * (1.0 + 0.0020 * ((k + 16) / 16.0))
+            else:
+                btc_px, xrp_px = 60480.0, 0.9470
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('BTC-USDT','1m',?,?,?,?,15.0,?)", (btc_px - 5, btc_px + 5, btc_px - 10, btc_px, ts_str))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('XRP-USDT','1m',?,?,?,?,2000.0,?)", (xrp_px, xrp_px + 0.001, xrp_px - 0.001, xrp_px, ts_str))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('ETH-USDT','1m',1650,1651,1649,1650,10,?)", (ts_str,))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('SOL-USDT','1m',73,73.1,72.9,73,10,?)", (ts_str,))
+        conn.commit()
+
+    sigs = evaluate_day_verified_signals(str(trading_db), now_ts=float(decision_ts))
+    assert any(s.symbol == "XRPUSDT" and s.setup == "BTC_LEAD_LAG_CATCHUP" for s in sigs)

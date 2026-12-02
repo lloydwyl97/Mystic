@@ -120,15 +120,34 @@ def _load_closed_1m_bars(db_path: str, symbol: str, *, limit: int = 80, as_of: f
     except sqlite3.Error:
         return []
     try:
+        probe = conn.execute(
+            f"""
+            SELECT ts
+            FROM feature_ohlcv
+            WHERE symbol IN ({placeholders}) AND interval = '1m'
+            ORDER BY ts DESC
+            LIMIT 1
+            """,
+            variants,
+        ).fetchone()
+        if probe is None:
+            return []
+        sample_ts = probe[0]
+        if isinstance(sample_ts, (int, float)):
+            as_of_bound: Any = float(as_of) * 1000.0 if float(sample_ts) > 1e12 else float(as_of)
+        elif "T" in str(sample_ts)[:13]:
+            as_of_bound = datetime.fromtimestamp(float(as_of), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.999999Z")
+        else:
+            as_of_bound = datetime.fromtimestamp(float(as_of), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.999999")
         rows = conn.execute(
             f"""
             SELECT ts, open, high, low, close, volume
             FROM feature_ohlcv
-            WHERE symbol IN ({placeholders}) AND interval = '1m'
+            WHERE symbol IN ({placeholders}) AND interval = '1m' AND ts <= ?
             ORDER BY ts DESC
             LIMIT ?
             """,
-            (*variants, int(limit) + 5),
+            (*variants, as_of_bound, int(limit) + 5),
         ).fetchall()
     except sqlite3.Error:
         return []
