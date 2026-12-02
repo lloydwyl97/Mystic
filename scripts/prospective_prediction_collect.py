@@ -132,6 +132,7 @@ def main() -> int:
     ap.add_argument("--health-file", default=str(DEFAULT_HEALTH_PATH))
     ap.add_argument("--derivatives-db", default=str(DEFAULT_DERIVATIVES_DB))
     ap.add_argument("--lock-file", default="/tmp/mystic_prospective_collector.flock")
+    ap.add_argument("--scan-bars", type=int, default=3)
     ap.add_argument("--summary-only", action="store_true")
     args = ap.parse_args()
 
@@ -156,6 +157,7 @@ def main() -> int:
                 health_path=health_path,
                 derivatives_db_path=args.derivatives_db,
                 models=models,
+                recent_scan_bars=args.scan_bars,
             )
             print(json.dumps(summary))
         return 0

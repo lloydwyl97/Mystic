@@ -971,6 +971,13 @@ def _apply_resolved_v2_on_conn(
     if has_pending is None:
         return 0
 
+    # Acquire the write lock up front (`BEGIN IMMEDIATE`) when not already inside a caller's
+    # write transaction so SQLite WAL honors `busy_timeout` instead of failing mid-savepoint
+    # with `SQLITE_BUSY_SNAPSHOT` (`database is locked`) after a concurrent writer commits.
+    if not conn.in_transaction:
+        conn.commit()
+        conn.execute("BEGIN IMMEDIATE")
+
     all_rows = _fetch_episode_rows(conn)
     plan = plan_causal_v2_episodes(all_rows, cutoff=cutoff)
 

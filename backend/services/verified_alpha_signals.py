@@ -335,24 +335,31 @@ def is_symbol_on_verified_cooldown(
     except sqlite3.Error:
         return False
     try:
-        row = conn.execute(
+        cols = {str(r[1]) for r in conn.execute("PRAGMA table_info(paper_trades)")}
+        mode_clause = ""
+        if "mode" in cols and str(os.getenv("TRADING_MODE", "") or "").strip().lower() == "live":
+            mode_clause = " AND UPPER(COALESCE(NULLIF(TRIM(mode), ''), 'LIVE')) = 'LIVE'"
+        rows = conn.execute(
             f"""
             SELECT timestamp
             FROM paper_trades
-            WHERE UPPER(COALESCE(engine_id, '')) = ? AND symbol IN ({placeholders})
-            ORDER BY rowid DESC
-            LIMIT 1
+            WHERE UPPER(COALESCE(engine_id, '')) = ? AND symbol IN ({placeholders}){mode_clause}
+            ORDER BY timestamp DESC, rowid DESC
+            LIMIT 20
             """,
             (str(engine_id or "").upper(), *variants),
-        ).fetchone()
+        ).fetchall()
     except sqlite3.Error:
         return False
     finally:
         conn.close()
-    if not row or not row[0]:
-        return False
-    last_ts = _parse_ts_epoch(row[0])
-    return last_ts > 0.0 and (moment - last_ts) < float(cooldown_sec)
+    for row in rows:
+        if not row or not row[0]:
+            continue
+        last_ts = _parse_ts_epoch(row[0])
+        if last_ts > 0.0 and 0.0 <= (moment - last_ts) < float(cooldown_sec):
+            return True
+    return False
 
 
 def verified_alpha_only_enabled() -> bool:

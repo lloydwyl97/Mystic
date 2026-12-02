@@ -37,6 +37,7 @@ from typing import Any
 import numpy as np
 
 from backend.research.hyperliquid_collector import DEFAULT_DERIVATIVES_DB, causal_derivatives_asof
+from backend.research.hyperliquid_ws_collector import causal_ws_flow_asof
 from backend.research.prospective_ledger import (
     DEFAULT_PATH,
     FROZEN_SPEC,
@@ -209,6 +210,7 @@ def _load_bars(
     *,
     since_epoch: float | None = None,
     until_epoch: float | None = None,
+    include_subsecond_at_until: bool = True,
 ) -> dict[str, dict[int, tuple[float, float, float, float, float]]]:
     out: dict[str, dict[int, tuple[float, float, float, float, float]]] = {}
     clauses = ["symbol=?", "interval='1m'"]
@@ -218,7 +220,13 @@ def _load_bars(
         tail.append(datetime.fromtimestamp(float(since_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
     if until_epoch is not None:
         clauses.append("ts<=?")
-        tail.append(datetime.fromtimestamp(float(until_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S"))
+        until_str = datetime.fromtimestamp(float(until_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        if include_subsecond_at_until:
+            # Production `feature_ohlcv.ts` uses `YYYY-MM-DD HH:MM:SS.000000` (26 chars);
+            # without `.999999`, lexicographical `ts <= 'YYYY-MM-DD HH:MM:SS'` drops the
+            # exact `until_epoch` candle (`ep <= int(until_epoch)` still enforces integer ceiling).
+            until_str = f"{until_str}.999999"
+        tail.append(until_str)
     where_sql = " AND ".join(clauses)
     for base, sym in (("BTC", "BTC-USDT"), ("ETH", "ETH-USDT"), ("SOL", "SOL-USDT"), ("XRP", "XRP-USDT")):
         book: dict[int, tuple[float, float, float, float, float]] = {}
@@ -327,7 +335,7 @@ def fit_frozen_models(trading_db_path: str | Path) -> dict[str, FrozenStrategyMo
     """
     conn = _open_trading_ro(trading_db_path)
     try:
-        bars = _load_bars(conn, until_epoch=FREEZE_EPOCH)
+        bars = _load_bars(conn, until_epoch=FREEZE_EPOCH, include_subsecond_at_until=False)
     finally:
         conn.close()
 
@@ -1201,20 +1209,27 @@ def _resolve_pending_rows(
     return resolved_count, last_res_utc
 
 
-def _candidate_decision_closes(trading_conn: sqlite3.Connection, moment: float) -> list[float]:
-    """Identify up to ``RECENT_SCAN_BARS`` closed BTC 1m boundaries ``<= moment``."""
-    cutoff = datetime.fromtimestamp(max(0.0, moment - 600.0), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+def _candidate_decision_closes(
+    trading_conn: sqlite3.Connection,
+    moment: float,
+    *,
+    scan_bars: int = RECENT_SCAN_BARS,
+) -> list[float]:
+    """Identify up to ``scan_bars`` closed BTC 1m boundaries ``<= moment``."""
+    n_bars = max(1, int(scan_bars))
+    lookback = max(600.0, float(n_bars + 4) * 60.0)
+    cutoff = datetime.fromtimestamp(max(0.0, moment - lookback), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
     opens: list[int] = []
     for (ts,) in trading_conn.execute(
         "SELECT ts FROM feature_ohlcv WHERE symbol='BTC-USDT' AND interval='1m' AND ts>=? ORDER BY ts DESC LIMIT ?",
-        (cutoff, RECENT_SCAN_BARS + 2),
+        (cutoff, n_bars + 2),
     ):
         ep = int(_parse_epoch(ts))
         if ep > 0 and (ep + 60) <= moment:
             opens.append(ep)
     if not opens:
         return [moment]
-    return [float(op + 60) for op in sorted(set(opens))[-RECENT_SCAN_BARS:]]
+    return [float(op + 60) for op in sorted(set(opens))[-n_bars:]]
 
 
 def write_health_snapshot(
@@ -1236,6 +1251,7 @@ def run_collection_cycle(
     derivatives_db_path: str | Path = DEFAULT_DERIVATIVES_DB,
     now_ts: float | None = None,
     models: dict[str, FrozenStrategyModels] | None = None,
+    recent_scan_bars: int = RECENT_SCAN_BARS,
 ) -> dict[str, Any]:
     """Execute one strictly causal prospective capture + resolution pass."""
     moment = float(now_ts if now_ts is not None else time.time())
@@ -1249,7 +1265,7 @@ def run_collection_cycle(
     inserted = duplicate = skipped_expired = 0
     seen_signals = 0
     try:
-        eval_closes = _candidate_decision_closes(trading_conn, moment)
+        eval_closes = _candidate_decision_closes(trading_conn, moment, scan_bars=recent_scan_bars)
         seen_keys: set[tuple[str, str, int]] = set()
         all_sigs: list[VerifiedAlphaSignal] = []
         for close_ts in eval_closes:
@@ -1311,9 +1327,17 @@ def run_collection_cycle(
             actual_acct_ret_per_eq_min = (float(actual_alloc_frac) * float(preds["predicted_net"])) / horizon_min if actual_alloc_frac is not None else None
             turnover_score = pos_ret_per_dollar_min
             risk_turnover_score = turnover_score / max(float(preds["predicted_mae"]), 1e-6)
+            btc_ws_flow = causal_ws_flow_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin="BTC")
+            fol_ws_flow = causal_ws_flow_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin=base_sym)
+            asof_parts.append(f"hl_ws_btc_avail={btc_ws_flow.get('availability', 'ABSENT')}")
+            asof_parts.append(f"hl_ws_btc_first_finalized={btc_ws_flow.get('first_finalized_available_at_utc') or 'UNFINALIZED'}")
+            asof_parts.append(f"hl_ws_fol_avail={fol_ws_flow.get('availability', 'ABSENT')}")
+            asof_parts.append(f"hl_ws_fol_first_finalized={fol_ws_flow.get('first_finalized_available_at_utc') or 'UNFINALIZED'}")
             deriv_ctx = {
                 "btc": causal_derivatives_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin="BTC"),
                 "follower": causal_derivatives_asof(decision_ts, derivatives_db_path=derivatives_db_path, coin=base_sym),
+                "btc_ws_continuous_flow": btc_ws_flow,
+                "follower_ws_continuous_flow": fol_ws_flow,
             }
             feature_record = {
                 "setup": sig.setup,

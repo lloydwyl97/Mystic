@@ -127,6 +127,8 @@ CREATE TABLE IF NOT EXISTS hyperliquid_seen_trades (
     tid INTEGER NOT NULL,
     trade_sig TEXT NOT NULL DEFAULT '',
     first_seen_at_utc TEXT NOT NULL,
+    notional_usd REAL,
+    side_code TEXT,
     PRIMARY KEY(coin, time_ms, tid, trade_sig)
 );
 CREATE INDEX IF NOT EXISTS ix_hl_seen_coin_time ON hyperliquid_seen_trades(coin, time_ms);
@@ -186,6 +188,10 @@ _SNAPSHOT_MIGRATIONS: tuple[tuple[str, str], ...] = (
 )
 
 _FUNDING_MIGRATIONS: tuple[tuple[str, str], ...] = (("provenance", "TEXT NOT NULL DEFAULT 'HISTORICAL_BACKFILL'"),)
+_SEEN_TRADES_MIGRATIONS: tuple[tuple[str, str], ...] = (
+    ("notional_usd", "REAL"),
+    ("side_code", "TEXT"),
+)
 
 
 def _utcnow() -> str:
@@ -244,6 +250,10 @@ def connect_derivatives_db(path: Path | str = DEFAULT_DERIVATIVES_DB) -> sqlite3
     for col, col_def in _FUNDING_MIGRATIONS:
         if col not in fund_cols:
             conn.execute(f"ALTER TABLE hyperliquid_funding_history ADD COLUMN {col} {col_def}")
+    seen_cols = {row[1] for row in conn.execute("PRAGMA table_info(hyperliquid_seen_trades)")}
+    for col, col_def in _SEEN_TRADES_MIGRATIONS:
+        if col not in seen_cols:
+            conn.execute(f"ALTER TABLE hyperliquid_seen_trades ADD COLUMN {col} {col_def}")
     conn.commit()
     return conn
 
@@ -423,7 +433,7 @@ def _deduplicate_recent_trades(
     buy_ntl = sell_ntl = 0.0
     new_buy_ntl = new_sell_ntl = 0.0
     count = prev_seen_count = new_count = 0
-    to_insert: list[tuple[str, int, int, str, str]] = []
+    to_insert: list[tuple[str, int, int, str, str, float, str]] = []
 
     for comp_key, tms, _tid, ntl, side in parsed:
         count += 1
@@ -447,14 +457,14 @@ def _deduplicate_recent_trades(
             new_buy_ntl += ntl
         elif side == "A":
             new_sell_ntl += ntl
-        to_insert.append((comp_key[0], comp_key[1], comp_key[2], comp_key[3], avail_iso))
+        to_insert.append((comp_key[0], comp_key[1], comp_key[2], comp_key[3], avail_iso, float(ntl), side))
 
     if to_insert:
         conn.executemany(
             """
             INSERT OR IGNORE INTO hyperliquid_seen_trades
-            (coin, time_ms, tid, trade_sig, first_seen_at_utc)
-            VALUES (?, ?, ?, ?, ?)
+            (coin, time_ms, tid, trade_sig, first_seen_at_utc, notional_usd, side_code)
+            VALUES (?, ?, ?, ?, ?, ?, ?)
             """,
             to_insert,
         )
@@ -552,7 +562,9 @@ def _latest_closed_spot_prices(trading_db_path: str | Path | None, as_of_epoch: 
     if not p.exists():
         return {}
     out: dict[str, float] = {}
-    max_open_iso = datetime.fromtimestamp(float(as_of_epoch) - 60.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+    # Include `.999999` so `feature_ohlcv.ts` stored as `YYYY-MM-DD HH:MM:SS.000000`
+    # matches `ts <= max_open_iso` while strictly requiring `open + 60.0 <= as_of_epoch`.
+    max_open_iso = datetime.fromtimestamp(float(as_of_epoch) - 60.0, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S") + ".999999"
     try:
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=10.0)
     except sqlite3.Error:

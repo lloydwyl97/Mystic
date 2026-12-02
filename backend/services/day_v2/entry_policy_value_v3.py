@@ -1743,6 +1743,11 @@ def apply_resolved_entry_policy_v3_labels(
 
         touched_cells: set[tuple[str, str]] = set()
         applied = 0
+        # End any deferred read snapshot and acquire a fresh write lock (`BEGIN IMMEDIATE`)
+        # so SQLite WAL waits up to `timeout=30.0` instead of failing with `SQLITE_BUSY_SNAPSHOT`.
+        if not conn.in_transaction:
+            conn.commit()
+            conn.execute("BEGIN IMMEDIATE")
         conn.execute("SAVEPOINT mystic_entry_policy_v3")
         try:
             for r in pending_rows:
