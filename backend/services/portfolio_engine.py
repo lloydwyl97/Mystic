@@ -1674,6 +1674,7 @@ class OpenPosition:
     tp1_hit: bool = False
     highest_price: float = 0.0
     highest_price_at: float = 0.0
+    highest_price_at_source: str = ""
     lowest_price: float = 0.0  # For MAE (max adverse excursion) diagnostics
     atr_at_entry: float = 0.0
     entry_bar_timestamp: int = 0
@@ -7960,9 +7961,47 @@ class PortfolioEngine:
             _trade_for_settle = str(getattr(position, "trade_id", "") or "")
             _settled_now = entry_is_settled(self.db_path, _trade_for_settle)
             _pending_now = peek_unsettled_learns(self.db_path, _trade_for_settle) if _settled_now else []
+            _hold_min_val = (float(record.hold_seconds) / 60.0) if record.hold_seconds else None
+            _hw_at = float(getattr(position, "highest_price_at", 0.0) or 0.0)
+            _hw_src = str(getattr(position, "highest_price_at_source", "") or "")
+            _entry_epoch = float(record.entry_timestamp or getattr(position, "entry_time", 0.0) or 0.0)
+            _exit_epoch = float(record.exit_timestamp or 0.0)
+            # If the peak came from a 1m OHLCV candle, attempt to resolve an exact
+            # intratrade tape print strictly inside [_entry_epoch, _exit_epoch] before
+            # falling back to coarse candle provenance (which never fabricates exact timing).
+            if hi > float(entry_px or 0.0) + 1e-12 and _entry_epoch > 0.0 and _hw_src in ("", "APPROXIMATE_1M_CANDLE"):
+                with contextlib.suppress(Exception):
+                    from backend.services.day_order_flow_tape import read_tape
+
+                    _tape_end = _exit_epoch if _exit_epoch > _entry_epoch else time.time()
+                    _prints = read_tape(symbol, since_ts=_entry_epoch, until_ts=_tape_end)
+                    _exact_ts = [float(p.trade_ts) for p in (_prints or []) if _entry_epoch <= float(p.trade_ts) <= _tape_end and float(p.price) >= float(hi) - 1e-12]
+                    if _exact_ts:
+                        _hw_at = min(_exact_ts)
+                        _hw_src = "EXACT_TRADE_TAPE"
+            _approx_candle_open_min: float | None = None
+            if hi <= float(entry_px or 0.0) + 1e-12 and _entry_epoch > 0.0:
+                _time_to_mfe_min: float | None = 0.0
+                _hw_src = _hw_src or "ENTRY_FILL"
+            elif _hw_at > 0.0 and _entry_epoch > 0.0 and _hw_at >= _entry_epoch:
+                _elapsed_min = max(0.0, (_hw_at - _entry_epoch) / 60.0)
+                if _hold_min_val is not None:
+                    _elapsed_min = min(_elapsed_min, _hold_min_val)
+                if _hw_src == "APPROXIMATE_1M_CANDLE":
+                    _time_to_mfe_min = None
+                    _approx_candle_open_min = _elapsed_min
+                else:
+                    _time_to_mfe_min = _elapsed_min
+                    _hw_src = _hw_src or "EXACT_BOOK_MARK"
+            else:
+                _time_to_mfe_min = None
+                _hw_src = _hw_src or "UNAVAILABLE"
             extra_payload["entry_settled"] = _settled_now
             extra_payload["strategy_terminal"] = bool(_settled_now and not _pending_now)
             extra_payload["trade_id"] = _trade_for_settle
+            extra_payload["mfe_timing_source"] = _hw_src
+            extra_payload["mfe_peak_min"] = _time_to_mfe_min
+            extra_payload["mfe_peak_candle_open_min"] = _approx_candle_open_min
             record_trade_outcome(record, db_path=self.db_path, mode_override=(TradingMode.LIVE if self._live_execution_enabled else None))
             try:
                 from backend.services.adaptive_learning import learn_from_close
@@ -7994,19 +8033,6 @@ class PortfolioEngine:
                         structural_emphasis=float(_adapt_dec.get("structural_emphasis") or 1.0),
                     )
                     _continuation = continuation_ratio(entry_price=float(entry_px or 0.0), highest_price=float(hi or 0.0), objective=_objective)
-                _hold_min_val = (float(record.hold_seconds) / 60.0) if record.hold_seconds else None
-                _hw_at = float(getattr(position, "highest_price_at", 0.0) or 0.0)
-                _entry_epoch = float(record.entry_timestamp or getattr(position, "entry_time", 0.0) or 0.0)
-                if _hw_at > 0.0 and _entry_epoch > 0.0 and _hw_at >= _entry_epoch:
-                    _time_to_mfe_min = max(0.0, (_hw_at - _entry_epoch) / 60.0)
-                    if _hold_min_val is not None:
-                        _time_to_mfe_min = min(_time_to_mfe_min, _hold_min_val)
-                elif hi <= float(entry_px or 0.0) + 1e-12 and _entry_epoch > 0.0:
-                    _time_to_mfe_min = 0.0
-                else:
-                    # Missing highest_price_at on a positive-MFE legacy/recovered lot:
-                    # leave None rather than fabricating hold_min as MFE peak time.
-                    _time_to_mfe_min = None
                 _learn_kwargs = {
                     "engine": str(_prov.get("engine_id") or ""),
                     "symbol": symbol,
@@ -8033,7 +8059,8 @@ class PortfolioEngine:
                     "entry_price": record.entry_price,
                     "quantity": record.quantity,
                     "highest_price": hi,
-                    "highest_price_at": float(getattr(position, "highest_price_at", 0.0) or 0.0),
+                    "highest_price_at": _hw_at,
+                    "highest_price_at_source": _hw_src,
                     "lowest_price": lo,
                     "entry_timestamp": record.entry_timestamp,
                     "exit_timestamp": record.exit_timestamp,
@@ -9990,6 +10017,7 @@ class PortfolioEngine:
                     pos.highest_price = max(prev_hi, mark_high)
                     if pos.highest_price > prev_hi:
                         pos.highest_price_at = time.time()
+                        pos.highest_price_at_source = "EXACT_BOOK_MARK"
                     current_low = float(getattr(pos, "lowest_price", 0) or 0)
                     pos.lowest_price = mark_low if current_low <= 0 else min(current_low, mark_low)
             self._clear_buy_fill_marks(trade_id, cash=cash, high=high, low=low, fee=fee)
@@ -10462,24 +10490,41 @@ class PortfolioEngine:
             (float(item.trade_ts) for item in prints if float(item.price) >= high - 1e-12),
             default=float(fill_ts),
         )
+        matched_pos: OpenPosition | None = None
         for pos in lots:
             if str(getattr(pos, "trade_id", "") or "") == str(trade_id):
                 prev_hi = float(getattr(pos, "highest_price", 0) or 0)
                 pos.highest_price = high
                 if high > prev_hi:
                     pos.highest_price_at = peak_print_ts
+                    pos.highest_price_at_source = "EXACT_TRADE_TAPE" if high > float(fill_price) + 1e-12 else "ENTRY_FILL"
                 elif float(getattr(pos, "highest_price_at", 0.0) or 0.0) <= 0.0 and high <= float(fill_price) + 1e-12:
                     pos.highest_price_at = float(fill_ts)
+                    pos.highest_price_at_source = "ENTRY_FILL"
                 pos.lowest_price = low
+                matched_pos = pos
         with contextlib.suppress(Exception), connect_rw(self.db_path) as conn:
-            conn.execute(
-                """
+            if matched_pos is not None:
+                from backend.services.day_inventory_recovery import thesis_json_for_position
+
+                _tjson = json.dumps(thesis_json_for_position(matched_pos), separators=(",", ":"))
+                conn.execute(
+                    """
+                    UPDATE portfolio_engine_positions
+                    SET highest_price=?, lowest_price=?, thesis_json=?
+                    WHERE trade_id=?
+                    """,
+                    (high, low, _tjson, str(trade_id)),
+                )
+            else:
+                conn.execute(
+                    """
                     UPDATE portfolio_engine_positions
                     SET highest_price=?, lowest_price=?
                     WHERE trade_id=?
                     """,
-                (high, low, str(trade_id)),
-            )
+                    (high, low, str(trade_id)),
+                )
             conn.commit()
 
     async def _refresh_partial_buy_before_sell(self, position: Any) -> None:
@@ -11285,6 +11330,7 @@ class PortfolioEngine:
                 exit_residual_reason=str(thesis_payload.get("exit_residual_reason") or ""),
                 exit_residual_since=float(thesis_payload.get("exit_residual_since") or 0.0),
                 highest_price_at=float(thesis_payload.get("highest_price_at") or 0.0),
+                highest_price_at_source=str(thesis_payload.get("highest_price_at_source") or ""),
                 entry_decision_id=entry_decision_id,
                 entry_intent_id=entry_intent_id,
                 entry_reservation_id=entry_reservation_id,
@@ -19127,16 +19173,40 @@ class PortfolioEngine:
                     hist_high,
                 )
                 if position.highest_price > old_high:
-                    if hist_high > 0.0 and abs(position.highest_price - hist_high) <= 1e-12 and hist_high_ts > 0.0:
-                        position.highest_price_at = hist_high_ts
-                    elif kline_high and abs(position.highest_price - float(kline_high)) <= 1e-12 and mark_info.get("kline_1m_open_time"):
-                        _ko = float(mark_info["kline_1m_open_time"])
-                        _ko = _ko / 1000.0 if _ko > 1e12 else _ko
-                        position.highest_price_at = max(entry_ts, _ko)
+                    _obs_epoch = float(obs_ts) if isinstance(obs_ts, (int, float)) and float(obs_ts) > 0 else time.time()
+                    if float(current_price) >= position.highest_price - 1e-12:
+                        position.highest_price_at = _obs_epoch
+                        position.highest_price_at_source = "EXACT_BOOK_MARK"
                     else:
-                        position.highest_price_at = float(obs_ts) if isinstance(obs_ts, (int, float)) and float(obs_ts) > 0 else time.time()
+                        # Peak came from a 1m OHLCV candle (`hist_high` or `kline_high`) rather than
+                        # the live mid mark: try exact trade-tape prints first, otherwise stamp coarse
+                        # 1m candle provenance so OHLCV never masquerades as exact sub-minute timing.
+                        _exact_tape_ts: float | None = None
+                        if entry_ts > 0.0:
+                            with contextlib.suppress(Exception):
+                                from backend.services.day_order_flow_tape import read_tape
+
+                                _tprints = read_tape(symbol, since_ts=entry_ts, until_ts=_obs_epoch)
+                                _hits = [float(p.trade_ts) for p in (_tprints or []) if entry_ts <= float(p.trade_ts) <= _obs_epoch and float(p.price) >= position.highest_price - 1e-12]
+                                if _hits:
+                                    _exact_tape_ts = min(_hits)
+                        if _exact_tape_ts is not None:
+                            position.highest_price_at = _exact_tape_ts
+                            position.highest_price_at_source = "EXACT_TRADE_TAPE"
+                        elif hist_high > 0.0 and abs(position.highest_price - hist_high) <= 1e-12 and hist_high_ts > 0.0:
+                            position.highest_price_at = hist_high_ts
+                            position.highest_price_at_source = "APPROXIMATE_1M_CANDLE"
+                        elif kline_high and abs(position.highest_price - float(kline_high)) <= 1e-12 and mark_info.get("kline_1m_open_time"):
+                            _ko = float(mark_info["kline_1m_open_time"])
+                            _ko = _ko / 1000.0 if _ko > 1e12 else _ko
+                            position.highest_price_at = max(entry_ts, _ko)
+                            position.highest_price_at_source = "APPROXIMATE_1M_CANDLE"
+                        else:
+                            position.highest_price_at = _obs_epoch
+                            position.highest_price_at_source = "EXACT_BOOK_MARK"
                 elif float(getattr(position, "highest_price_at", 0.0) or 0.0) <= 0.0 and entry_ts > 0.0 and position.highest_price <= float(position.entry_price or 0.0) + 1e-12:
                     position.highest_price_at = entry_ts
+                    position.highest_price_at_source = "ENTRY_FILL"
                 if not hasattr(position, "lowest_price") or position.lowest_price <= 0:
                     position.lowest_price = min(position.entry_price, current_price)
                 else:

@@ -34,12 +34,28 @@ def first_full_minute_epoch(entry_epoch: float) -> float:
     return float((int(entry_epoch) // 60 + 1) * 60)
 
 
-def kline_open_is_post_entry(entry_epoch: float, kline_open_epoch: float | None) -> bool:
-    """True only when the 1m candle opened at or after the first full minute after entry.
+def last_full_minute_open_before_exit(exit_epoch: float) -> float:
+    """Latest 1m candle open whose full `[open, open + 60)` bar closed `<= exit_epoch`.
+
+    Excludes the exit candle `[floor_60(exit_epoch), floor_60(exit_epoch) + 60)` so
+    post-exit intraminute prints can never contaminate closed-trade MFE.
+    """
+    if exit_epoch <= 0:
+        return 0.0
+    return float((int(exit_epoch) // 60) * 60 - 60)
+
+
+def kline_open_is_post_entry(
+    entry_epoch: float,
+    kline_open_epoch: float | None,
+    exit_epoch: float | None = None,
+) -> bool:
+    """True only when the 1m candle is strictly post-entry (and pre-exit if `exit_epoch` given).
 
     The current forming candle high has no trade timestamp. If that candle
-    opened before entry, its high can include pre-entry prints. Without
-    intraminute stamps we must not use that full high.
+    opened before entry, its high can include pre-entry prints; if `exit_epoch`
+    is set and the candle closes after `exit_epoch`, its high can include
+    post-exit prints. Without intraminute stamps we must not use that full high.
     """
     if entry_epoch <= 0:
         return False
@@ -53,15 +69,21 @@ def kline_open_is_post_entry(entry_epoch: float, kline_open_epoch: float | None)
         return False
     if opened > 1e12:
         opened = opened / 1000.0
-    return opened + 1e-9 >= first_full_minute_epoch(entry_epoch)
+    if opened + 1e-9 < first_full_minute_epoch(entry_epoch):
+        return False
+    if exit_epoch is not None and float(exit_epoch) > 0:
+        if opened + 60.0 > float(exit_epoch) + 1e-9:
+            return False
+    return True
 
 
 def usable_kline_high(
     entry_epoch: float,
     kline_open_epoch: float | None,
     kline_high: float | None,
+    exit_epoch: float | None = None,
 ) -> float | None:
-    """Return 1m high only when the candle is proven post-entry. Else None."""
+    """Return 1m high only when the candle is proven post-entry (and pre-exit when closed)."""
     if kline_high is None:
         return None
     try:
@@ -70,7 +92,7 @@ def usable_kline_high(
         return None
     if high <= 0:
         return None
-    if not kline_open_is_post_entry(entry_epoch, kline_open_epoch):
+    if not kline_open_is_post_entry(entry_epoch, kline_open_epoch, exit_epoch=exit_epoch):
         return None
     return high
 
@@ -92,10 +114,20 @@ def _candle_open_epoch(candle: dict[str, Any]) -> float:
     return dt.timestamp()
 
 
-def max_post_entry_1m_high_with_ts(entry_epoch: float, candles: list[dict[str, Any]] | None) -> tuple[float, float]:
-    """Return ``(max_high, earliest_peak_candle_epoch)`` from strictly post-entry 1m candles."""
+def max_post_entry_1m_high_with_ts(
+    entry_epoch: float,
+    candles: list[dict[str, Any]] | None,
+    exit_epoch: float | None = None,
+) -> tuple[float, float]:
+    """Return ``(max_high, earliest_peak_candle_epoch)`` from strictly interior 1m candles.
+
+    Excludes the entry candle (`open < first_full_minute_epoch(entry_epoch)`) and, when
+    `exit_epoch` is supplied, excludes the exit candle and all post-exit candles so
+    neither pre-entry nor post-exit intraminute wicks can contaminate excursion metrics.
+    """
     full_min = first_full_minute_epoch(entry_epoch)
     persist_cutoff = full_min + 60.0 if full_min > 0 else 0.0
+    exit_lim = float(exit_epoch) if (exit_epoch is not None and float(exit_epoch) > 0) else None
     best = 0.0
     best_ts = 0.0
     for candle in candles or []:
@@ -105,12 +137,17 @@ def max_post_entry_1m_high_with_ts(entry_epoch: float, candles: list[dict[str, A
         if has_open:
             ts = _candle_open_epoch({"open_time": candle.get("open_time")})
             cutoff = full_min
+            bar_close_ts = ts + 60.0
             bar_ref_ts = ts
         else:
             ts = _candle_open_epoch(candle)
             cutoff = persist_cutoff
-            bar_ref_ts = max(entry_epoch, ts - 60.0) if ts > 0 else 0.0
+            is_minute_aligned = ts > 0 and abs(ts - round(ts / 60.0) * 60.0) < 1e-6
+            bar_close_ts = (ts + 60.0) if is_minute_aligned else float((int(ts) // 60) * 60)
+            bar_ref_ts = ts if is_minute_aligned else (max(entry_epoch, ts - 60.0) if ts > 0 else 0.0)
         if cutoff > 0 and ts + 1e-9 < cutoff:
+            continue
+        if exit_lim is not None and bar_close_ts > exit_lim + 1e-9:
             continue
         try:
             high = float(candle.get("high") or 0.0)
@@ -124,17 +161,13 @@ def max_post_entry_1m_high_with_ts(entry_epoch: float, candles: list[dict[str, A
     return best, best_ts
 
 
-def max_post_entry_1m_high(entry_epoch: float, candles: list[dict[str, Any]] | None) -> float:
-    """Max 1m high from candles that cannot include a pre-entry print.
-
-    Explicit ``open_time``: include if the candle opened at or after the first
-    full minute after entry.
-
-    Persist-only ``ts`` (feature_ohlcv writes now()): require persist time at
-    or after first_full_minute+60s so an entry-minute bar flushed after the
-    minute close cannot leak a pre-entry wick.
-    """
-    best, _ = max_post_entry_1m_high_with_ts(entry_epoch, candles)
+def max_post_entry_1m_high(
+    entry_epoch: float,
+    candles: list[dict[str, Any]] | None,
+    exit_epoch: float | None = None,
+) -> float:
+    """Max 1m high from candles proven free of pre-entry (and, if closed, post-exit) prints."""
+    best, _ = max_post_entry_1m_high_with_ts(entry_epoch, candles, exit_epoch=exit_epoch)
     return best
 
 

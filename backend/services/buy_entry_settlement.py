@@ -246,15 +246,29 @@ def merge_terminal_learn(chunks: list[dict[str, Any]]) -> dict[str, Any]:
     if start > 0 and end > start:
         out["hold_min"] = (end - start) / 60.0
         out["entered_at"] = start
-    mfe_pairs = [(_num(item.get("highest_price")), _num(item.get("highest_price_at"))) for item in facts if _num(item.get("highest_price")) > 0 and _num(item.get("highest_price_at")) > 0]
+    mfe_pairs = [
+        (
+            _num(item.get("highest_price")),
+            _num(item.get("highest_price_at")),
+            str(item.get("highest_price_at_source") or ""),
+        )
+        for item in facts
+        if _num(item.get("highest_price")) > 0 and _num(item.get("highest_price_at")) > 0
+    ]
     if start > 0 and mfe_pairs:
         max_h = max(p[0] for p in mfe_pairs)
         if entry > 0 and max_h <= entry + 1e-12:
             out["time_to_mfe_min"] = 0.0
         else:
-            earliest_peak_ts = min(p[1] for p in mfe_pairs if p[0] >= max_h - 1e-12)
-            raw_mfe_min = max(0.0, (earliest_peak_ts - start) / 60.0)
-            out["time_to_mfe_min"] = min(raw_mfe_min, float(out["hold_min"])) if out.get("hold_min") is not None else raw_mfe_min
+            # Never fabricate exact peak timing from coarse 1m OHLCV candles:
+            # only exact tape/book timestamps may populate `time_to_mfe_min` (`trade_mfe_peak_min`).
+            exact_peaks = [p[1] for p in mfe_pairs if p[0] >= max_h - 1e-12 and p[2] != "APPROXIMATE_1M_CANDLE"]
+            if exact_peaks:
+                earliest_peak_ts = min(exact_peaks)
+                raw_mfe_min = max(0.0, (earliest_peak_ts - start) / 60.0)
+                out["time_to_mfe_min"] = min(raw_mfe_min, float(out["hold_min"])) if out.get("hold_min") is not None else raw_mfe_min
+            else:
+                out["time_to_mfe_min"] = None
     elif start > 0 and entry > 0 and highs and max(highs) <= entry + 1e-12:
         out["time_to_mfe_min"] = 0.0
     else:

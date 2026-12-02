@@ -585,26 +585,106 @@ def _adaptive_ewma_net_asof(
     symbol_slash: str,
     decision_ts: float,
 ) -> float | None:
-    """Return adaptive EWMA only if its ``updated_at <= decision_ts``."""
+    """Return adaptive EWMA strictly causal at ``decision_ts`` (`updated_at <= decision_ts`).
+
+    `adaptive_learning._norm_symbol` strips separators (`ETHUSDT`), while synthetic
+    fixtures may store `ETH/USDT`; match both forms and filter `updated_at` causally.
+    """
+    sym_compact = str(symbol_slash or "").upper().replace("/", "").replace("-", "")
     try:
-        row = conn.execute(
+        rows = conn.execute(
             """
             SELECT ewma, updated_at
             FROM adaptive_metric_state
-            WHERE engine_id=? AND setup=? AND symbol=? AND metric='trade_net'
+            WHERE engine_id=? AND setup=? AND symbol IN (?, ?) AND metric='trade_net'
             ORDER BY updated_at DESC
-            LIMIT 1
+            LIMIT 10
             """,
-            (engine_id, setup, symbol_slash),
-        ).fetchone()
+            (engine_id, setup, sym_compact, symbol_slash),
+        ).fetchall()
     except sqlite3.Error:
         return None
-    if row is None or row[0] is None:
-        return None
-    upd = _parse_epoch(row[1])
-    if upd > 0.0 and upd > decision_ts:
-        return None
-    return float(row[0])
+    for row in rows:
+        if row is None or row[0] is None:
+            continue
+        upd = _parse_epoch(row[1])
+        if upd <= 0.0 or upd <= decision_ts:
+            return float(row[0])
+    return None
+
+
+def _paper_trades_live_clause(conn: sqlite3.Connection) -> str:
+    """Filter out `mode='paper'` rows when `paper_trades.mode` exists while allowing NULL in synthetic fixtures."""
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(paper_trades)")}
+    except sqlite3.Error:
+        return ""
+    if "mode" in cols:
+        return " AND UPPER(COALESCE(NULLIF(TRIM(mode),''),'LIVE'))='LIVE'"
+    return ""
+
+
+def _open_engine_positions_asof(conn: sqlite3.Connection, engine_id: str, decision_ts: float) -> dict[str, float]:
+    """Return `{symbol: open_notional_usd}` for `engine_id` strictly at `decision_ts`."""
+    dec_iso = _iso_utc(decision_ts)
+    live_clause = _paper_trades_live_clause(conn)
+    lots: dict[str, list[float]] = {}
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT symbol, side, quantity, price
+            FROM paper_trades
+            WHERE UPPER(COALESCE(engine_id,''))=? AND timestamp<=?{live_clause}
+            ORDER BY timestamp ASC, id ASC
+            """,
+            (engine_id.upper(), dec_iso),
+        ).fetchall()
+        for r in rows:
+            sym = str(r["symbol"])
+            side = str(r["side"] or "").upper()
+            ntl = max(0.0, float(r["quantity"] or 0.0) * float(r["price"] or 0.0))
+            if side == "BUY":
+                lots.setdefault(sym, []).append(ntl)
+            elif side == "SELL" and lots.get(sym):
+                lots[sym].pop(0)
+    except sqlite3.Error:
+        return {}
+    return {sym: sum(vals) for sym, vals in lots.items() if vals}
+
+
+def _causal_cooldown_active_asof(
+    conn: sqlite3.Connection,
+    engine_id: str,
+    base_sym: str,
+    decision_ts: float,
+    cooldown_sec: float,
+) -> bool:
+    """Strictly causal cooldown check (`timestamp <= decision_ts`, LIVE rows only).
+
+    Prevents a live BUY executed 1-5s *after* `decision_ts` (or a `mode='paper'` row)
+    from falsely marking a genuinely eligible decision as `PROSPECTIVE_BLOCKED_COOLDOWN`.
+    """
+    variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
+    dec_iso = _iso_utc(decision_ts)
+    live_clause = _paper_trades_live_clause(conn)
+    try:
+        rows = conn.execute(
+            f"""
+            SELECT timestamp
+            FROM paper_trades
+            WHERE UPPER(COALESCE(engine_id,''))=? AND symbol IN (?,?,?) AND timestamp<=?{live_clause}
+            ORDER BY timestamp DESC, id DESC
+            LIMIT 5
+            """,
+            (engine_id.upper(), *variants, dec_iso),
+        ).fetchall()
+    except sqlite3.Error:
+        return False
+    for r in rows:
+        ep = _parse_epoch(r[0])
+        if 0.0 < ep <= decision_ts and (decision_ts - ep) < float(cooldown_sec):
+            return True
+    return False
 
 
 def _provisional_provenance_asof(
@@ -613,39 +693,97 @@ def _provisional_provenance_asof(
     sig: VerifiedAlphaSignal,
     decision_ts: float,
 ) -> str:
-    """Reconstruct funding eligibility strictly at ``decision_ts`` using historical trades."""
-    symbol_slash = f"{sig.symbol[:-4]}/USDT" if sig.symbol.endswith("USDT") else sig.symbol
-    dec_iso = _iso_utc(decision_ts)
-    # Count positions open at decision_ts: BUY <= dec_iso without matching SELL <= dec_iso
-    open_syms: set[str] = set()
-    try:
-        rows = conn.execute(
-            """
-            SELECT symbol, side
-            FROM paper_trades
-            WHERE UPPER(COALESCE(engine_id,''))=? AND timestamp<=?
-            ORDER BY timestamp ASC, id ASC
-            """,
-            (sig.engine_id.upper(), dec_iso),
-        ).fetchall()
-        counts: dict[str, int] = {}
-        for r in rows:
-            sym = str(r["symbol"])
-            if str(r["side"]).upper() == "BUY":
-                counts[sym] = counts.get(sym, 0) + 1
-            elif str(r["side"]).upper() == "SELL" and counts.get(sym, 0) > 0:
-                counts[sym] -= 1
-        open_syms = {s for s, c in counts.items() if c > 0}
-    except sqlite3.Error:
-        open_syms = set()
+    """Reconstruct funding eligibility strictly at ``decision_ts`` using historical LIVE trades."""
+    _ = trading_db_path
+    base_sym = sig.symbol[:-4] if sig.symbol.endswith("USDT") else sig.symbol
+    symbol_slash = f"{base_sym}/USDT"
+    open_map = _open_engine_positions_asof(conn, sig.engine_id, decision_ts)
+    open_syms = set(open_map.keys())
 
     if symbol_slash in open_syms:
         return "PROSPECTIVE_BLOCKED_SYMBOL_OPEN"
     if len(open_syms) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
         return "PROSPECTIVE_BLOCKED_ENGINE_CAPACITY"
-    if is_symbol_on_verified_cooldown(trading_db_path, sig.engine_id, sig.symbol, now_ts=decision_ts, cooldown_sec=VERIFIED_SIGNAL_COOLDOWN_SEC):
+    if _causal_cooldown_active_asof(conn, sig.engine_id, base_sym, decision_ts, VERIFIED_SIGNAL_COOLDOWN_SEC):
         return "PROSPECTIVE_BLOCKED_COOLDOWN"
     return "PROSPECTIVE_ELIGIBLE_AT_DECISION"
+
+
+def _decision_capital_allocation_asof(
+    conn: sqlite3.Connection,
+    sig: VerifiedAlphaSignal,
+    decision_ts: float,
+    provenance: str,
+) -> dict[str, float | None]:
+    """Compute read-only actual decision-time capital allocation vs the nominal 0.25 slot assumption.
+
+    Never alters live sizing or ranking. Distinguishes `assumed_slot_alloc_frac = 0.25`
+    (50% engine sleeve / 2 concurrent slots) from actual decision-time sizing under
+    Mystic's live ATR/sleeve/slot caps (`actual_decision_alloc_frac`).
+    """
+    assumed_frac = 0.25
+    eq_usd: float | None = None
+    cash_usd: float | None = None
+    try:
+        cols = {row[1] for row in conn.execute("PRAGMA table_info(portfolio_engine_ledger)")}
+        if "total_equity" in cols:
+            sel_cash = "cash_balance" if "cash_balance" in cols else "total_equity"
+            row = conn.execute(f"SELECT total_equity, {sel_cash} FROM portfolio_engine_ledger WHERE id=1").fetchone()
+            if row is not None and row[0] is not None and float(row[0]) > 0.0:
+                eq_usd = float(row[0])
+                cash_usd = float(row[1]) if row[1] is not None else eq_usd
+    except sqlite3.Error:
+        eq_usd = None
+
+    if eq_usd is None or eq_usd <= 0.0:
+        return {
+            "assumed_slot_alloc_frac": assumed_frac,
+            "decision_equity_usd": None,
+            "decision_sleeve_remaining_usd": None,
+            "actual_decision_notional_usd": None,
+            "actual_decision_alloc_frac": None,
+        }
+
+    open_map = _open_engine_positions_asof(conn, sig.engine_id, decision_ts)
+    used_sleeve_usd = sum(open_map.values())
+    open_slots = len(open_map)
+    sleeve_budget_usd = 0.50 * eq_usd
+    sleeve_rem_usd = max(0.0, sleeve_budget_usd - used_sleeve_usd)
+    avail_cash = max(0.0, cash_usd if cash_usd is not None else sleeve_rem_usd)
+
+    if provenance != "PROSPECTIVE_ELIGIBLE_AT_DECISION" or open_slots >= VERIFIED_MAX_CONCURRENT_PER_ENGINE:
+        return {
+            "assumed_slot_alloc_frac": assumed_frac,
+            "decision_equity_usd": round(eq_usd, 6),
+            "decision_sleeve_remaining_usd": round(sleeve_rem_usd, 6),
+            "actual_decision_notional_usd": 0.0,
+            "actual_decision_alloc_frac": 0.0,
+        }
+
+    if sig.engine_id.upper() == "DAY_V2":
+        close_px = max(1e-9, float(sig.close_price or 0.0))
+        atr = max(0.0, float(sig.atr_15m or 0.0))
+        raw_stop_pct = (2.0 * atr / close_px) if atr > 0.0 else 0.02
+        stop_pct = min(0.15, max(0.01, raw_stop_pct))
+        risk_sized_usd = (eq_usd * 0.01) / stop_pct
+        cap_single_usd = eq_usd * 0.27
+        target_notional = min(risk_sized_usd, cap_single_usd, sleeve_rem_usd, avail_cash)
+    else:
+        rem_slots = max(1, VERIFIED_MAX_CONCURRENT_PER_ENGINE - open_slots)
+        slot_share_usd = sleeve_rem_usd / float(rem_slots)
+        target_notional = min(slot_share_usd, 250.0, sleeve_rem_usd, avail_cash)
+
+    actual_notional = max(0.0, float(target_notional))
+    if actual_notional < 10.0:
+        actual_notional = 0.0
+    actual_frac = actual_notional / eq_usd if eq_usd > 0.0 else 0.0
+    return {
+        "assumed_slot_alloc_frac": assumed_frac,
+        "decision_equity_usd": round(eq_usd, 6),
+        "decision_sleeve_remaining_usd": round(sleeve_rem_usd, 6),
+        "actual_decision_notional_usd": round(actual_notional, 6),
+        "actual_decision_alloc_frac": round(actual_frac, 8),
+    }
 
 
 def _order_timing_near_decision(
@@ -662,14 +800,15 @@ def _order_timing_near_decision(
     order_sub_iso: str | None = None
     order_fill_iso: str | None = None
     earliest_exec_ts: float | None = None
+    live_clause = _paper_trades_live_clause(conn)
     try:
         buy = conn.execute(
-            """
+            f"""
             SELECT trade_id, timestamp
             FROM paper_trades
             WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
-              AND timestamp>=? AND timestamp<=?
+              AND timestamp>=? AND timestamp<=?{live_clause}
             ORDER BY timestamp ASC
             LIMIT 1
             """,
@@ -750,6 +889,7 @@ def _match_live_execution(
     variants = (f"{base_sym}/USDT", f"{base_sym}-USDT", f"{base_sym}USDT")
     lo_iso = _iso_utc(decision_epoch - 5.0)
     hi_iso = _iso_utc(decision_epoch + 180.0)
+    live_clause = _paper_trades_live_clause(conn)
     try:
         cols = {r[1] for r in conn.execute("PRAGMA table_info(paper_trades)")}
         sel_diag = "diagnostics_json" if "diagnostics_json" in cols else "NULL AS diagnostics_json"
@@ -760,7 +900,7 @@ def _match_live_execution(
             FROM paper_trades
             WHERE side='BUY' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
-              AND timestamp>=? AND timestamp<=?
+              AND timestamp>=? AND timestamp<=?{live_clause}
             ORDER BY timestamp ASC
             LIMIT 1
             """,
@@ -791,7 +931,7 @@ def _match_live_execution(
             FROM paper_trades
             WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
-              AND timestamp>?
+              AND timestamp>?{live_clause}
               AND (trade_id=? OR entry_timestamp=? OR entry_timestamp IS NULL)
             ORDER BY CASE WHEN trade_id=? OR entry_timestamp=? THEN 0 ELSE 1 END, timestamp ASC
             LIMIT 1
@@ -805,7 +945,7 @@ def _match_live_execution(
             FROM paper_trades
             WHERE side='SELL' AND UPPER(COALESCE(engine_id,''))=?
               AND symbol IN (?,?,?)
-              AND timestamp>?
+              AND timestamp>?{live_clause}
             ORDER BY timestamp ASC
             LIMIT 1
             """,
@@ -885,38 +1025,100 @@ def _resolve_pending_rows(
 
         book = bars.get(base_sym, {})
         if live_state == "CLOSED_LIVE_TRADE" and live_info is not None:
-            entry_min = int(live_info["buy_ts"] // 60) * 60
-            end_min = int(live_info["sell_ts"] // 60) * 60
+            buy_ts = float(live_info["buy_ts"])
+            sell_ts = float(live_info["sell_ts"])
+            entry_min = int(buy_ts // 60) * 60
+            end_min = int(sell_ts // 60) * 60
+            # Strictly exclude the entry candle (which can include pre-entry prints)
+            # and the exit candle (which can include post-exit prints).
+            first_interior_min = (int(buy_ts) // 60 + 1) * 60
+            last_interior_open = (int(sell_ts) // 60) * 60 - 60
             entry_px = float(live_info["buy_px"])
-            hold_min = max(0.01, (float(live_info["sell_ts"]) - float(live_info["buy_ts"])) / 60.0)
+            gross = float(live_info["gross"])
+            net = float(live_info["net"])
+            sell_fav = max(0.0, gross)
+            sell_adv = max(0.0, -gross)
+            hold_min = max(0.01, (sell_ts - buy_ts) / 60.0)
             sold_notional = max(1e-9, float(live_info.get("sold_notional") or entry_px))
             fee_pct = float(live_info["fees_usd"]) / sold_notional if sold_notional > 0 else BASELINE_COST
-            mae = 0.0
-            mfe = 0.0
-            mfe_min = 0.0
-            mae_min = 0.0
+            interior_mfe = 0.0
+            interior_mae = 0.0
+            mae_min: float | None = 0.0 if sell_adv <= 1e-12 else hold_min
             first_pos_min: float | None = None
-            k_idx = 0
-            for m in range(entry_min, end_min + 60, 60):
-                b = book.get(m)
-                if b is not None and entry_px > 0.0:
-                    fav = max(0.0, (b[1] - entry_px) / entry_px)
-                    adv = max(0.0, (entry_px - b[2]) / entry_px)
-                    if fav > mfe:
-                        mfe = fav
-                        mfe_min = float(k_idx)
-                    if adv > mae:
-                        mae = adv
-                        mae_min = float(k_idx)
-                    if first_pos_min is None and (b[3] / entry_px - 1.0 - fee_pct) > 0.0:
-                        first_pos_min = float(k_idx)
-                k_idx += 1
+            if first_interior_min <= last_interior_open:
+                for m in range(first_interior_min, last_interior_open + 60, 60):
+                    b = book.get(m)
+                    if b is not None and entry_px > 0.0:
+                        fav = max(0.0, (b[1] - entry_px) / entry_px)
+                        adv = max(0.0, (entry_px - b[2]) / entry_px)
+                        interior_mfe = max(interior_mfe, fav)
+                        if adv > interior_mae:
+                            interior_mae = adv
+                            mae_min = None  # coarse 1m OHLCV bar; do not fabricate sub-minute timestamp
+                        if first_pos_min is None and (b[3] / entry_px - 1.0 - fee_pct) > 0.0:
+                            first_pos_min = max(0.0, (float(m + 60) - buy_ts) / 60.0)
+            if first_pos_min is None and net > 0.0:
+                first_pos_min = hold_min
+
+            mfe = max(sell_fav, interior_mfe)
+            mae = max(sell_adv, interior_mae)
+            mfe_min_out: float | None = None
+            mfe_timing_src = "UNAVAILABLE"
+
+            # Check exact live excursion & timing provenance recorded by portfolio_engine at close
+            tlo_tid = str(live_info.get("trade_id") or "")
+            if tlo_tid:
+                try:
+                    tlo_cols = {r[1] for r in trading_conn.execute("PRAGMA table_info(trade_learning_outcomes)")}
+                    if {"indicators_while_holding_json", "extra_json"}.issubset(tlo_cols):
+                        tlo_row = trading_conn.execute(
+                            """
+                            SELECT indicators_while_holding_json, extra_json
+                            FROM trade_learning_outcomes
+                            WHERE json_valid(COALESCE(extra_json,''))=1
+                              AND json_extract(extra_json, '$.trade_id')=?
+                            ORDER BY id DESC LIMIT 1
+                            """,
+                            (tlo_tid,),
+                        ).fetchone()
+                        if tlo_row is not None:
+                            iwh_d = json.loads(tlo_row[0] or "{}") if tlo_row[0] else {}
+                            ext_d = json.loads(tlo_row[1] or "{}") if tlo_row[1] else {}
+                            if iwh_d.get("mfe_pct") is not None:
+                                mfe = max(mfe, 0.0, float(iwh_d["mfe_pct"]))
+                            if iwh_d.get("mae_pct") is not None:
+                                mae = max(mae, abs(float(iwh_d["mae_pct"])))
+                            src_val = str(ext_d.get("mfe_timing_source") or "")
+                            peak_val = ext_d.get("mfe_peak_min")
+                            if src_val in ("EXACT_TRADE_TAPE", "EXACT_BOOK_MARK", "ENTRY_FILL") and peak_val is not None:
+                                mfe_min_out = min(hold_min, max(0.0, float(peak_val)))
+                                mfe_timing_src = src_val
+                            elif src_val == "APPROXIMATE_1M_CANDLE":
+                                mfe_min_out = None
+                                mfe_timing_src = "APPROXIMATE_1M_CANDLE"
+                except (sqlite3.Error, ValueError, TypeError):
+                    pass
+
+            if mfe_min_out is None and mfe_timing_src == "UNAVAILABLE":
+                if mfe <= 1e-12:
+                    mfe_min_out = 0.0
+                    mfe_timing_src = "ZERO_EXCURSION_AT_ENTRY"
+                elif sell_fav >= mfe - 1e-12 and sell_fav > interior_mfe + 1e-12:
+                    mfe_min_out = hold_min
+                    mfe_timing_src = "EXACT_EXIT_FILL"
+                else:
+                    # Positive MFE observed only from coarse interior 1m OHLCV candles:
+                    # never fabricate an exact sub-minute timestamp.
+                    mfe_min_out = None
+                    mfe_timing_src = "APPROXIMATE_1M_CANDLE_INTERIOR"
+
             be = btc.get(entry_min)
             bx = btc.get(end_min)
             btc_ret = (bx[3] / be[3] - 1.0) if (be and bx and be[3] > 0.0) else 0.0
-            gross = float(live_info["gross"])
-            net = float(live_info["net"])
             out_utc = str(live_info["outcome_time_utc"])
+            eq_val = float(live_info["account_equity_usd"]) if (live_info.get("account_equity_usd") and float(live_info["account_equity_usd"]) > 0.0) else None
+            realized_alloc = (sold_notional / eq_val) if eq_val is not None else None
+            acct_ret_eq_min = float(float(live_info["pnl_usd"]) / (eq_val * hold_min)) if eq_val is not None else float((0.25 * net) / hold_min)
             resolve(
                 ledger_conn,
                 str(row["prediction_id"]),
@@ -936,21 +1138,15 @@ def _resolve_pending_rows(
                     "resolved_partial_fill": int(live_info["partial_fill"]),
                     "realized_hold_min": float(hold_min),
                     "realized_mfe": float(mfe),
-                    "realized_mfe_min": float(min(mfe_min, hold_min)),
-                    "realized_mae_min": float(min(mae_min, hold_min)),
+                    "realized_mfe_min": mfe_min_out,
+                    "realized_mfe_timing_source": mfe_timing_src,
+                    "realized_mae_min": (float(min(mae_min, hold_min)) if mae_min is not None else None),
                     "realized_first_pos_min": first_pos_min,
+                    "realized_alloc_frac": realized_alloc,
                     "realized_return_per_dollar_min": float(net / hold_min),
                     "realized_usd_per_pos_min": float(float(live_info["pnl_usd"]) / hold_min),
-                    "realized_account_ret_per_eq_min": (
-                        float(float(live_info["pnl_usd"]) / (float(live_info["account_equity_usd"]) * hold_min))
-                        if live_info.get("account_equity_usd") and float(live_info["account_equity_usd"]) > 0.0
-                        else float((0.25 * net) / hold_min)
-                    ),
-                    "realized_profit_per_cap_min": (
-                        float(float(live_info["pnl_usd"]) / (float(live_info["account_equity_usd"]) * hold_min))
-                        if live_info.get("account_equity_usd") and float(live_info["account_equity_usd"]) > 0.0
-                        else float((0.25 * net) / hold_min)
-                    ),
+                    "realized_account_ret_per_eq_min": acct_ret_eq_min,
+                    "realized_profit_per_cap_min": acct_ret_eq_min,
                 },
             )
             resolved_count += 1
@@ -989,8 +1185,10 @@ def _resolve_pending_rows(
                 "realized_hold_min": float(sim["hold_min"]),
                 "realized_mfe": float(sim["mfe"]),
                 "realized_mfe_min": float(sim["mfe_min"]),
+                "realized_mfe_timing_source": "COUNTERFACTUAL_1M_BAR_INDEX",
                 "realized_mae_min": float(sim["mae_min"]),
                 "realized_first_pos_min": sim["first_pos_min"],
+                "realized_alloc_frac": 0.25,
                 "realized_return_per_dollar_min": float(sim["return_per_dollar_min"]),
                 "realized_usd_per_pos_min": None,
                 "realized_account_ret_per_eq_min": float(sim["profit_per_cap_min"]),
@@ -1106,8 +1304,11 @@ def run_collection_cycle(
                 asof_parts.append(f"btc_flow_first_finalized={flow_meta['btc_flow_first_finalized_at_utc'] or 'UNFINALIZED'}")
             horizon_min = float(STRATEGY_HORIZON_MIN[sig.setup])
             pos_ret_per_dollar_min = float(preds["predicted_net"]) / horizon_min
-            slot_alloc_frac = 0.25
+            alloc_ctx = _decision_capital_allocation_asof(trading_conn, sig, decision_ts, prov)
+            slot_alloc_frac = float(alloc_ctx["assumed_slot_alloc_frac"] or 0.25)
             acct_ret_per_eq_min = (slot_alloc_frac * float(preds["predicted_net"])) / horizon_min
+            actual_alloc_frac = alloc_ctx["actual_decision_alloc_frac"]
+            actual_acct_ret_per_eq_min = (float(actual_alloc_frac) * float(preds["predicted_net"])) / horizon_min if actual_alloc_frac is not None else None
             turnover_score = pos_ret_per_dollar_min
             risk_turnover_score = turnover_score / max(float(preds["predicted_mae"]), 1e-6)
             deriv_ctx = {
@@ -1123,8 +1324,21 @@ def run_collection_cycle(
                 "detail": sig.detail,
                 "predicted_hold_min": horizon_min,
                 "slot_alloc_frac": slot_alloc_frac,
+                "assumed_slot_alloc_frac": slot_alloc_frac,
+                "assumed_account_return_per_eq_min": acct_ret_per_eq_min,
+                "decision_equity_usd": alloc_ctx["decision_equity_usd"],
+                "decision_sleeve_remaining_usd": alloc_ctx["decision_sleeve_remaining_usd"],
+                "actual_decision_notional_usd": alloc_ctx["actual_decision_notional_usd"],
+                "actual_decision_alloc_frac": actual_alloc_frac,
+                "actual_pred_account_return_per_eq_min": actual_acct_ret_per_eq_min,
                 "pos_return_per_dollar_min": pos_ret_per_dollar_min,
                 "account_return_per_eq_min": acct_ret_per_eq_min,
+                "unit_convention": {
+                    "predicted_net": "decimal_fraction",
+                    "horizon_min": "minutes",
+                    "pos_return_per_dollar_min": "decimal_fraction_per_min",
+                    "account_return_per_eq_min": "decimal_equity_fraction_per_min",
+                },
                 "turnover_score": turnover_score,
                 "risk_turnover_score": risk_turnover_score,
                 "ohlcv_features": feats,

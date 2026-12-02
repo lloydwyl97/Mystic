@@ -346,3 +346,119 @@ def test_restart_backfill_reconstructs_missed_wick():
     recovered = fold_high_water(stored, max_post_entry_1m_high(entry, candles))
     assert recovered == pytest.approx(80435.11)
     assert recovered >= stored
+
+
+def test_exit_candle_post_exit_wick_excluded_and_approx_candle_never_fabricates_exact_mfe_min(tmp_path):
+    """Verify exit candle cannot contribute post-exit high and coarse 1m OHLCV never fabricates `trade_mfe_peak_min`."""
+    from backend.services.adaptive_learning import estimate, learn_from_close
+    from backend.services.buy_entry_settlement import merge_terminal_learn
+    from backend.services.day_high_water import max_post_entry_1m_high_with_ts
+    from backend.services.strategy_version import DAY_STRATEGY_VERSION
+
+    entry = datetime_epoch("2026-08-27T21:00:12Z")
+    exit_ts = datetime_epoch("2026-08-27T21:04:25Z")
+    candles = [
+        {"open_time": datetime_epoch("2026-08-27T21:00:00Z") * 1000, "high": 115.0},  # entry candle pre-entry wick -> EXCLUDE
+        {"open_time": datetime_epoch("2026-08-27T21:02:00Z") * 1000, "high": 103.5},  # strictly interior [21:02, 21:03) -> KEEP
+        {"open_time": datetime_epoch("2026-08-27T21:04:00Z") * 1000, "high": 120.0},  # exit candle [21:04, 21:05) > 21:04:25 -> EXCLUDE
+        {"ts": "2026-08-27 21:04:00", "high": 122.0},  # feature_ohlcv exit candle -> EXCLUDE
+        {"ts": "2026-08-27T21:05:03+00:00", "high": 125.0},  # persist-now flush of [21:04, 21:05) -> EXCLUDE
+    ]
+    best_hi, best_ts = max_post_entry_1m_high_with_ts(entry, candles, exit_epoch=exit_ts)
+    assert best_hi == pytest.approx(103.5)
+    assert best_ts == pytest.approx(datetime_epoch("2026-08-27T21:02:00Z"))
+
+    # Coarse 1m candle peak must produce `time_to_mfe_min = None` in `merge_terminal_learn`
+    merged_coarse = merge_terminal_learn(
+        [
+            {
+                "learn": {
+                    "engine": "DAY_V2",
+                    "symbol": "ETH/USDT",
+                    "setup": "DAY_BTC_LEAD_ALT_LAG",
+                    "regime": "",
+                    "strategy_version": "day_v2_verified",
+                    "net_pct": 0.012,
+                    "version_current": True,
+                    "is_dust": False,
+                    "entered_at": entry,
+                    "exit_reason": "DAY_V2_VERIFIED_HORIZON_EXIT",
+                    "close_key": "t_coarse",
+                },
+                "facts": {
+                    "entry_price": 100.0,
+                    "quantity": 1.0,
+                    "highest_price": 103.5,
+                    "highest_price_at": best_ts,
+                    "highest_price_at_source": "APPROXIMATE_1M_CANDLE",
+                    "lowest_price": 99.5,
+                    "entry_timestamp": entry,
+                    "exit_timestamp": exit_ts,
+                },
+            }
+        ]
+    )
+    assert merged_coarse["time_to_mfe_min"] is None
+
+    # Exact trade-tape peak DOES populate exact `time_to_mfe_min`!
+    exact_peak_ts = entry + 137.4
+    merged_exact = merge_terminal_learn(
+        [
+            {
+                "learn": {
+                    "engine": "DAY_V2",
+                    "symbol": "ETH/USDT",
+                    "setup": "DAY_BTC_LEAD_ALT_LAG",
+                    "regime": "",
+                    "strategy_version": "day_v2_verified",
+                    "net_pct": 0.012,
+                    "version_current": True,
+                    "is_dust": False,
+                    "entered_at": entry,
+                    "exit_reason": "DAY_V2_VERIFIED_HORIZON_EXIT",
+                    "close_key": "t_exact",
+                },
+                "facts": {
+                    "entry_price": 100.0,
+                    "quantity": 1.0,
+                    "highest_price": 103.5,
+                    "highest_price_at": exact_peak_ts,
+                    "highest_price_at_source": "EXACT_TRADE_TAPE",
+                    "lowest_price": 99.5,
+                    "entry_timestamp": entry,
+                    "exit_timestamp": exit_ts,
+                },
+            }
+        ]
+    )
+    assert merged_exact["time_to_mfe_min"] == pytest.approx(137.4 / 60.0)
+
+    # Verify adaptive_learning preserves `trade_time_to_mfe_min` == `trade_hold_min` while keeping `trade_mfe_peak_min` strictly separate!
+    db_file = str(tmp_path / "mfe_sep.db")
+    far_future = datetime_epoch("2026-12-01T12:00:00Z")
+    assert learn_from_close(
+        db_file,
+        engine="DAY_V2",
+        symbol="ETH/USDT",
+        setup="DAY_BTC_LEAD_ALT_LAG",
+        regime="trend",
+        strategy_version=DAY_STRATEGY_VERSION,
+        net_pct=0.01,
+        mfe_pct=0.035,
+        mae_pct=0.005,
+        hold_min=60.0,
+        time_to_mfe_min=None,  # coarse 1m candle -> does NOT contaminate trade_mfe_peak_min!
+        continuation=0.8,
+        version_current=True,
+        is_dust=False,
+        entered_at=far_future - 3600.0,
+        now=far_future,
+        exit_reason="DAY_V2_VERIFIED_HORIZON_EXIT",
+        close_key="c_coarse_1",
+    )
+    est_legacy = estimate(db_file, "DAY_V2", "ETH/USDT", "DAY_BTC_LEAD_ALT_LAG", "trend", "trade_time_to_mfe_min", now=far_future)
+    est_hold = estimate(db_file, "DAY_V2", "ETH/USDT", "DAY_BTC_LEAD_ALT_LAG", "trend", "trade_hold_min", now=far_future)
+    est_peak = estimate(db_file, "DAY_V2", "ETH/USDT", "DAY_BTC_LEAD_ALT_LAG", "trend", "trade_mfe_peak_min", now=far_future)
+    assert est_legacy["n"] > 0.0
+    assert est_hold["n"] > 0.0
+    assert est_peak["n"] == pytest.approx(0.0)  # zero observations folded when provenance was coarse 1m candle!

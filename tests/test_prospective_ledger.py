@@ -899,3 +899,486 @@ def test_live_executed_sell_match_disambiguates_distinct_sell_trade_ids(tmp_path
     assert srow["realized_hold_min"] == pytest.approx(30.0)
     assert srow["realized_usd_per_pos_min"] == pytest.approx(1.40 / 30.0)
     assert srow["realized_account_ret_per_eq_min"] == pytest.approx(1.40 / (1000.0 * 30.0))
+
+
+def test_hyperliquid_composite_tid_non_monotonic_shared_ts_out_of_order_restart_concurrency(tmp_path: Path) -> None:
+    """Verify official Hyperliquid composite `(block_time, coin, tid)` deduplication across all edge cases."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    from backend.research.hyperliquid_collector import (
+        causal_derivatives_asof,
+        collect_live_snapshot,
+        connect_derivatives_db,
+    )
+
+    deriv_db = tmp_path / "research" / "hl_composite.db"
+    hl_health = tmp_path / "research" / "hl_composite_health.json"
+    deriv_db.parent.mkdir(parents=True, exist_ok=True)
+    base_ms = 1_796_175_550_000
+
+    # Seed pre-upgrade `3e88178` schema rows to verify preservation + explicit legacy invalidation tagging.
+    raw_conn = sqlite3.connect(str(deriv_db))
+    raw_conn.execute(
+        """
+        CREATE TABLE hyperliquid_snapshots (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            coin TEXT NOT NULL,
+            bucket_epoch INTEGER NOT NULL,
+            observed_at_utc TEXT NOT NULL,
+            first_available_at_utc TEXT NOT NULL,
+            funding_rate REAL,
+            premium REAL,
+            open_interest REAL,
+            open_interest_usd REAL,
+            oracle_px REAL,
+            mark_px REAL,
+            mid_px REAL,
+            prev_day_px REAL,
+            day_ntl_vlm REAL,
+            binance_us_spot_px REAL,
+            spot_perp_basis_bps REAL,
+            mark_oracle_basis_bps REAL,
+            spread_bps REAL,
+            book_imbalance_top5 REAL,
+            book_imbalance_top20 REAL,
+            recent_trade_count INTEGER,
+            recent_aggr_imbalance REAL,
+            new_trade_count INTEGER,
+            new_aggr_imbalance REAL,
+            max_trade_tid INTEGER,
+            UNIQUE(coin, bucket_epoch)
+        )
+        """
+    )
+    raw_conn.execute(
+        """
+        INSERT INTO hyperliquid_snapshots
+        (coin, bucket_epoch, observed_at_utc, first_available_at_utc, new_trade_count, new_aggr_imbalance)
+        VALUES ('BTC', 1796170000, '2026-12-01T23:56:00+00:00', '2026-12-01T23:56:00+00:00', NULL, NULL)
+        """
+    )
+    raw_conn.execute(
+        """
+        INSERT INTO hyperliquid_snapshots
+        (coin, bucket_epoch, observed_at_utc, first_available_at_utc, new_trade_count, new_aggr_imbalance)
+        VALUES ('BTC', 1796173780, '2026-12-02T01:03:00+00:00', '2026-12-02T01:03:00+00:00', 0, NULL)
+        """
+    )
+    raw_conn.commit()
+    raw_conn.close()
+
+    migrated = connect_derivatives_db(deriv_db)
+    rows = migrated.execute("SELECT id, trade_dedup_method, trade_flow_coverage FROM hyperliquid_snapshots ORDER BY id ASC").fetchall()
+    migrated.close()
+    assert len(rows) == 2
+    assert rows[0]["trade_dedup_method"] == "PRE_CURSOR_NONE"
+    assert rows[1]["trade_dedup_method"] == "LEGACY_MONOTONIC_TID_INVALID"
+
+    # Legacy broken snapshot must NOT expose invalid new_trade_count=0 as valid deduplicated flow.
+    legacy_asof = causal_derivatives_asof(1796173800.0, derivatives_db_path=deriv_db, coin="BTC")
+    assert legacy_asof["historical_dedup_invalid"] is True
+    assert legacy_asof["new_trade_count"] is None
+
+    current_trades: dict[str, list[dict[str, object]]] = {c: [] for c in ("BTC", "ETH", "SOL", "XRP")}
+
+    def _mock_post(payload: dict) -> object:
+        ptype = payload.get("type")
+        if ptype == "metaAndAssetCtxs":
+            return [
+                {"universe": [{"name": "BTC"}, {"name": "ETH"}, {"name": "SOL"}, {"name": "XRP"}]},
+                [
+                    {"funding": "0.00001", "premium": "0.0001", "openInterest": "1000", "oraclePx": "90000", "markPx": "90010", "midPx": "90009", "prevDayPx": "89000", "dayNtlVlm": "1000000"},
+                    {"funding": "0.00001", "premium": "0.0001", "openInterest": "2000", "oraclePx": "3000", "markPx": "3001", "midPx": "3000.5", "prevDayPx": "2950", "dayNtlVlm": "500000"},
+                    {"funding": "0.00001", "premium": "0.0001", "openInterest": "3000", "oraclePx": "180", "markPx": "180.1", "midPx": "180.05", "prevDayPx": "175", "dayNtlVlm": "200000"},
+                    {"funding": "0.00001", "premium": "0.0001", "openInterest": "4000", "oraclePx": "2.1", "markPx": "2.101", "midPx": "2.1005", "prevDayPx": "2.0", "dayNtlVlm": "100000"},
+                ],
+            ]
+        if ptype == "l2Book":
+            return {"coin": payload["coin"], "time": base_ms, "levels": [[{"px": "100.0", "sz": "5.0"}], [{"px": "100.1", "sz": "5.0"}]]}
+        if ptype == "recentTrades":
+            return list(current_trades[str(payload["coin"])])
+        return []
+
+    # Poll 1 (cold start -> INITIAL_RECENT_SAMPLE): high 50-bit tid + intra-response exact duplicate + 3 fills sharing exact timestamp.
+    high_tid = 1_119_297_160_432_541  # 99.4% of 2^50 - 1
+    current_trades["BTC"] = [
+        {"coin": "BTC", "tid": high_tid, "side": "B", "px": "90000", "sz": "0.1", "time": base_ms, "users": ["0xa", "0xb"]},
+        {"coin": "BTC", "tid": high_tid, "side": "B", "px": "90000", "sz": "0.1", "time": base_ms, "users": ["0xa", "0xb"]},  # exact duplicate in batch
+        {"coin": "BTC", "tid": 777, "side": "B", "px": "90000", "sz": "0.1", "time": base_ms},  # same timestamp, smaller tid, identical px/sz/side!
+        {"coin": "BTC", "tid": 888, "side": "A", "px": "90000", "sz": "0.2", "time": base_ms},  # 3rd fill sharing exact timestamp!
+    ]
+    r1 = collect_live_snapshot(derivatives_db_path=deriv_db, health_path=hl_health, now_ts=base_ms / 1000.0 + 1.0, post_fn=_mock_post, sync_recent_funding=False)
+    assert r1["new_trades_by_coin"]["BTC"] == 3
+    assert r1["trade_flow_coverage_by_coin"]["BTC"] == "INITIAL_RECENT_SAMPLE"
+
+    # Poll 2 (overlapping response + smaller tid + out-of-order timestamp -> COMPLETE_INTERVAL_OVERLAP):
+    # - `(base_ms, high_tid)` and `(base_ms, 777)` were already seen -> prev_seen_trade_count == 2
+    # - `(base_ms + 500, tid=42)` has numerically tiny tid=42 << high_tid -> MUST be accepted!
+    # - `(base_ms - 250, tid=55)` arrived out-of-order (`time < base_ms`) -> MUST be accepted once!
+    current_trades["BTC"] = [
+        {"coin": "BTC", "tid": high_tid, "side": "B", "px": "90000", "sz": "0.1", "time": base_ms},
+        {"coin": "BTC", "tid": 777, "side": "B", "px": "90000", "sz": "0.1", "time": base_ms},
+        {"coin": "BTC", "tid": 42, "side": "B", "px": "90010", "sz": "0.5", "time": base_ms + 500},
+        {"coin": "BTC", "tid": 55, "side": "A", "px": "89990", "sz": "0.25", "time": base_ms - 250},
+    ]
+    r2 = collect_live_snapshot(derivatives_db_path=deriv_db, health_path=hl_health, now_ts=base_ms / 1000.0 + 65.0, post_fn=_mock_post, sync_recent_funding=False)
+    assert r2["new_trades_by_coin"]["BTC"] == 2
+    assert r2["trade_flow_coverage_by_coin"]["BTC"] == "COMPLETE_INTERVAL_OVERLAP"
+
+    # Poll 3 (restart recovery): fresh connection on identical payload -> 0 new trades, 4 prev_seen!
+    r3 = collect_live_snapshot(derivatives_db_path=deriv_db, health_path=hl_health, now_ts=base_ms / 1000.0 + 130.0, post_fn=_mock_post, sync_recent_funding=False)
+    assert r3["new_trades_by_coin"]["BTC"] == 0
+    assert r3["trade_flow_coverage_by_coin"]["BTC"] == "COMPLETE_INTERVAL_OVERLAP"
+
+    # Poll 4 (5 minutes later, 10 new trades with zero overlap -> TRUNCATED_RECENT_SAMPLE_GAP):
+    current_trades["BTC"] = [{"coin": "BTC", "tid": 10 + i, "side": "B" if i % 2 == 0 else "A", "px": "90100", "sz": "0.1", "time": base_ms + 300_000 + i * 100} for i in range(10)]
+    r4 = collect_live_snapshot(derivatives_db_path=deriv_db, health_path=hl_health, now_ts=base_ms / 1000.0 + 310.0, post_fn=_mock_post, sync_recent_funding=False)
+    assert r4["new_trades_by_coin"]["BTC"] == 10
+    assert r4["trade_flow_coverage_by_coin"]["BTC"] == "TRUNCATED_RECENT_SAMPLE_GAP"
+
+    # Poll 5 (concurrent collection across 4 threads on 2 new + 8 overlapping trades in same minute):
+    # total new_trades across all 4 concurrent calls MUST equal exactly 2!
+    current_trades["BTC"] = [
+        *current_trades["BTC"][2:],
+        {"coin": "BTC", "tid": 1, "side": "B", "px": "90150", "sz": "0.4", "time": base_ms + 305_000},
+        {"coin": "BTC", "tid": 2, "side": "B", "px": "90160", "sz": "0.6", "time": base_ms + 305_000},
+    ]
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        futs = [
+            pool.submit(
+                collect_live_snapshot,
+                derivatives_db_path=deriv_db,
+                health_path=hl_health,
+                now_ts=base_ms / 1000.0 + 370.0 + idx * 0.1,
+                post_fn=_mock_post,
+                sync_recent_funding=False,
+            )
+            for idx in range(4)
+        ]
+        conc_results = [f.result() for f in futs]
+    assert sum(res["new_trades_by_coin"]["BTC"] for res in conc_results) == 2
+
+    check_conn = connect_derivatives_db(deriv_db)
+    snap_conc = check_conn.execute("SELECT new_trade_count, new_aggr_imbalance, trade_dedup_method FROM hyperliquid_snapshots WHERE coin='BTC' ORDER BY bucket_epoch DESC LIMIT 1").fetchone()
+    check_conn.close()
+    assert snap_conc["new_trade_count"] == 2
+    assert snap_conc["new_aggr_imbalance"] == pytest.approx(1.0)
+    assert snap_conc["trade_dedup_method"] == "COMPOSITE_TIME_COIN_TID_V2"
+
+
+def test_funding_delay_guard_and_paper_mode_isolation_and_candle_boundary_mfe(tmp_path: Path) -> None:
+    """Verify conservative funding delay guard, `mode='paper'` exclusion, actual vs assumed capital allocation, and MFE boundary safety."""
+    from backend.research.hyperliquid_collector import (
+        backfill_funding_history,
+        causal_derivatives_asof,
+    )
+
+    decision_ts = ((int(FREEZE_EPOCH) + 144000) // 900) * 900
+    trading_db = tmp_path / "cap_eff_trading.db"
+    deriv_db = tmp_path / "research" / "cap_eff_deriv.db"
+    ledger_db = tmp_path / "research" / "cap_eff_ledger.db"
+    _seed_synthetic_trading_db(trading_db, decision_ts, flow_finalized_offset_sec=-10)
+
+    # Funding settled 120s before decision_ts (HISTORICAL_BACKFILL): visible at 60s delay, excluded at 300s delay!
+    def _fund_post(payload: dict) -> object:
+        if payload.get("type") == "fundingHistory":
+            return [
+                {"coin": payload["coin"], "time": int((decision_ts - 3720) * 1000), "fundingRate": "0.000010", "premium": "0.0001"},
+                {"coin": payload["coin"], "time": int((decision_ts - 120) * 1000), "fundingRate": "0.000055", "premium": "0.0009"},
+            ]
+        return []
+
+    backfill_funding_history(
+        derivatives_db_path=deriv_db,
+        start_utc=datetime.fromtimestamp(decision_ts - 7200, tz=timezone.utc).isoformat(),
+        end_utc=datetime.fromtimestamp(decision_ts, tz=timezone.utc).isoformat(),
+        post_fn=_fund_post,
+    )
+    f_60 = causal_derivatives_asof(decision_ts, derivatives_db_path=deriv_db, coin="ETH", funding_availability_delay_sec=60.0)
+    f_300 = causal_derivatives_asof(decision_ts, derivatives_db_path=deriv_db, coin="ETH", funding_availability_delay_sec=300.0)
+    f_live_only = causal_derivatives_asof(decision_ts, derivatives_db_path=deriv_db, coin="ETH", allow_backfill_funding=False)
+    assert f_60["settled_funding_rate"] == pytest.approx(0.000055)
+    assert f_60["settled_funding_availability"] == "HISTORICAL_BACKFILL_DELAY_GUARDED"
+    assert f_300["settled_funding_rate"] == pytest.approx(0.000010)
+    assert "settled_funding_rate" not in f_live_only
+
+    # Seed `paper_trades` with:
+    # 1) A `mode='paper'` ETH BUY+SELL right at decision_ts (MUST BE IGNORED!)
+    # 2) An open `mode='live'` SCALP_V2 SOL position costing $300 out of $983.89 equity -> leaves $191.945 in SCALP 50% sleeve!
+    # 3) A `mode='live'` ETH SCALP_V2 BUY at decision_ts + 15s (mid-minute!) and SELL at decision_ts + 315s (mid-minute!),
+    #    with huge pre-entry wick on entry candle (high=1900) and huge post-exit wick on exit candle (high=1950),
+    #    and interior 1m candle high=1670 -> MFE MUST equal (1670-1652)/1652 (NOT 1900/1950!), and `realized_mfe_min` MUST be None (not fabricated!).
+    buy_ep = decision_ts + 15.0
+    sell_ep = decision_ts + 315.0
+    buy_iso = datetime.fromtimestamp(buy_ep, tz=timezone.utc).isoformat()
+    sell_iso = datetime.fromtimestamp(sell_ep, tz=timezone.utc).isoformat()
+
+    with sqlite3.connect(trading_db) as conn:
+        conn.execute("ALTER TABLE paper_trades ADD COLUMN mode TEXT")
+        conn.execute("ALTER TABLE paper_trades ADD COLUMN entry_timestamp TEXT")
+        conn.execute("CREATE TABLE IF NOT EXISTS portfolio_engine_ledger (id INTEGER PRIMARY KEY, total_equity REAL, cash_balance REAL)")
+        conn.execute("INSERT OR REPLACE INTO portfolio_engine_ledger (id, total_equity, cash_balance) VALUES (1, 983.89, 683.89)")
+        # Decoy `mode='paper'` trade at decision_ts + 2s -> MUST NOT match live execution!
+        decoy_buy_iso = datetime.fromtimestamp(decision_ts + 2.0, tz=timezone.utc).isoformat()
+        decoy_sell_iso = datetime.fromtimestamp(decision_ts + 62.0, tz=timezone.utc).isoformat()
+        sol_open_iso = datetime.fromtimestamp(decision_ts - 600.0, tz=timezone.utc).isoformat()
+        conn.execute(
+            "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("paper_decoy_1", "SCALP_V2", "ETH/USDT", "BUY", 1.0, 1652.0, 0.0, decoy_buy_iso, decoy_buy_iso, "paper"),
+        )
+        conn.execute(
+            "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, pnl_usd_net, exit_reason, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("paper_decoy_1_sell", "SCALP_V2", "ETH/USDT", "SELL", 1.0, 1500.0, 0.0, -152.0, "PAPER_STOP", decoy_sell_iso, decoy_buy_iso, "paper"),
+        )
+        # Open live SOL SCALP_V2 position before decision_ts ($300 notional)
+        conn.execute(
+            "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("live_sol_open", "SCALP_V2", "SOL/USDT", "BUY", 2.0, 150.0, 0.10, sol_open_iso, sol_open_iso, "live"),
+        )
+        # Actual live ETH SCALP_V2 BUY at +15s ($191.945 notional = 0.11618947 ETH @ 1652) and SELL at +315s (@ 1662)
+        conn.execute(
+            "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?)",
+            ("live_eth_200", "SCALP_V2", "ETH/USDT", "BUY", 0.11618947, 1652.0, 0.03, buy_iso, buy_iso, "live"),
+        )
+        conn.execute(
+            "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, pnl_usd_net, exit_reason, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("live_eth_200_sell", "SCALP_V2", "ETH/USDT", "SELL", 0.11618947, 1662.0, 0.03, 1.10, "SCALP_V2_VERIFIED_TP", sell_iso, buy_iso, "live"),
+        )
+        for k in range(0, 10):
+            ep = decision_ts + k * 60
+            ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+            # k=0 is entry candle [decision_ts, decision_ts+60) containing buy at +15s -> pre-entry high 1900 MUST be excluded!
+            # k=5 is exit candle [decision_ts+300, decision_ts+360) containing sell at +315s -> post-exit high 1950 MUST be excluded!
+            # k=2 is strictly interior [decision_ts+120, decision_ts+180) -> high 1670 is valid interior MFE!
+            if k == 0:
+                hi = 1900.0
+            elif k == 5:
+                hi = 1950.0
+            elif k == 2:
+                hi = 1670.0
+            else:
+                hi = 1658.0
+            conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('BTC-USDT', '1m', 60500, 60600, 60450, 60550, 10, ?)", (ts_str,))
+            conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('ETH-USDT', '1m', 1652, ?, 1650, 1656, 10, ?)", (hi, ts_str))
+        conn.commit()
+
+    run_collection_cycle(
+        trading_db_path=trading_db,
+        ledger_path=ledger_db,
+        health_path=tmp_path / "research" / "ce_health.json",
+        derivatives_db_path=deriv_db,
+        now_ts=decision_ts + 5.0,
+        models={},
+    )
+    run_collection_cycle(
+        trading_db_path=trading_db,
+        ledger_path=ledger_db,
+        health_path=tmp_path / "research" / "ce_health.json",
+        derivatives_db_path=deriv_db,
+        now_ts=decision_ts + 400.0,
+        models={},
+    )
+
+    lconn = connect(ledger_db)
+    srow = lconn.execute("SELECT * FROM research_predictions WHERE strategy='SCALP_LAG'").fetchone()
+    lconn.close()
+    feats = json.loads(srow["features_json"])
+    # Assumed 0.25 vs actual sleeve remaining ($491.945 - $300.00 = $191.945 -> 19.5088% of $983.89 equity)
+    assert feats["assumed_slot_alloc_frac"] == pytest.approx(0.25)
+    assert feats["actual_decision_notional_usd"] == pytest.approx(191.945, abs=1e-3)
+    assert feats["actual_decision_alloc_frac"] == pytest.approx(191.945 / 983.89, abs=1e-5)
+    assert feats["actual_pred_account_return_per_eq_min"] == pytest.approx(feats["actual_decision_alloc_frac"] * srow["predicted_net"] / 30.0)
+    # Paper decoy ignored; actual live trade matched; entry/exit candle wicks excluded; coarse 1m OHLCV does not fabricate exact MFE minute!
+    assert srow["resolved_trade_id"] == "live_eth_200_sell"
+    assert srow["realized_mfe"] == pytest.approx((1670.0 - 1652.0) / 1652.0)
+    assert srow["realized_mfe_min"] is None
+    assert srow["realized_mfe_timing_source"] == "APPROXIMATE_1M_CANDLE_INTERIOR"
+    assert srow["realized_alloc_frac"] == pytest.approx((0.11618947 * 1652.0) / 983.89, rel=1e-4)
+
+
+def test_repeated_isolated_day_and_scalp_lifecycle_signal_entry_hold_exit_learning_and_ledger(tmp_path: Path) -> None:
+    """Run repeated isolated qualifying DAY_V2 & SCALP_V2 signal -> entry -> hold -> exit -> learning -> ledger cycles."""
+    from backend.services.adaptive_learning import estimate, learn_from_close
+    from backend.services.strategy_version import DAY_STRATEGY_VERSION, SCALP_STRATEGY_VERSION
+
+    base_decision = ((int(FREEZE_EPOCH) + 180000) // 900) * 900
+    ledger_db = tmp_path / "research" / "repeated_cycles_ledger.db"
+    deriv_db = tmp_path / "research" / "repeated_cycles_deriv.db"
+
+    for cycle_idx in range(3):
+        decision_ts = base_decision + cycle_idx * 7200
+        trading_db = tmp_path / f"cycle_{cycle_idx}_trading.db"
+        _seed_synthetic_trading_db(trading_db, decision_ts, flow_finalized_offset_sec=-10)
+
+        # Also add a qualifying SCALP_CAP setup on SOL (-3.4% 60m drop with rebound) alongside DAY + SCALP_LAG on ETH!
+        with sqlite3.connect(trading_db) as conn:
+            conn.execute("ALTER TABLE paper_trades ADD COLUMN mode TEXT")
+            conn.execute("ALTER TABLE paper_trades ADD COLUMN entry_timestamp TEXT")
+            conn.execute("CREATE TABLE IF NOT EXISTS portfolio_engine_ledger (id INTEGER PRIMARY KEY, total_equity REAL, cash_balance REAL)")
+            conn.execute("INSERT OR REPLACE INTO portfolio_engine_ledger (id, total_equity, cash_balance) VALUES (1, 1000.0, 1000.0)")
+            conn.execute(
+                """
+                CREATE TABLE IF NOT EXISTS trade_learning_outcomes (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    indicators_while_holding_json TEXT,
+                    extra_json TEXT
+                )
+                """
+            )
+            for k in range(-95, 0):
+                ep = decision_ts + k * 60
+                ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                if k <= -61:
+                    sol_px = 100.0
+                elif k < -5:
+                    sol_px = 100.0 - 3.6 * ((k + 61) / 56.0)
+                else:
+                    sol_px = 96.4 + 0.08 * (k + 5)
+                conn.execute(
+                    "INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('SOL-USDT', '1m', ?, ?, ?, ?, 500, ?)",
+                    (sol_px - 0.05, sol_px + 0.1, sol_px - 0.15, sol_px, ts_str),
+                )
+            conn.commit()
+
+        # Step 1: Capture prospective predictions right at decision_ts + 2s (before fills -> GENUINE_PRE_EXECUTION_FORECAST)
+        c1 = run_collection_cycle(
+            trading_db_path=trading_db,
+            ledger_path=ledger_db,
+            health_path=tmp_path / "research" / f"rc_{cycle_idx}_health.json",
+            derivatives_db_path=deriv_db,
+            now_ts=decision_ts + 2.0,
+            models={},
+        )
+        assert c1["signals_seen"] >= 2
+        assert c1["inserted"] >= 2
+
+        # Step 2: Execute isolated DAY_V2 (ETH) & SCALP_V2 (ETH) entry -> hold -> exit -> adaptive learning -> exact MFE outcome
+        day_buy_ep = decision_ts + 5.0
+        day_sell_ep = decision_ts + 3605.0
+        scalp_buy_ep = decision_ts + 4.0
+        scalp_sell_ep = decision_ts + 1804.0
+        day_tid = f"day_eth_c{cycle_idx}"
+        scalp_tid = f"scalp_eth_c{cycle_idx}"
+
+        day_buy_iso = datetime.fromtimestamp(day_buy_ep, tz=timezone.utc).isoformat()
+        day_sell_iso = datetime.fromtimestamp(day_sell_ep, tz=timezone.utc).isoformat()
+        scalp_buy_iso = datetime.fromtimestamp(scalp_buy_ep, tz=timezone.utc).isoformat()
+        scalp_sell_iso = datetime.fromtimestamp(scalp_sell_ep, tz=timezone.utc).isoformat()
+        with sqlite3.connect(trading_db) as conn:
+            conn.execute(
+                "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (day_tid, "DAY_V2", "ETH/USDT", "BUY", 0.15, 1652.0, 0.06, day_buy_iso, day_buy_iso, "live"),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, pnl_usd_net, exit_reason, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f"{day_tid}_sell", "DAY_V2", "ETH/USDT", "SELL", 0.15, 1668.52, 0.06, 2.358, "DAY_V2_VERIFIED_HORIZON_EXIT", day_sell_iso, day_buy_iso, "live"),
+            )
+            conn.execute(
+                "INSERT INTO trade_learning_outcomes (indicators_while_holding_json, extra_json) VALUES (?, ?)",
+                (
+                    json.dumps({"mfe_pct": 0.0125, "mae_pct": 0.0018}),
+                    json.dumps({"trade_id": f"{day_tid}_sell", "mfe_timing_source": "EXACT_TRADE_TAPE", "mfe_peak_min": 21.75}),
+                ),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?)",
+                (scalp_tid, "SCALP_V2", "ETH/USDT", "BUY", 0.15, 1652.0, 0.06, scalp_buy_iso, scalp_buy_iso, "live"),
+            )
+            conn.execute(
+                "INSERT INTO paper_trades (trade_id, engine_id, symbol, side, quantity, price, fees_paid, pnl_usd_net, exit_reason, timestamp, entry_timestamp, mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (f"{scalp_tid}_sell", "SCALP_V2", "ETH/USDT", "SELL", 0.15, 1660.26, 0.06, 1.119, "SCALP_V2_VERIFIED_HORIZON_EXIT", scalp_sell_iso, scalp_buy_iso, "live"),
+            )
+            conn.execute(
+                "INSERT INTO trade_learning_outcomes (indicators_while_holding_json, extra_json) VALUES (?, ?)",
+                (
+                    json.dumps({"mfe_pct": 0.0068, "mae_pct": 0.0012}),
+                    json.dumps({"trade_id": f"{scalp_tid}_sell", "mfe_timing_source": "EXACT_TRADE_TAPE", "mfe_peak_min": 11.25}),
+                ),
+            )
+            for k in range(0, 65):
+                ep = decision_ts + k * 60
+                ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+                conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('BTC-USDT', '1m', 60500, 60600, 60450, 60550, 10, ?)", (ts_str,))
+                conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('ETH-USDT', '1m', 1652, 1669, 1650, 1665, 10, ?)", (ts_str,))
+                conn.execute("INSERT INTO feature_ohlcv (symbol, interval, open, high, low, close, volume, ts) VALUES ('SOL-USDT', '1m', 96.8, 97.6, 96.6, 97.4, 50, ?)", (ts_str,))
+            conn.commit()
+
+        assert learn_from_close(
+            str(trading_db),
+            engine="DAY_V2",
+            symbol="ETH/USDT",
+            setup="DAY_BTC_LEAD_ALT_LAG",
+            regime="trend",
+            strategy_version=DAY_STRATEGY_VERSION,
+            net_pct=0.0095,
+            mfe_pct=0.0125,
+            mae_pct=0.0018,
+            hold_min=60.0,
+            time_to_mfe_min=21.75,
+            continuation=0.85,
+            version_current=True,
+            is_dust=False,
+            entered_at=day_buy_ep,
+            now=day_sell_ep,
+            exit_reason="DAY_V2_VERIFIED_HORIZON_EXIT",
+            close_key=day_tid,
+        )
+        assert learn_from_close(
+            str(trading_db),
+            engine="SCALP_V2",
+            symbol="ETH/USDT",
+            setup="SCALP_BTC_LEAD_ALT_LAG",
+            regime="trend",
+            strategy_version=SCALP_STRATEGY_VERSION,
+            net_pct=0.0045,
+            mfe_pct=0.0068,
+            mae_pct=0.0012,
+            hold_min=30.0,
+            time_to_mfe_min=11.25,
+            continuation=None,
+            version_current=True,
+            is_dust=False,
+            entered_at=scalp_buy_ep,
+            now=scalp_sell_ep,
+            exit_reason="SCALP_V2_VERIFIED_HORIZON_EXIT",
+            close_key=scalp_tid,
+        )
+
+        # Verify learning horizons/metrics remain strictly separated!
+        d_legacy = estimate(str(trading_db), "DAY_V2", "ETH/USDT", "DAY_BTC_LEAD_ALT_LAG", "trend", "trade_time_to_mfe_min", now=day_sell_ep)
+        d_peak = estimate(str(trading_db), "DAY_V2", "ETH/USDT", "DAY_BTC_LEAD_ALT_LAG", "trend", "trade_mfe_peak_min", now=day_sell_ep)
+        assert d_legacy["n"] > 0.0
+        assert d_peak["n"] > 0.0
+        with sqlite3.connect(trading_db) as mconn:
+            leg_ewma = mconn.execute("SELECT ewma FROM adaptive_metric_state WHERE engine_id='DAY_V2' AND metric='trade_time_to_mfe_min' AND symbol='ETHUSDT'").fetchone()[0]
+            pk_ewma = mconn.execute("SELECT ewma FROM adaptive_metric_state WHERE engine_id='DAY_V2' AND metric='trade_mfe_peak_min' AND symbol='ETHUSDT'").fetchone()[0]
+        assert leg_ewma == pytest.approx(60.0)
+        assert pk_ewma == pytest.approx(21.75)
+
+        # Step 3: Resolve pending predictions and verify exact trade-tape MFE timing provenance!
+        c2 = run_collection_cycle(
+            trading_db_path=trading_db,
+            ledger_path=ledger_db,
+            health_path=tmp_path / "research" / f"rc_{cycle_idx}_health.json",
+            derivatives_db_path=deriv_db,
+            now_ts=decision_ts + 3900.0,
+            models={},
+        )
+        assert c2["resolved"] >= 2
+
+    lconn = connect(ledger_db)
+    day_eth_rows = lconn.execute("SELECT * FROM research_predictions WHERE strategy='DAY' AND symbol='ETH' AND outcome_status='RESOLVED' ORDER BY decision_time_utc ASC").fetchall()
+    scalp_eth_rows = lconn.execute("SELECT * FROM research_predictions WHERE strategy='SCALP_LAG' AND symbol='ETH' AND outcome_status='RESOLVED' ORDER BY decision_time_utc ASC").fetchall()
+    sol_cf_rows = lconn.execute("SELECT * FROM research_predictions WHERE symbol='SOL' AND outcome_status='RESOLVED'").fetchall()
+    lconn.close()
+    assert len(day_eth_rows) == 3
+    assert len(scalp_eth_rows) == 3
+    assert len(sol_cf_rows) >= 3
+    assert all(r["resolved_execution_provenance"] == "UNFUNDED_COUNTERFACTUAL" for r in sol_cf_rows)
+    for d_row, s_row in zip(day_eth_rows, scalp_eth_rows, strict=True):
+        assert d_row["resolved_execution_provenance"] == "LIVE_EXECUTED"
+        assert d_row["realized_mfe_timing_source"] == "EXACT_TRADE_TAPE"
+        assert d_row["realized_mfe_min"] == pytest.approx(21.75)
+        assert s_row["resolved_execution_provenance"] == "LIVE_EXECUTED"
+        assert s_row["realized_mfe_timing_source"] == "EXACT_TRADE_TAPE"
+        assert s_row["realized_mfe_min"] == pytest.approx(11.25)

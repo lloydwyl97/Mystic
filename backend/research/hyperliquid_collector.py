@@ -12,20 +12,27 @@ Causality, privacy, and isolation invariants:
 - Never imports or alters live trading signals, ranking, sizing, exits, or
   order execution.
 - Stamps every live snapshot with `first_available_at_utc` at actual ingest time,
-  records provider `book_server_time_ms` / `source_latency_sec`, tracks incremental
-  `last_seen_tid` per coin so overlapping `recentTrades` polls are never
-  double-counted as new trade flow, and explicitly labels historical funding
-  rows with `provenance='HISTORICAL_BACKFILL'` vs `'LIVE_COLLECTOR'`.
+  records provider `book_server_time_ms` / `source_latency_sec`, deduplicates
+  `recentTrades` via Hyperliquid's official composite trade identity
+  `(block_time, coin, tid)` in `hyperliquid_seen_trades` (never assuming `tid`
+  is monotonic, since `tid` is a 50-bit hash of `(buyer_oid, seller_oid)`),
+  explicitly classifies `trade_flow_coverage` (`COMPLETE_INTERVAL_OVERLAP` vs
+  `TRUNCATED_RECENT_SAMPLE_GAP` vs `INITIAL_RECENT_SAMPLE`), and labels historical
+  funding rows with `provenance='HISTORICAL_BACKFILL'` vs `'LIVE_COLLECTOR'`.
 """
 
 from __future__ import annotations
 
+import contextlib
+import fcntl
 import json
 import logging
 import math
 import sqlite3
+import threading
 import time
 import urllib.request
+from collections.abc import Iterator
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
@@ -38,6 +45,27 @@ HYPERLIQUID_INFO_URL = "https://api.hyperliquid.xyz/info"
 COINS: tuple[str, ...] = ("BTC", "ETH", "SOL", "XRP")
 DEFAULT_DERIVATIVES_DB = Path("/home/mystic/mystic_research/derivatives_intel.db")
 DEFAULT_DERIVATIVES_HEALTH = Path("/home/mystic/mystic_research/hyperliquid_health.json")
+SEEN_TRADE_RETENTION_MS = 24 * 3600 * 1000  # 24h durable composite (coin, time_ms, tid) window
+
+_DB_THREAD_LOCKS_GUARD = threading.Lock()
+_DB_THREAD_LOCKS: dict[str, threading.Lock] = {}
+
+
+@contextlib.contextmanager
+def _exclusive_db_collect_lock(db_path: Path) -> Iterator[None]:
+    """Serialize concurrent in-process threads and cross-process collectors per DB path."""
+    resolved = str(assert_research_path(db_path))
+    with _DB_THREAD_LOCKS_GUARD:
+        tlock = _DB_THREAD_LOCKS.setdefault(resolved, threading.Lock())
+    lock_file = Path(f"{resolved}.collect.lock")
+    lock_file.parent.mkdir(parents=True, exist_ok=True)
+    with tlock, lock_file.open("a+", encoding="utf-8") as fh:
+        fcntl.flock(fh.fileno(), fcntl.LOCK_EX)
+        try:
+            yield
+        finally:
+            fcntl.flock(fh.fileno(), fcntl.LOCK_UN)
+
 
 _SCHEMA_SQL = """
 CREATE TABLE IF NOT EXISTS hyperliquid_snapshots (
@@ -70,9 +98,17 @@ CREATE TABLE IF NOT EXISTS hyperliquid_snapshots (
     source_latency_sec REAL,
     recent_trade_count INTEGER,
     recent_aggr_imbalance REAL,
+    prev_seen_trade_count INTEGER,
     new_trade_count INTEGER,
     new_aggr_imbalance REAL,
+    new_buy_ntl REAL,
+    new_sell_ntl REAL,
     max_trade_tid INTEGER,
+    sample_min_time_ms INTEGER,
+    sample_max_time_ms INTEGER,
+    sample_span_sec REAL,
+    trade_flow_coverage TEXT,
+    trade_dedup_method TEXT,
     UNIQUE(coin, bucket_epoch)
 );
 CREATE INDEX IF NOT EXISTS ix_hl_snap_coin_bucket ON hyperliquid_snapshots(coin, bucket_epoch);
@@ -82,6 +118,25 @@ CREATE TABLE IF NOT EXISTS hyperliquid_trade_cursor (
     coin TEXT PRIMARY KEY,
     last_tid INTEGER NOT NULL,
     last_time_ms INTEGER NOT NULL,
+    updated_at_utc TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS hyperliquid_seen_trades (
+    coin TEXT NOT NULL,
+    time_ms INTEGER NOT NULL,
+    tid INTEGER NOT NULL,
+    trade_sig TEXT NOT NULL DEFAULT '',
+    first_seen_at_utc TEXT NOT NULL,
+    PRIMARY KEY(coin, time_ms, tid, trade_sig)
+);
+CREATE INDEX IF NOT EXISTS ix_hl_seen_coin_time ON hyperliquid_seen_trades(coin, time_ms);
+
+CREATE TABLE IF NOT EXISTS hyperliquid_poll_state (
+    coin TEXT PRIMARY KEY,
+    last_poll_min_time_ms INTEGER,
+    last_poll_max_time_ms INTEGER,
+    prune_floor_time_ms INTEGER NOT NULL DEFAULT 0,
+    poll_count INTEGER NOT NULL DEFAULT 0,
     updated_at_utc TEXT NOT NULL
 );
 
@@ -117,9 +172,17 @@ _SNAPSHOT_MIGRATIONS: tuple[tuple[str, str], ...] = (
     ("perp_quote_unit", "TEXT NOT NULL DEFAULT 'USDC_USD'"),
     ("book_server_time_ms", "INTEGER"),
     ("source_latency_sec", "REAL"),
+    ("prev_seen_trade_count", "INTEGER"),
     ("new_trade_count", "INTEGER"),
     ("new_aggr_imbalance", "REAL"),
+    ("new_buy_ntl", "REAL"),
+    ("new_sell_ntl", "REAL"),
     ("max_trade_tid", "INTEGER"),
+    ("sample_min_time_ms", "INTEGER"),
+    ("sample_max_time_ms", "INTEGER"),
+    ("sample_span_sec", "REAL"),
+    ("trade_flow_coverage", "TEXT"),
+    ("trade_dedup_method", "TEXT"),
 )
 
 _FUNDING_MIGRATIONS: tuple[tuple[str, str], ...] = (("provenance", "TEXT NOT NULL DEFAULT 'HISTORICAL_BACKFILL'"),)
@@ -159,6 +222,24 @@ def connect_derivatives_db(path: Path | str = DEFAULT_DERIVATIVES_DB) -> sqlite3
     for col, col_def in _SNAPSHOT_MIGRATIONS:
         if col not in snap_cols:
             conn.execute(f"ALTER TABLE hyperliquid_snapshots ADD COLUMN {col} {col_def}")
+    # Preserve all historical rows and explicitly tag pre-upgrade rows affected by
+    # the invalid `tid > last_tid` monotonic assumption vs pre-cursor rows.
+    conn.execute(
+        """
+        UPDATE hyperliquid_snapshots
+        SET trade_dedup_method = 'LEGACY_MONOTONIC_TID_INVALID',
+            trade_flow_coverage = COALESCE(trade_flow_coverage, 'UNKNOWN_LEGACY_MONOTONIC_TID')
+        WHERE trade_dedup_method IS NULL AND new_trade_count IS NOT NULL
+        """
+    )
+    conn.execute(
+        """
+        UPDATE hyperliquid_snapshots
+        SET trade_dedup_method = 'PRE_CURSOR_NONE',
+            trade_flow_coverage = COALESCE(trade_flow_coverage, 'SAMPLED_RECENT_NO_DEDUP')
+        WHERE trade_dedup_method IS NULL AND new_trade_count IS NULL
+        """
+    )
     fund_cols = {row[1] for row in conn.execute("PRAGMA table_info(hyperliquid_funding_history)")}
     for col, col_def in _FUNDING_MIGRATIONS:
         if col not in fund_cols:
@@ -205,21 +286,88 @@ def _book_metrics(book_payload: Any) -> tuple[float | None, float | None, float 
     return spread_bps, _imb(5), _imb(20), srv_ms
 
 
-def _recent_trade_metrics(
+def _composite_trade_identity(
+    coin: str,
+    tms: int | None,
+    tid: int | None,
+    px: float,
+    sz: float,
+    side: str,
+) -> tuple[str, int, int, str]:
+    """Build Hyperliquid's official composite identity `(coin, block_time_ms, tid)`.
+
+    Per Hyperliquid's WebSocket `WsTrade` specification, `tid` is a 50-bit hash
+    of `(buyer_oid, seller_oid)` rather than a monotonic sequence number; global
+    uniqueness combines `(block_time, coin, tid)`. Only when `tid` is absent do
+    we fall back to `(px, sz, side)` signature so non-tid payloads remain safe.
+    """
+    coin_up = coin.upper()
+    tms_key = int(tms) if tms is not None else -1
+    if tid is not None:
+        return (coin_up, tms_key, int(tid), "")
+    return (coin_up, tms_key, -1, f"{px:.10g}|{sz:.10g}|{side}")
+
+
+def _deduplicate_recent_trades(
+    conn: sqlite3.Connection,
+    coin: str,
     trades_payload: Any,
-    *,
-    last_seen_tid: int | None = None,
-    last_seen_time_ms: int | None = None,
-) -> tuple[int, float | None, int, float | None, int | None, int | None]:
-    """Compute window and strictly new (unseen `tid` / `time_ms`) trade flow while discarding wallet `users`."""
+    avail_iso: str,
+) -> dict[str, Any]:
+    """Deduplicate `recentTrades` via durable composite `(coin, time_ms, tid)` state.
+
+    Never assumes `tid > last_tid`: smaller hashed `tid`s, multiple fills sharing
+    the exact same `time_ms`, out-of-order arrivals within the 24h retention window,
+    overlapping `recentTrades` polls, and restarts are all handled deterministically
+    while stripping all wallet `users` fields before storage.
+    """
+    coin_up = coin.upper()
+    poll_row = conn.execute(
+        """
+        SELECT last_poll_min_time_ms, last_poll_max_time_ms, prune_floor_time_ms, poll_count
+        FROM hyperliquid_poll_state WHERE coin=?
+        """,
+        (coin_up,),
+    ).fetchone()
+    prior_poll_count = int(poll_row["poll_count"] or 0) if poll_row is not None else 0
+    prev_max_tms = int(poll_row["last_poll_max_time_ms"]) if (poll_row is not None and poll_row["last_poll_max_time_ms"] is not None) else None
+    prune_floor_tms = int(poll_row["prune_floor_time_ms"] or 0) if poll_row is not None else 0
+
     if not isinstance(trades_payload, list) or not trades_payload:
-        return 0, None, 0, None, last_seen_tid, last_seen_time_ms
-    buy_ntl = sell_ntl = 0.0
-    new_buy_ntl = new_sell_ntl = 0.0
-    count = new_count = 0
-    max_tid = last_seen_tid
-    max_tms = last_seen_time_ms
-    seen_in_batch: set[tuple[int | None, int | None, float, float, str]] = set()
+        conn.execute(
+            """
+            INSERT INTO hyperliquid_poll_state (
+                coin, last_poll_min_time_ms, last_poll_max_time_ms, prune_floor_time_ms, poll_count, updated_at_utc
+            ) VALUES (?, NULL, ?, ?, ?, ?)
+            ON CONFLICT(coin) DO UPDATE SET
+                poll_count = hyperliquid_poll_state.poll_count + 1,
+                updated_at_utc = excluded.updated_at_utc
+            """,
+            (coin_up, prev_max_tms, prune_floor_tms, prior_poll_count + 1, avail_iso),
+        )
+        return {
+            "recent_trade_count": 0,
+            "recent_aggr_imbalance": None,
+            "prev_seen_trade_count": 0,
+            "new_trade_count": 0,
+            "new_aggr_imbalance": None,
+            "new_buy_ntl": 0.0,
+            "new_sell_ntl": 0.0,
+            "max_trade_tid": None,
+            "sample_min_time_ms": None,
+            "sample_max_time_ms": None,
+            "sample_span_sec": None,
+            "trade_flow_coverage": "EMPTY_RESPONSE",
+            "trade_dedup_method": "COMPOSITE_TIME_COIN_TID_V2",
+        }
+
+    parsed: list[tuple[tuple[str, int, int, str], int | None, int | None, float, str]] = []
+    seen_in_batch: set[tuple[str, int, int, str]] = set()
+    min_tms: int | None = None
+    max_tms: int | None = None
+    max_tid: int | None = None
+    unknown_ts_count = 0
+
     for item in trades_payload:
         if not isinstance(item, dict):
             continue
@@ -230,38 +378,149 @@ def _recent_trade_metrics(
             continue
         tid = _safe_int(item.get("tid"))
         tms = _safe_int(item.get("time"))
-        dedup_key = (tid, tms, px, sz, side) if tid is not None else (None, tms, px, sz, side)
-        if dedup_key in seen_in_batch:
+        comp_key = _composite_trade_identity(coin_up, tms, tid, px, sz, side)
+        if comp_key in seen_in_batch:
             continue
-        seen_in_batch.add(dedup_key)
+        seen_in_batch.add(comp_key)
+        if tms is None or tms <= 0:
+            unknown_ts_count += 1
+        else:
+            min_tms = tms if min_tms is None else min(min_tms, tms)
+            max_tms = tms if max_tms is None else max(max_tms, tms)
+        if tid is not None:
+            max_tid = tid if max_tid is None else max(max_tid, tid)
+        parsed.append((comp_key, tms, tid, px * sz, side))
+
+    if not parsed:
+        return {
+            "recent_trade_count": 0,
+            "recent_aggr_imbalance": None,
+            "prev_seen_trade_count": 0,
+            "new_trade_count": 0,
+            "new_aggr_imbalance": None,
+            "new_buy_ntl": 0.0,
+            "new_sell_ntl": 0.0,
+            "max_trade_tid": None,
+            "sample_min_time_ms": None,
+            "sample_max_time_ms": None,
+            "sample_span_sec": None,
+            "trade_flow_coverage": "EMPTY_RESPONSE",
+            "trade_dedup_method": "COMPOSITE_TIME_COIN_TID_V2",
+        }
+
+    existing_keys: set[tuple[str, int, int, str]] = set()
+    if min_tms is not None and max_tms is not None:
+        rows = conn.execute(
+            """
+            SELECT coin, time_ms, tid, trade_sig
+            FROM hyperliquid_seen_trades
+            WHERE coin=? AND time_ms BETWEEN ? AND ?
+            """,
+            (coin_up, min_tms, max_tms),
+        ).fetchall()
+        existing_keys = {(str(r[0]), int(r[1]), int(r[2]), str(r[3])) for r in rows}
+
+    buy_ntl = sell_ntl = 0.0
+    new_buy_ntl = new_sell_ntl = 0.0
+    count = prev_seen_count = new_count = 0
+    to_insert: list[tuple[str, int, int, str, str]] = []
+
+    for comp_key, tms, _tid, ntl, side in parsed:
         count += 1
-        ntl = px * sz
         if side == "B":
             buy_ntl += ntl
         elif side == "A":
             sell_ntl += ntl
 
-        is_new = True
-        if tid is not None and last_seen_tid is not None:
-            is_new = tid > last_seen_tid
-        elif tid is None and tms is not None and last_seen_time_ms is not None:
-            is_new = tms > last_seen_time_ms
-        if is_new:
-            new_count += 1
-            if side == "B":
-                new_buy_ntl += ntl
-            elif side == "A":
-                new_sell_ntl += ntl
-        if tid is not None:
-            max_tid = tid if max_tid is None else max(max_tid, tid)
-        if tms is not None:
-            max_tms = tms if max_tms is None else max(max_tms, tms)
+        if comp_key in existing_keys:
+            prev_seen_count += 1
+            continue
+        if tms is None or tms <= 0:
+            continue
+        if prune_floor_tms > 0 and tms < prune_floor_tms:
+            # Older than the 24h deduplication horizon; refuse to re-count evicted history.
+            prev_seen_count += 1
+            continue
+
+        new_count += 1
+        if side == "B":
+            new_buy_ntl += ntl
+        elif side == "A":
+            new_sell_ntl += ntl
+        to_insert.append((comp_key[0], comp_key[1], comp_key[2], comp_key[3], avail_iso))
+
+    if to_insert:
+        conn.executemany(
+            """
+            INSERT OR IGNORE INTO hyperliquid_seen_trades
+            (coin, time_ms, tid, trade_sig, first_seen_at_utc)
+            VALUES (?, ?, ?, ?, ?)
+            """,
+            to_insert,
+        )
+
+    overall_max_tms = prev_max_tms
+    if max_tms is not None:
+        overall_max_tms = max_tms if overall_max_tms is None else max(overall_max_tms, max_tms)
+    new_prune_floor = prune_floor_tms
+    if overall_max_tms is not None:
+        candidate_floor = max(0, overall_max_tms - SEEN_TRADE_RETENTION_MS)
+        new_prune_floor = max(prune_floor_tms, candidate_floor)
+        if new_prune_floor > 0:
+            conn.execute(
+                "DELETE FROM hyperliquid_seen_trades WHERE coin=? AND time_ms < ?",
+                (coin_up, new_prune_floor),
+            )
+
+    conn.execute(
+        """
+        INSERT INTO hyperliquid_poll_state (
+            coin, last_poll_min_time_ms, last_poll_max_time_ms, prune_floor_time_ms, poll_count, updated_at_utc
+        ) VALUES (?, ?, ?, ?, ?, ?)
+        ON CONFLICT(coin) DO UPDATE SET
+            last_poll_min_time_ms = COALESCE(excluded.last_poll_min_time_ms, hyperliquid_poll_state.last_poll_min_time_ms),
+            last_poll_max_time_ms = CASE
+                WHEN excluded.last_poll_max_time_ms IS NULL THEN hyperliquid_poll_state.last_poll_max_time_ms
+                WHEN hyperliquid_poll_state.last_poll_max_time_ms IS NULL THEN excluded.last_poll_max_time_ms
+                ELSE MAX(hyperliquid_poll_state.last_poll_max_time_ms, excluded.last_poll_max_time_ms)
+            END,
+            prune_floor_time_ms = MAX(hyperliquid_poll_state.prune_floor_time_ms, excluded.prune_floor_time_ms),
+            poll_count = hyperliquid_poll_state.poll_count + 1,
+            updated_at_utc = excluded.updated_at_utc
+        """,
+        (coin_up, min_tms, overall_max_tms, new_prune_floor, prior_poll_count + 1, avail_iso),
+    )
+
+    if unknown_ts_count > 0 or min_tms is None or max_tms is None:
+        coverage = "UNKNOWN_INCOMPLETE"
+    elif prior_poll_count == 0:
+        coverage = "INITIAL_RECENT_SAMPLE"
+    elif prev_seen_count >= 1 or (prev_max_tms is not None and min_tms <= prev_max_tms and count < 10):
+        coverage = "COMPLETE_INTERVAL_OVERLAP"
+    else:
+        coverage = "TRUNCATED_RECENT_SAMPLE_GAP"
 
     tot = buy_ntl + sell_ntl
     new_tot = new_buy_ntl + new_sell_ntl
     win_imb = ((buy_ntl - sell_ntl) / tot) if tot > 0 else None
     new_imb = ((new_buy_ntl - new_sell_ntl) / new_tot) if new_tot > 0 else None
-    return count, win_imb, new_count, new_imb, max_tid, max_tms
+    span_sec = ((max_tms - min_tms) / 1000.0) if (min_tms is not None and max_tms is not None and max_tms >= min_tms) else None
+
+    return {
+        "recent_trade_count": count,
+        "recent_aggr_imbalance": win_imb,
+        "prev_seen_trade_count": prev_seen_count,
+        "new_trade_count": new_count,
+        "new_aggr_imbalance": new_imb,
+        "new_buy_ntl": new_buy_ntl,
+        "new_sell_ntl": new_sell_ntl,
+        "max_trade_tid": max_tid,
+        "sample_min_time_ms": min_tms,
+        "sample_max_time_ms": max_tms,
+        "sample_span_sec": span_sec,
+        "trade_flow_coverage": coverage,
+        "trade_dedup_method": "COMPOSITE_TIME_COIN_TID_V2",
+    }
 
 
 def _oi_delta_pct(conn: sqlite3.Connection, coin: str, now_bucket: int, oi_now: float | None, lookback_sec: int, tol_sec: int = 240) -> float | None:
@@ -414,165 +673,210 @@ def collect_live_snapshot(
         raise RuntimeError(f"Hyperliquid missing required coins: {missing}")
 
     spot_prices = _latest_closed_spot_prices(trading_db_path, moment)
-    conn = connect_derivatives_db(derivatives_db_path)
-    written = 0
-    funding_synced = 0
-    try:
-        for coin in COINS:
-            ctx = ctxs[idx_by_coin[coin]]
-            if not isinstance(ctx, dict):
-                continue
-            funding = _safe_float(ctx.get("funding"))
-            premium = _safe_float(ctx.get("premium"))
-            oi = _safe_float(ctx.get("openInterest"))
-            oracle_px = _safe_float(ctx.get("oraclePx"))
-            mark_px = _safe_float(ctx.get("markPx"))
-            mid_px = _safe_float(ctx.get("midPx"))
-            prev_day_px = _safe_float(ctx.get("prevDayPx"))
-            day_ntl_vlm = _safe_float(ctx.get("dayNtlVlm"))
-            oi_usd = (oi * mark_px) if (oi is not None and mark_px is not None) else None
-
-            oi_d5 = _oi_delta_pct(conn, coin, bucket_epoch, oi, 300)
-            oi_d15 = _oi_delta_pct(conn, coin, bucket_epoch, oi, 900)
-            oi_d60 = _oi_delta_pct(conn, coin, bucket_epoch, oi, 3600)
-
-            spot_px = spot_prices.get(coin)
-            spot_perp_basis_bps = (((mark_px - spot_px) / spot_px) * 1e4) if (mark_px and spot_px and spot_px > 0) else None
-            mark_oracle_basis_bps = (((mark_px - oracle_px) / oracle_px) * 1e4) if (mark_px and oracle_px and oracle_px > 0) else None
-
-            book_resp = post_fn({"type": "l2Book", "coin": coin})
-            spread_bps, imb5, imb20, book_srv_ms = _book_metrics(book_resp)
-            src_lat_sec = max(0.0, moment - (book_srv_ms / 1000.0)) if book_srv_ms is not None else None
-
-            cur_row = conn.execute("SELECT last_tid, last_time_ms FROM hyperliquid_trade_cursor WHERE coin=?", (coin,)).fetchone()
-            last_tid = int(cur_row["last_tid"]) if cur_row is not None and cur_row["last_tid"] is not None else None
-            last_tms = int(cur_row["last_time_ms"]) if cur_row is not None and cur_row["last_time_ms"] is not None else None
-
-            trades_resp = post_fn({"type": "recentTrades", "coin": coin})
-            t_cnt, aggr_imb, new_cnt, new_imb, max_tid, max_tms = _recent_trade_metrics(
-                trades_resp,
-                last_seen_tid=last_tid,
-                last_seen_time_ms=last_tms,
-            )
-
-            conn.execute(
-                """
-                INSERT INTO hyperliquid_snapshots (
-                    coin, bucket_epoch, observed_at_utc, first_available_at_utc,
-                    funding_rate, premium, open_interest, open_interest_usd,
-                    oi_delta_5m_pct, oi_delta_15m_pct, oi_delta_60m_pct,
-                    oracle_px, mark_px, mid_px, prev_day_px, day_ntl_vlm,
-                    binance_us_spot_px, spot_quote_unit, perp_quote_unit,
-                    spot_perp_basis_bps, mark_oracle_basis_bps,
-                    spread_bps, book_imbalance_top5, book_imbalance_top20,
-                    book_server_time_ms, source_latency_sec,
-                    recent_trade_count, recent_aggr_imbalance,
-                    new_trade_count, new_aggr_imbalance, max_trade_tid
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'USDT', 'USDC_USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                ON CONFLICT(coin, bucket_epoch) DO UPDATE SET
-                    observed_at_utc=excluded.observed_at_utc,
-                    first_available_at_utc=COALESCE(hyperliquid_snapshots.first_available_at_utc, excluded.first_available_at_utc),
-                    funding_rate=excluded.funding_rate,
-                    premium=excluded.premium,
-                    open_interest=excluded.open_interest,
-                    open_interest_usd=excluded.open_interest_usd,
-                    oi_delta_5m_pct=excluded.oi_delta_5m_pct,
-                    oi_delta_15m_pct=excluded.oi_delta_15m_pct,
-                    oi_delta_60m_pct=excluded.oi_delta_60m_pct,
-                    oracle_px=excluded.oracle_px,
-                    mark_px=excluded.mark_px,
-                    mid_px=excluded.mid_px,
-                    prev_day_px=excluded.prev_day_px,
-                    day_ntl_vlm=excluded.day_ntl_vlm,
-                    binance_us_spot_px=excluded.binance_us_spot_px,
-                    spot_perp_basis_bps=excluded.spot_perp_basis_bps,
-                    mark_oracle_basis_bps=excluded.mark_oracle_basis_bps,
-                    spread_bps=excluded.spread_bps,
-                    book_imbalance_top5=excluded.book_imbalance_top5,
-                    book_imbalance_top20=excluded.book_imbalance_top20,
-                    book_server_time_ms=excluded.book_server_time_ms,
-                    source_latency_sec=excluded.source_latency_sec,
-                    recent_trade_count=excluded.recent_trade_count,
-                    recent_aggr_imbalance=excluded.recent_aggr_imbalance,
-                    new_trade_count=excluded.new_trade_count,
-                    new_aggr_imbalance=excluded.new_aggr_imbalance,
-                    max_trade_tid=COALESCE(excluded.max_trade_tid, hyperliquid_snapshots.max_trade_tid)
-                """,
-                (
-                    coin,
-                    bucket_epoch,
-                    avail_iso,
-                    avail_iso,
-                    funding,
-                    premium,
-                    oi,
-                    oi_usd,
-                    oi_d5,
-                    oi_d15,
-                    oi_d60,
-                    oracle_px,
-                    mark_px,
-                    mid_px,
-                    prev_day_px,
-                    day_ntl_vlm,
-                    spot_px,
-                    spot_perp_basis_bps,
-                    mark_oracle_basis_bps,
-                    spread_bps,
-                    imb5,
-                    imb20,
-                    book_srv_ms,
-                    src_lat_sec,
-                    t_cnt,
-                    aggr_imb,
-                    new_cnt,
-                    new_imb,
-                    max_tid,
-                ),
-            )
-            if max_tid is not None or max_tms is not None:
-                conn.execute(
-                    """
-                    INSERT INTO hyperliquid_trade_cursor (coin, last_tid, last_time_ms, updated_at_utc)
-                    VALUES (?, ?, ?, ?)
-                    ON CONFLICT(coin) DO UPDATE SET
-                        last_tid=MAX(hyperliquid_trade_cursor.last_tid, excluded.last_tid),
-                        last_time_ms=MAX(hyperliquid_trade_cursor.last_time_ms, excluded.last_time_ms),
-                        updated_at_utc=excluded.updated_at_utc
-                    """,
-                    (coin, int(max_tid or 0), int(max_tms or 0), avail_iso),
-                )
-            written += 1
-
-        if sync_recent_funding:
-            funding_synced = _sync_recent_funding(conn, post_fn, moment, avail_iso)
-        conn.commit()
-
-        record_derivatives_heartbeat(
-            conn,
-            {
-                "last_run_at_utc": avail_iso,
-                "last_success_at_utc": avail_iso,
-                "last_status": "OK",
-                "consecutive_failures": 0,
-                "failure_inc": 0,
-                "last_error": None,
-            },
-        )
-        total_snaps = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_snapshots").fetchone()[0])
-        total_fund = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_funding_history").fetchone()[0])
-        integrity_ok = str(conn.execute("PRAGMA quick_check").fetchone()[0]).lower() == "ok"
-        hb = dict(conn.execute("SELECT * FROM hyperliquid_heartbeat WHERE id=1").fetchone())
-    finally:
-        conn.close()
+    coin_books: dict[str, Any] = {}
+    coin_trades: dict[str, Any] = {}
+    for coin in COINS:
+        if coin not in idx_by_coin:
+            continue
+        coin_books[coin] = post_fn({"type": "l2Book", "coin": coin})
+        coin_trades[coin] = post_fn({"type": "recentTrades", "coin": coin})
 
     db_file = Path(derivatives_db_path)
+    written = 0
+    funding_synced = 0
+    coverage_by_coin: dict[str, str] = {}
+    new_trades_by_coin: dict[str, int] = {}
+
+    with _exclusive_db_collect_lock(db_file):
+        conn = connect_derivatives_db(db_file)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+            for coin in COINS:
+                ctx = ctxs[idx_by_coin[coin]]
+                if not isinstance(ctx, dict):
+                    continue
+                funding = _safe_float(ctx.get("funding"))
+                premium = _safe_float(ctx.get("premium"))
+                oi = _safe_float(ctx.get("openInterest"))
+                oracle_px = _safe_float(ctx.get("oraclePx"))
+                mark_px = _safe_float(ctx.get("markPx"))
+                mid_px = _safe_float(ctx.get("midPx"))
+                prev_day_px = _safe_float(ctx.get("prevDayPx"))
+                day_ntl_vlm = _safe_float(ctx.get("dayNtlVlm"))
+                oi_usd = (oi * mark_px) if (oi is not None and mark_px is not None) else None
+
+                oi_d5 = _oi_delta_pct(conn, coin, bucket_epoch, oi, 300)
+                oi_d15 = _oi_delta_pct(conn, coin, bucket_epoch, oi, 900)
+                oi_d60 = _oi_delta_pct(conn, coin, bucket_epoch, oi, 3600)
+
+                spot_px = spot_prices.get(coin)
+                spot_perp_basis_bps = (((mark_px - spot_px) / spot_px) * 1e4) if (mark_px and spot_px and spot_px > 0) else None
+                mark_oracle_basis_bps = (((mark_px - oracle_px) / oracle_px) * 1e4) if (mark_px and oracle_px and oracle_px > 0) else None
+
+                spread_bps, imb5, imb20, book_srv_ms = _book_metrics(coin_books.get(coin))
+                src_lat_sec = max(0.0, moment - (book_srv_ms / 1000.0)) if book_srv_ms is not None else None
+
+                t_res = _deduplicate_recent_trades(conn, coin, coin_trades.get(coin), avail_iso)
+                coverage_by_coin[coin] = str(t_res["trade_flow_coverage"])
+                new_trades_by_coin[coin] = int(t_res["new_trade_count"])
+
+                conn.execute(
+                    """
+                    INSERT INTO hyperliquid_snapshots (
+                        coin, bucket_epoch, observed_at_utc, first_available_at_utc,
+                        funding_rate, premium, open_interest, open_interest_usd,
+                        oi_delta_5m_pct, oi_delta_15m_pct, oi_delta_60m_pct,
+                        oracle_px, mark_px, mid_px, prev_day_px, day_ntl_vlm,
+                        binance_us_spot_px, spot_quote_unit, perp_quote_unit,
+                        spot_perp_basis_bps, mark_oracle_basis_bps,
+                        spread_bps, book_imbalance_top5, book_imbalance_top20,
+                        book_server_time_ms, source_latency_sec,
+                        recent_trade_count, recent_aggr_imbalance,
+                        prev_seen_trade_count, new_trade_count, new_aggr_imbalance,
+                        new_buy_ntl, new_sell_ntl, max_trade_tid,
+                        sample_min_time_ms, sample_max_time_ms, sample_span_sec,
+                        trade_flow_coverage, trade_dedup_method
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 'USDT', 'USDC_USD', ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(coin, bucket_epoch) DO UPDATE SET
+                        observed_at_utc=excluded.observed_at_utc,
+                        first_available_at_utc=COALESCE(hyperliquid_snapshots.first_available_at_utc, excluded.first_available_at_utc),
+                        funding_rate=excluded.funding_rate,
+                        premium=excluded.premium,
+                        open_interest=excluded.open_interest,
+                        open_interest_usd=excluded.open_interest_usd,
+                        oi_delta_5m_pct=excluded.oi_delta_5m_pct,
+                        oi_delta_15m_pct=excluded.oi_delta_15m_pct,
+                        oi_delta_60m_pct=excluded.oi_delta_60m_pct,
+                        oracle_px=excluded.oracle_px,
+                        mark_px=excluded.mark_px,
+                        mid_px=excluded.mid_px,
+                        prev_day_px=excluded.prev_day_px,
+                        day_ntl_vlm=excluded.day_ntl_vlm,
+                        binance_us_spot_px=excluded.binance_us_spot_px,
+                        spot_perp_basis_bps=excluded.spot_perp_basis_bps,
+                        mark_oracle_basis_bps=excluded.mark_oracle_basis_bps,
+                        spread_bps=excluded.spread_bps,
+                        book_imbalance_top5=excluded.book_imbalance_top5,
+                        book_imbalance_top20=excluded.book_imbalance_top20,
+                        book_server_time_ms=excluded.book_server_time_ms,
+                        source_latency_sec=excluded.source_latency_sec,
+                        recent_trade_count=excluded.recent_trade_count,
+                        recent_aggr_imbalance=excluded.recent_aggr_imbalance,
+                        prev_seen_trade_count=excluded.prev_seen_trade_count,
+                        new_trade_count=CASE
+                            WHEN hyperliquid_snapshots.trade_dedup_method = 'COMPOSITE_TIME_COIN_TID_V2'
+                            THEN COALESCE(hyperliquid_snapshots.new_trade_count, 0) + COALESCE(excluded.new_trade_count, 0)
+                            ELSE excluded.new_trade_count
+                        END,
+                        new_buy_ntl=CASE
+                            WHEN hyperliquid_snapshots.trade_dedup_method = 'COMPOSITE_TIME_COIN_TID_V2'
+                            THEN COALESCE(hyperliquid_snapshots.new_buy_ntl, 0.0) + COALESCE(excluded.new_buy_ntl, 0.0)
+                            ELSE excluded.new_buy_ntl
+                        END,
+                        new_sell_ntl=CASE
+                            WHEN hyperliquid_snapshots.trade_dedup_method = 'COMPOSITE_TIME_COIN_TID_V2'
+                            THEN COALESCE(hyperliquid_snapshots.new_sell_ntl, 0.0) + COALESCE(excluded.new_sell_ntl, 0.0)
+                            ELSE excluded.new_sell_ntl
+                        END,
+                        new_aggr_imbalance=CASE
+                            WHEN hyperliquid_snapshots.trade_dedup_method = 'COMPOSITE_TIME_COIN_TID_V2'
+                                 AND (COALESCE(hyperliquid_snapshots.new_buy_ntl, 0.0) + COALESCE(excluded.new_buy_ntl, 0.0)
+                                      + COALESCE(hyperliquid_snapshots.new_sell_ntl, 0.0) + COALESCE(excluded.new_sell_ntl, 0.0)) > 0.0
+                            THEN (
+                                (COALESCE(hyperliquid_snapshots.new_buy_ntl, 0.0) + COALESCE(excluded.new_buy_ntl, 0.0))
+                                - (COALESCE(hyperliquid_snapshots.new_sell_ntl, 0.0) + COALESCE(excluded.new_sell_ntl, 0.0))
+                            ) / (
+                                COALESCE(hyperliquid_snapshots.new_buy_ntl, 0.0) + COALESCE(excluded.new_buy_ntl, 0.0)
+                                + COALESCE(hyperliquid_snapshots.new_sell_ntl, 0.0) + COALESCE(excluded.new_sell_ntl, 0.0)
+                            )
+                            ELSE excluded.new_aggr_imbalance
+                        END,
+                        max_trade_tid=COALESCE(excluded.max_trade_tid, hyperliquid_snapshots.max_trade_tid),
+                        sample_min_time_ms=excluded.sample_min_time_ms,
+                        sample_max_time_ms=excluded.sample_max_time_ms,
+                        sample_span_sec=excluded.sample_span_sec,
+                        trade_flow_coverage=excluded.trade_flow_coverage,
+                        trade_dedup_method=excluded.trade_dedup_method
+                    """,
+                    (
+                        coin,
+                        bucket_epoch,
+                        avail_iso,
+                        avail_iso,
+                        funding,
+                        premium,
+                        oi,
+                        oi_usd,
+                        oi_d5,
+                        oi_d15,
+                        oi_d60,
+                        oracle_px,
+                        mark_px,
+                        mid_px,
+                        prev_day_px,
+                        day_ntl_vlm,
+                        spot_px,
+                        spot_perp_basis_bps,
+                        mark_oracle_basis_bps,
+                        spread_bps,
+                        imb5,
+                        imb20,
+                        book_srv_ms,
+                        src_lat_sec,
+                        t_res["recent_trade_count"],
+                        t_res["recent_aggr_imbalance"],
+                        t_res["prev_seen_trade_count"],
+                        t_res["new_trade_count"],
+                        t_res["new_aggr_imbalance"],
+                        t_res["new_buy_ntl"],
+                        t_res["new_sell_ntl"],
+                        t_res["max_trade_tid"],
+                        t_res["sample_min_time_ms"],
+                        t_res["sample_max_time_ms"],
+                        t_res["sample_span_sec"],
+                        t_res["trade_flow_coverage"],
+                        t_res["trade_dedup_method"],
+                    ),
+                )
+                written += 1
+
+            if sync_recent_funding:
+                funding_synced = _sync_recent_funding(conn, post_fn, moment, avail_iso)
+            conn.commit()
+
+            record_derivatives_heartbeat(
+                conn,
+                {
+                    "last_run_at_utc": avail_iso,
+                    "last_success_at_utc": avail_iso,
+                    "last_status": "OK",
+                    "consecutive_failures": 0,
+                    "failure_inc": 0,
+                    "last_error": None,
+                },
+            )
+            total_snaps = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_snapshots").fetchone()[0])
+            total_seen_trades = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_seen_trades").fetchone()[0])
+            total_fund = int(conn.execute("SELECT COUNT(*) FROM hyperliquid_funding_history").fetchone()[0])
+            integrity_ok = str(conn.execute("PRAGMA quick_check").fetchone()[0]).lower() == "ok"
+            hb = dict(conn.execute("SELECT * FROM hyperliquid_heartbeat WHERE id=1").fetchone())
+        except Exception:
+            with contextlib.suppress(sqlite3.Error):
+                conn.rollback()
+            raise
+        finally:
+            conn.close()
+
     summary = {
         "status": "OK",
         "captured_at_utc": avail_iso,
         "coins_written": written,
         "funding_synced": funding_synced,
+        "trade_dedup_method": "COMPOSITE_TIME_COIN_TID_V2",
+        "trade_flow_coverage_by_coin": coverage_by_coin,
+        "new_trades_by_coin": new_trades_by_coin,
         "total_snapshots": total_snaps,
+        "total_seen_trades": total_seen_trades,
         "total_funding_history": total_fund,
         "db_integrity_ok": integrity_ok,
         "db_size_bytes": db_file.stat().st_size if db_file.exists() else 0,
@@ -647,13 +951,22 @@ def causal_derivatives_asof(
     derivatives_db_path: Path | str = DEFAULT_DERIVATIVES_DB,
     coin: str,
     max_stale_sec: float = 900.0,
+    funding_availability_delay_sec: float = 0.0,
+    allow_backfill_funding: bool = True,
 ) -> dict[str, Any]:
-    """Return strictly causal derivatives positioning (`first_available_at_utc <= decision_ts`)."""
+    """Return strictly causal derivatives positioning (`first_available_at_utc <= decision_ts`).
+
+    Separates verified prospective `LIVE_COLLECTOR` funding (`ingested_at_utc <= decision_ts`)
+    from `HISTORICAL_BACKFILL` rows (which apply `funding_availability_delay_sec` and are
+    explicitly marked unverified for historical receipt timing), and blocks legacy
+    `LEGACY_MONOTONIC_TID_INVALID` trade counts from masquerading as valid deduplicated flow.
+    """
     p = Path(derivatives_db_path).expanduser().resolve()
     if not p.exists():
         return {"available": False, "availability": "ABSENT"}
     dec_iso = datetime.fromtimestamp(float(decision_ts), tz=timezone.utc).isoformat()
     dec_ms = int(float(decision_ts) * 1000)
+    backfill_cutoff_ms = int((float(decision_ts) - max(0.0, float(funding_availability_delay_sec))) * 1000)
     try:
         conn = sqlite3.connect(f"file:{p}?mode=ro", uri=True, timeout=5.0)
         conn.row_factory = sqlite3.Row
@@ -668,15 +981,26 @@ def causal_derivatives_asof(
             """,
             (coin.upper(), dec_iso),
         ).fetchone()
-        fund = conn.execute(
+        live_fund = conn.execute(
             """
             SELECT time_ms, ts_utc, funding_rate, premium, ingested_at_utc, provenance
             FROM hyperliquid_funding_history
-            WHERE coin=? AND time_ms <= ?
+            WHERE coin=? AND provenance='LIVE_COLLECTOR' AND time_ms <= ? AND ingested_at_utc <= ?
             ORDER BY time_ms DESC LIMIT 1
             """,
-            (coin.upper(), dec_ms),
+            (coin.upper(), dec_ms, dec_iso),
         ).fetchone()
+        backfill_fund = None
+        if live_fund is None and allow_backfill_funding:
+            backfill_fund = conn.execute(
+                """
+                SELECT time_ms, ts_utc, funding_rate, premium, ingested_at_utc, provenance
+                FROM hyperliquid_funding_history
+                WHERE coin=? AND COALESCE(provenance, 'HISTORICAL_BACKFILL') != 'LIVE_COLLECTOR' AND time_ms <= ?
+                ORDER BY time_ms DESC LIMIT 1
+                """,
+                (coin.upper(), backfill_cutoff_ms),
+            ).fetchone()
     except sqlite3.Error:
         return {"available": False, "availability": "ABSENT"}
     finally:
@@ -687,6 +1011,8 @@ def causal_derivatives_asof(
         snap_d = dict(snap)
         avail_dt = datetime.fromisoformat(str(snap_d["first_available_at_utc"]).replace("Z", "+00:00"))
         age_sec = float(decision_ts) - avail_dt.timestamp()
+        dedup_method = snap_d.get("trade_dedup_method")
+        legacy_invalid = dedup_method == "LEGACY_MONOTONIC_TID_INVALID"
         out["snapshot_age_sec"] = round(age_sec, 3)
         out["source_latency_sec"] = snap_d.get("source_latency_sec")
         out["book_server_time_ms"] = snap_d.get("book_server_time_ms")
@@ -711,20 +1037,36 @@ def causal_derivatives_asof(
                     "spread_bps": snap_d.get("spread_bps"),
                     "book_imbalance_top5": snap_d.get("book_imbalance_top5"),
                     "book_imbalance_top20": snap_d.get("book_imbalance_top20"),
+                    "recent_trade_count": snap_d.get("recent_trade_count"),
                     "recent_aggr_imbalance": snap_d.get("recent_aggr_imbalance"),
-                    "new_trade_count": snap_d.get("new_trade_count"),
-                    "new_aggr_imbalance": snap_d.get("new_aggr_imbalance"),
+                    "prev_seen_trade_count": snap_d.get("prev_seen_trade_count"),
+                    "new_trade_count": None if legacy_invalid else snap_d.get("new_trade_count"),
+                    "new_aggr_imbalance": None if legacy_invalid else snap_d.get("new_aggr_imbalance"),
+                    "sample_min_time_ms": snap_d.get("sample_min_time_ms"),
+                    "sample_max_time_ms": snap_d.get("sample_max_time_ms"),
+                    "sample_span_sec": snap_d.get("sample_span_sec"),
+                    "trade_flow_coverage": snap_d.get("trade_flow_coverage"),
+                    "trade_dedup_method": dedup_method,
+                    "historical_dedup_invalid": bool(legacy_invalid),
                 }
             )
         else:
             out["availability"] = "SNAPSHOT_STALE_AT_DECISION"
+    fund = live_fund if live_fund is not None else backfill_fund
     if fund is not None:
         fund_d = dict(fund)
+        prov = str(fund_d.get("provenance") or "HISTORICAL_BACKFILL")
         out["settled_funding_ts_utc"] = fund_d["ts_utc"]
         out["settled_funding_rate"] = fund_d["funding_rate"]
         out["settled_premium"] = fund_d["premium"]
         out["settled_funding_ingested_at_utc"] = fund_d.get("ingested_at_utc")
-        out["settled_funding_provenance"] = fund_d.get("provenance") or "HISTORICAL_BACKFILL"
+        out["settled_funding_provenance"] = prov
+        if prov == "LIVE_COLLECTOR":
+            out["settled_funding_availability"] = "VERIFIED_LIVE_INGEST_BEFORE_DECISION"
+        elif float(funding_availability_delay_sec) > 0.0:
+            out["settled_funding_availability"] = "HISTORICAL_BACKFILL_DELAY_GUARDED"
+        else:
+            out["settled_funding_availability"] = "UNVERIFIED_BACKFILL_SETTLEMENT_TS"
         if not out["available"]:
             out["availability"] = "SETTLED_FUNDING_ONLY"
     return out
@@ -735,6 +1077,7 @@ __all__ = [
     "DEFAULT_DERIVATIVES_DB",
     "DEFAULT_DERIVATIVES_HEALTH",
     "HYPERLIQUID_INFO_URL",
+    "SEEN_TRADE_RETENTION_MS",
     "backfill_funding_history",
     "causal_derivatives_asof",
     "collect_live_snapshot",
