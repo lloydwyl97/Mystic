@@ -155,3 +155,35 @@ def test_reused_decision_id_is_not_sufficient():
     assert not _attribute(row, [buy])
     assert _attribute(row | {"exchange_order_id": "venue"}, [buy]) == {"trade"}
     assert not _attribute(row | {"exchange_order_id": "conflict", "client_order_id": "client"}, [buy])
+
+
+def test_legacy_day_client_alias_requires_independent_consumed_lot():
+    decision = 1796000100
+    row = {
+        "strategy": "DAY",
+        "symbol": "XRP",
+        "decision_time_utc": decision,
+        "original_decision_id": "preview",
+        "opportunity_id": "opp",
+        "exchange_order_id": None,
+        "client_order_id": "a" * 32,
+    }
+    buy = {
+        "buy_id": "lot",
+        "engine_id": "DAY_V2",
+        "symbol": "XRP/USDT",
+        "setup": "BTC_LEAD_LAG_CATCHUP",
+        "decision_id": "fill",
+        "event_ts_submitted": decision + 1,
+        "entry_bar_timestamp": decision - 60,
+        "exchange_order_id": "venue",
+        "client_order_id": "b" * 32 + "-i",
+        "consumed_opportunity": "opp",
+    }
+    event = {"mystic_trade_id": "lot", "opportunity_id": "opp", "exchange_order_id": None, "client_order_id": "c" * 32}
+    assert _attribute(row, [buy], (event,)) == {"lot"}
+    assert not _attribute(row, [buy | {"consumed_opportunity": "other"}], (event,))
+    assert not _attribute(row, [buy], (event | {"exchange_order_id": "conflict"},))
+    assert not _attribute(row, [buy], (event | {"mystic_trade_id": "other"},))
+    assert not _attribute(row | {"decision_time_utc": decision - 60}, [buy], (event,))
+    assert not _attribute(row | {"client_order_id": "b" * 32 + "-bogus"}, [buy])

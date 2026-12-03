@@ -28,7 +28,7 @@ FLOW = (
 ARMS = ("ohlcv", "ohlcv_on_flow_population", "ohlcv_plus_finalized_flow")
 SPEC = json.dumps(
     {
-        "revision": 2,
+        "revision": 3,
         "base": BASE,
         "flow": FLOW,
         "arms": ARMS,
@@ -74,6 +74,13 @@ def _read_only(path: str | Path) -> sqlite3.Connection:
 
 def _symbol(value: str | None) -> str:
     return str(value or "").upper().replace("/", "").replace("-", "").removesuffix("USDT")
+
+
+def _client_id(value: str | None) -> str:
+    value = str(value or "")
+    if len(value) == 34 and value[-2:] in ("-i", "-g") and all(c in "0123456789abcdef" for c in value[:32]):
+        return value[:32]
+    return value
 
 
 def _json(raw: str | None) -> dict:
@@ -125,14 +132,23 @@ def _broker_records(conn: sqlite3.Connection) -> tuple[list[dict], dict[str, Out
                    f.event_ts_submitted, f.event_ts_exchange
             FROM live_exchange_fills f
             JOIN strategy_order_intents i ON i.trade_id=f.mystic_trade_id AND i.side='BUY'
-                 AND (i.client_order_id=f.client_order_id
-                      OR i.client_order_id=substr(f.client_order_id,1,32))
+                 AND (i.client_order_id=f.client_order_id OR (
+                      length(i.client_order_id)=32
+                      AND f.client_order_id IN (i.client_order_id||'-i',i.client_order_id||'-g')))
             JOIN paper_trades p ON p.trade_id=f.mystic_trade_id AND p.side='BUY'
                  AND lower(p.mode)='live' AND p.engine_id=i.engine_id
             WHERE f.side='BUY' AND f.executed_qty>0
         """)
         if row["setup"] in SETUP_TO_STRATEGY
     ]
+    if "day_v2_opportunity_state" in tables:
+        consumed = defaultdict(set)
+        for r in conn.execute("SELECT trade_id, opportunity_id, symbol, setup FROM day_v2_opportunity_state WHERE consumed=1 AND trade_id<>''"):
+            consumed[r["trade_id"], _symbol(r["symbol"]), r["setup"]].add(r["opportunity_id"])
+        for buy in buys:
+            ids = consumed[buy["buy_id"], _symbol(buy["symbol"]), buy["setup"]]
+            if len(ids) == 1:
+                buy["consumed_opportunity"] = next(iter(ids))
     exits = defaultdict(list)
     for row in conn.execute("""
         SELECT DISTINCT f.mystic_trade_id AS buy_id, f.symbol, f.exchange_order_id,
@@ -189,8 +205,8 @@ def _attribute(row: dict, buys: list[dict], events: tuple[dict, ...] = ()) -> se
         if not 0 < decision <= (sub or _parse_epoch(buy["event_ts_exchange"])):
             continue
         explicit = (
-            (row["exchange_order_id"], buy["exchange_order_id"]),
-            (str(row["client_order_id"] or "")[:32], str(buy["client_order_id"] or "")[:32]),
+            (str(row["exchange_order_id"] or ""), str(buy["exchange_order_id"] or "")),
+            (_client_id(row["client_order_id"]), _client_id(buy["client_order_id"])),
         )
         exact_order = any(a and a == b for a, b in explicit)
         decision_id = row["original_decision_id"]
@@ -200,13 +216,32 @@ def _attribute(row: dict, buys: list[dict], events: tuple[dict, ...] = ()) -> se
         decision_matches = bool(decision_id and decision_id == buy["decision_id"])
         # A conflicting explicit order cannot be overridden by a weaker match.
         has_order = any(a for a, _ in explicit)
-        staged_order = any(
-            (event["mystic_trade_id"] and event["mystic_trade_id"] == buy["buy_id"])
-            or (event["exchange_order_id"] and event["exchange_order_id"] == buy["exchange_order_id"])
-            or (event["client_order_id"] and str(event["client_order_id"])[:32] == str(buy["client_order_id"] or "")[:32])
-            for event in events
-        )
-        if (exact_order and all(not a or not b or a == b for a, b in explicit)) or (not has_order and (staged_order or (exact_bar and (decision_matches or row["strategy"] == "DAY")))):
+        staged_order = False
+        durable_day_lot = False
+        for event in events:
+            exchange = str(event["exchange_order_id"] or "")
+            lot = event["mystic_trade_id"]
+            client = _client_id(event["client_order_id"])
+            if (exchange and exchange != explicit[0][1]) or (lot and lot != buy["buy_id"]):
+                continue
+            staged_order |= bool(lot or exchange or (client and client == explicit[1][1]))
+            # Legacy DAY diagnostics logged a caller-generated UUID before FIFO
+            # allocated the venue client ID. Require independently consumed lot,
+            # exact persisted signal bar and exact filled event to bypass it.
+            opportunity = buy.get("consumed_opportunity")
+            durable_day_lot |= bool(
+                row["strategy"] == "DAY"
+                and exact_bar
+                and lot == buy["buy_id"]
+                and opportunity
+                and opportunity == row.get("opportunity_id") == event.get("opportunity_id")
+                and (not explicit[0][0] or explicit[0][0] == explicit[0][1])
+            )
+        if (
+            (exact_order and all(not a or not b or a == b for a, b in explicit))
+            or durable_day_lot
+            or (not has_order and (staged_order or (exact_bar and (decision_matches or row["strategy"] == "DAY"))))
+        ):
             matches.add(buy["buy_id"])
     return matches
 
@@ -328,6 +363,7 @@ def run_adaptive_cycle(trading_path: str | Path, ledger_path: str | Path, state_
             }
             close_counts = Counter(order for o in outcomes.values() for order in o.close_orders)
             outcomes = {pid: o for pid, o in outcomes.items() if all(close_counts[order] == 1 for order in o.close_orders)}
+            authoritative_lots = {o.buy_id: pid for pid, o in outcomes.items()}
             for strategy, engine in ENGINE.items():
                 cohort = [r for r in rows if r["strategy"] == strategy]
                 by_id = {r["prediction_id"]: r for r in cohort}
@@ -421,7 +457,10 @@ def run_adaptive_cycle(trading_path: str | Path, ledger_path: str | Path, state_
                 elif not ids:
                     if r["effective_resolved_provenance"] != "LIVE_EXECUTED":
                         continue
-                    status = "NO_BROKER_ID"
+                    if authoritative_lots.get(r.get("effective_resolved_buy_trade_id")):
+                        status = "SUPERSEDED_BY_BROKER_IDENTITY"
+                    else:
+                        status = "NO_BROKER_ID"
                 elif len(ids) != 1 or any(owners[buy_id] > 1 for buy_id in ids):
                     status = "AMBIGUOUS"
                 else:

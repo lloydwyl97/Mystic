@@ -33,6 +33,7 @@ from backend.research.hyperliquid_collector import DEFAULT_DERIVATIVES_DB
 from backend.research.prospective_collector import (
     DEFAULT_HEALTH_PATH,
     DEFAULT_WEIGHTS_PATH,
+    _parse_epoch,
     load_or_fit_frozen_models,
     run_collection_cycle,
     write_health_snapshot,
@@ -45,6 +46,7 @@ from backend.research.prospective_ledger import (
     connect,
     record_collector_heartbeat,
 )
+from backend.research.verified_replay_evidence import run_paired_validation
 
 logger = logging.getLogger("prospective_prediction_collect")
 
@@ -141,6 +143,7 @@ def main() -> int:
     ap.add_argument("--scan-bars", type=int, default=3)
     ap.add_argument("--summary-only", action="store_true")
     ap.add_argument("--adaptive-state", type=Path)
+    ap.add_argument("--replay-start", help="Run a descriptive paired replay starting at this UTC cutoff")
     args = ap.parse_args()
 
     ledger_path = Path(args.ledger_db)
@@ -168,15 +171,25 @@ def main() -> int:
             )
             print(json.dumps(summary))
             try:
+                adaptive_path = args.adaptive_state or ledger_path.with_suffix(".adaptive.db")
                 adaptive = run_adaptive_cycle(
                     args.trading_db,
                     ledger_path,
-                    args.adaptive_state or ledger_path.with_suffix(".adaptive.db"),
+                    adaptive_path,
                 )
             except Exception:
                 logger.exception("ADAPTIVE_RESEARCH_FAILURE")
                 return 3
             print(json.dumps({"adaptive_cycle": adaptive}))
+            try:
+                start = _parse_epoch(args.replay_start) if args.replay_start else None
+                if args.replay_start and not start:
+                    ap.error("--replay-start requires a valid UTC time")
+                paired = run_paired_validation(args.trading_db, ledger_path, adaptive_path, force_baseline=start is not None, start_after=start)
+            except Exception:
+                logger.exception("PAIRED_RESEARCH_FAILURE")
+                return 4
+            print(json.dumps({"paired_replay": paired}))
         return 0
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
