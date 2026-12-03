@@ -29,6 +29,7 @@ sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend.database_schema import DATABASE_PATH
 from backend.research.adaptive_cycle import run_adaptive_cycle
+from backend.research.adaptive_predecision import issue_predecision
 from backend.research.hyperliquid_collector import DEFAULT_DERIVATIVES_DB
 from backend.research.prospective_collector import (
     DEFAULT_HEALTH_PATH,
@@ -177,10 +178,12 @@ def main() -> int:
                     ledger_path,
                     adaptive_path,
                 )
+                forward = issue_predecision(args.trading_db, ledger_path, adaptive_path)
             except Exception:
                 logger.exception("ADAPTIVE_RESEARCH_FAILURE")
                 return 3
             print(json.dumps({"adaptive_cycle": adaptive}))
+            print(json.dumps({"predecision": forward}))
             try:
                 start = _parse_epoch(args.replay_start) if args.replay_start else None
                 if args.replay_start and not start:

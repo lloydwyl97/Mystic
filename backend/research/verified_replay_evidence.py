@@ -15,6 +15,7 @@ from pathlib import Path
 from statistics import median
 
 from backend.research.adaptive_cycle import ENGINE, VERSION, _digest, _json, _read_only, _symbol
+from backend.research.adaptive_predecision import predecision_scores
 from backend.research.prospective_collector import SETUP_TO_STRATEGY, STRATEGY_HORIZON_MIN, STRATEGY_STOP_PCT, _parse_epoch
 from backend.research.prospective_ledger import assert_research_path
 from backend.research.verified_replay import Candidate, CoverageGap, Execution, ReplaySpec, compare
@@ -41,7 +42,7 @@ CREATE TABLE IF NOT EXISTS verified_replay_results(
     evidence_digest TEXT PRIMARY KEY, created_at REAL NOT NULL, results_json TEXT NOT NULL
 )
 """
-REPLAY_VERSION = 1
+REPLAY_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -209,41 +210,26 @@ def run_paired_validation(trading_path, ledger_path, state_path, *, force_baseli
             """)
             if r["strategy"] in ENGINE
         ]
-        initial_pending = min((_parse_epoch(r["decision_time_utc"]) for r in rows if r["outcome_status"] == "PENDING"), default=math.inf)
-        rows = [r for r in rows if r["outcome_status"] == "RESOLVED" and _parse_epoch(r["decision_time_utc"]) < initial_pending]
         if not rows:
             return {"status": "NO_MATURE_CANDIDATES"}
-        raw_forecasts = {
-            pid: (generated, estimate)
-            for pid, generated, estimate in state.execute(
-                """
-                SELECT prediction_id,generated_at,estimate FROM adaptive_forecasts
-                WHERE version=? AND cohort='forward' AND arm='ohlcv_plus_finalized_flow'
-            """,
-                (VERSION,),
-            )
-        }
+        raw_forecasts = predecision_scores(state, rows)
         candidate_clock = [_parse_epoch(r["decision_time_utc"]) for r in rows if r["prediction_id"] in raw_forecasts]
         if not candidate_clock and not force_baseline:
             return {"status": "NO_MATURE_PRE_DECISION_RANKING_FORECASTS"}
         start_cutoff = start_after if start_after is not None else (min(candidate_clock) if candidate_clock and not force_baseline else _parse_epoch(rows[0]["decision_time_utc"]))
         rows = [r for r in rows if _parse_epoch(r["decision_time_utc"]) >= start_cutoff]
+        initial_pending = min((_parse_epoch(r["decision_time_utc"]) for r in rows if r["outcome_status"] == "PENDING"), default=math.inf)
+        rows = [r for r in rows if r["outcome_status"] == "RESOLVED" and _parse_epoch(r["decision_time_utc"]) < initial_pending]
         if not rows:
             return {"status": "NO_MATURE_CANDIDATES"}
         latest = state.execute("SELECT max(id) FROM adaptive_cycles WHERE version=?", (VERSION,)).fetchone()[0]
-        attribution = [json.loads(o) for (o,) in state.execute("SELECT broker_outcome_json FROM adaptive_attributions WHERE cycle_id=? AND status='BROKER_RECONCILED'", (latest,))]
-        actual_submit = {}
+        attributions = {
+            pid: (status, json.loads(outcome) if outcome else None)
+            for pid, status, outcome in state.execute("SELECT prediction_id,status,broker_outcome_json FROM adaptive_attributions WHERE cycle_id=?", (latest,))
+        }
         row_keys = {r["prediction_id"]: (ENGINE[r["strategy"]], _parse_epoch(r["decision_time_utc"])) for r in rows}
-        for r in ledger.execute("""
-            SELECT setup,decision_epoch,order_submitted_at_utc,exchange_order_id,mystic_trade_id
-            FROM staged_spool_order_events WHERE disposition='ORDER_FILLED'
-        """):
-            engine = ENGINE.get(SETUP_TO_STRATEGY.get(r["setup"]))
-            sub = _parse_epoch(r["order_submitted_at_utc"])
-            if engine and (r["exchange_order_id"] or r["mystic_trade_id"]) and r["decision_epoch"] <= sub:
-                key = engine, r["decision_epoch"]
-                actual_submit[key] = min(actual_submit.get(key, sub), sub)
-        forecasts = {pid: score for pid, (generated, score) in raw_forecasts.items() if pid in row_keys and 0 < generated < actual_submit.get(row_keys[pid], 0)}
+        forecasts = {pid: score for pid, (_, score, _) in raw_forecasts.items() if pid in row_keys}
+        incomplete = [pid for pid, (status, _) in attributions.items() if pid in row_keys and status in {"AWAITING_VERIFIED_CLOSE", "NO_BROKER_ID", "AMBIGUOUS"}]
         if not forecasts and not force_baseline:
             return {"status": "NO_MATURE_PRE_DECISION_RANKING_FORECASTS"}
         candidates = []
@@ -272,6 +258,17 @@ def run_paired_validation(trading_path, ledger_path, state_path, *, force_baseli
             "candidate_count": len(candidates),
             "excluded_candidates": len(rows) - len(candidates),
             "pre_decision_adaptive_scores": len(forecasts),
+            "genuine_completed_comparisons": {"DAY_V2": 0, "SCALP_V2": 0},
+            "modeled_adaptive_net_delta_usd": {"DAY_V2": None, "SCALP_V2": None},
+            "broker_forecasts_reconciled": {
+                engine: sum(
+                    1
+                    for pid, (status, outcome) in attributions.items()
+                    if status == "BROKER_RECONCILED" and pid in forecasts and row_keys[pid][0] == engine and row_keys[pid][1] <= (outcome["submit"] or outcome["filled"])
+                )
+                for engine in ("DAY_V2", "SCALP_V2")
+            },
+            "unresolved_broker_evidence": len(incomplete),
             "limitations": [
                 "No authenticated alternate venue fills; no simulated resting or fallback fills.",
                 "Opening inventory is not reconstructed; initial cash is a scenario seed.",
@@ -293,7 +290,17 @@ def run_paired_validation(trading_path, ledger_path, state_path, *, force_baseli
                 if broker.execute("SELECT 1 FROM sqlite_master WHERE name='book_queue_chunks'").fetchone()
                 else (0, 0, 0)
             )
-            evidence = _digest([REPLAY_VERSION, rows, forecasts, attribution, sorted((list(k), v) for k, v in actual_submit.items()), start_cutoff, force_baseline, depth_watermark])
+            evidence = _digest(
+                [
+                    REPLAY_VERSION,
+                    rows,
+                    {pid: raw_forecasts[pid] for pid in forecasts},
+                    {pid: attributions[pid] for pid in row_keys if pid in attributions},
+                    start_cutoff,
+                    force_baseline,
+                    depth_watermark,
+                ]
+            )
             prior = state.execute("SELECT results_json FROM verified_replay_results WHERE evidence_digest=?", (evidence,)).fetchone()
             if prior:
                 return json.loads(prior[0]) | {"unchanged": True}
@@ -358,6 +365,22 @@ def run_paired_validation(trading_path, ledger_path, state_path, *, force_baseli
             spec = ReplaySpec(cash, equity, day, scalp)
             result["scenario_seed"] = {"timestamp": start, "cash_usd": cash, "equity_usd": equity, "day_share": day, "scalp_share": scalp}
             result["paired"] = compare([candidate for candidate in candidates if candidate.time >= start], spec, DepthVenue(str(trading_path), calibration, preflight, horizon_submit))
+            for engine, arm in (("DAY_V2", "adaptive_day"), ("SCALP_V2", "adaptive_scalp")):
+                baseline = result["paired"]["structural"]
+                alternative = result["paired"][arm]
+                if (
+                    not incomplete
+                    and baseline["coverage_complete"]
+                    and alternative["coverage_complete"]
+                    and result["broker_forecasts_reconciled"][engine]
+                    and baseline["by_engine"][engine]["trade_count"]
+                    and alternative["by_engine"][engine]["trade_count"]
+                ):
+                    n = alternative["adaptive_groups"].get("ranked", 0)
+                    result["genuine_completed_comparisons"][engine] = n
+                    if n:
+                        result["status"] = "COMPARISONS_COMPLETED_SHADOW_ONLY"
+                        result["modeled_adaptive_net_delta_usd"][engine] = alternative["by_engine"][engine]["realized_pnl"] - baseline["by_engine"][engine]["realized_pnl"]
         else:
             result["reason"] = "NO_USABLE_DEPTH" if not depth_watermark[2] else "NO_RECORDED_CAPITAL_SNAPSHOT"
         with state:
