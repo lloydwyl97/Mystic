@@ -2,8 +2,8 @@
 """Diagnostic-only prospective prediction collector.
 
 Runs completely outside the portfolio engine (`cron` or standalone). Opens the
-trading database strictly read-only (`mode=ro`) and writes only to
-`/home/mystic/mystic_research/prediction_ledger.db` + `collector_health.json`.
+trading database strictly read-only (`mode=ro`). The adaptive cycle writes
+only to its sibling research database and has no trading authority.
 
 Exit semantics:
 - Returns non-zero (`2`) on uncaught collection failures after durably recording
@@ -28,6 +28,7 @@ from pathlib import Path
 sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
 
 from backend.database_schema import DATABASE_PATH
+from backend.research.adaptive_cycle import run_adaptive_cycle
 from backend.research.hyperliquid_collector import DEFAULT_DERIVATIVES_DB
 from backend.research.prospective_collector import (
     DEFAULT_HEALTH_PATH,
@@ -139,6 +140,7 @@ def main() -> int:
     ap.add_argument("--lock-file", default="/tmp/mystic_prospective_collector.flock")
     ap.add_argument("--scan-bars", type=int, default=3)
     ap.add_argument("--summary-only", action="store_true")
+    ap.add_argument("--adaptive-state", type=Path)
     args = ap.parse_args()
 
     ledger_path = Path(args.ledger_db)
@@ -165,6 +167,16 @@ def main() -> int:
                 recent_scan_bars=args.scan_bars,
             )
             print(json.dumps(summary))
+            try:
+                adaptive = run_adaptive_cycle(
+                    args.trading_db,
+                    ledger_path,
+                    args.adaptive_state or ledger_path.with_suffix(".adaptive.db"),
+                )
+            except Exception:
+                logger.exception("ADAPTIVE_RESEARCH_FAILURE")
+                return 3
+            print(json.dumps({"adaptive_cycle": adaptive}))
         return 0
     except Exception as exc:
         err_msg = f"{type(exc).__name__}: {exc}"
