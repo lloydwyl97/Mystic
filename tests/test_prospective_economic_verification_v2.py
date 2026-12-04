@@ -628,6 +628,24 @@ async def test_repeated_isolated_day_v2_and_scalp_v2_full_cycles_and_dust_lifecy
         (SCALP_ENGINE, "BTC/USDT", SCALP_VERIFIED_LEAD_LAG_SETUP, 60500.0, 60800.0, 1805.0, "SCALP_V2_VERIFIED_HORIZON_EXIT"),
     ]
 
+    from backend.services import protected_limit_execution as protected
+
+    books = {sym: (entry, exit_) for _, sym, _, entry, exit_, *_ in cycle_specs}
+    book_id = time.time_ns()
+
+    async def scenario_book(symbol, *, priority, **_kwargs):
+        nonlocal book_id
+        prices = books[protected.normalize_symbol(symbol)]
+        price = prices[1] if priority == "exit" else prices[0]
+        book_id += 1
+        now = time.time()
+        return protected.ExecutableBook([[price * 0.99995, 10_000]], [[price * 1.00005, 10_000]], book_id, now, now)
+
+    # Keep real preflight checks, but make the execution book agree with the
+    # scenario; live spread or depth must not decide whether this test runs.
+    monkeypatch.setattr(protected, "_ACCEPTED_BOOKS", {})
+    monkeypatch.setattr(protected, "_fetch_order_book", scenario_book)
+
     for idx, (engine_id, sym, setup, entry_px, exit_px, hold_s, expected_reason) in enumerate(cycle_specs):
         now_ep = time.time()
         t_entry = now_ep - hold_s
