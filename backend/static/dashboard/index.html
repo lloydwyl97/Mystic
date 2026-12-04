@@ -223,6 +223,19 @@
             </div>
         </section>
 
+        <section class="widget widget--full" id="verified-paper-widget" hidden>
+            <h2 class="widget__title">Verified paper trading</h2>
+            <p class="widget__subtitle">Live market data, simulated fills and shared paper capital. Real orders are off. Other account panels use their own ledgers.</p>
+            <div class="readiness-grid">
+                <div class="readiness-card"><span class="readiness-label">Paper executor</span><span class="readiness-value" id="verified-paper-health">--</span></div>
+                <div class="readiness-card"><span class="readiness-label">Paper equity</span><span class="readiness-value" id="verified-paper-equity">--</span></div>
+                <div class="readiness-card"><span class="readiness-label">Paper cash</span><span class="readiness-value" id="verified-paper-cash">--</span></div>
+                <div class="readiness-card"><span class="readiness-label">DAY paper</span><span class="readiness-value" id="verified-paper-day">--</span></div>
+                <div class="readiness-card"><span class="readiness-label">SCALP paper</span><span class="readiness-value" id="verified-paper-scalp">--</span></div>
+                <div class="readiness-card"><span class="readiness-label">Paper positions</span><span class="readiness-value" id="verified-paper-positions">--</span></div>
+            </div>
+        </section>
+
         <!-- Market-Role Intelligence Widget -->
         <section class="widget widget--full" id="market-role-widget" aria-label="Market role intelligence">
             <h2 class="widget__title">Market-role intelligence <span id="market-role-regime-badge" class="readiness-value" style="font-size:0.85em;margin-left:8px;">--</span></h2>
@@ -805,6 +818,6 @@
     </div>
 
     <script src="vendor/chart.umd.min.js?v=4.4.1"></script>
-    <script src="app.js?v=62"></script>
+    <script src="app.js?v=63"></script>
 </body>
 </html>

@@ -2401,11 +2401,28 @@ class PortfolioEngineIntegration:
             last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
             if cur_bar is not None and cur_bar <= last_done:
                 return False
-            await self._process_day_v2_verified_signals()
-            await self._process_scalp_v2_verified_signals()
+            paper = self._verified_paper_account()
+            if paper is not None:
+                from backend.services.binance_scalp.config import get_scalp_config
+
+                if cur_bar is None:
+                    return False
+                await paper.entries(cur_bar, self._resolve_day_executable_price, get_scalp_config())
+            else:
+                await self._process_day_v2_verified_signals()
+                await self._process_scalp_v2_verified_signals()
             if cur_bar is not None:
                 self._last_verified_alpha_bar_open = max(last_done, int(cur_bar))
             return True
+
+    def _verified_paper_account(self):
+        from backend.services.verified_paper_execution import VerifiedPaper, enabled
+
+        if not enabled() or getattr(self.engine, "_live_execution_enabled", False):
+            return None
+        if getattr(self, "_verified_paper", None) is None:
+            self._verified_paper = VerifiedPaper(self.engine.db_path)
+        return self._verified_paper
 
     async def _verified_alpha_bar_loop(self) -> None:
         """Low-latency watcher triggering Verified-Alpha DAY_V2 & SCALP_V2 immediately on 1m bar persist."""
@@ -2417,6 +2434,11 @@ class PortfolioEngineIntegration:
                 engine = getattr(self, "engine", None)
                 db_path = getattr(engine, "db_path", None) if engine is not None else None
                 if db_path:
+                    paper = self._verified_paper_account()
+                    if paper is not None:
+                        from backend.services.scalp_v2.exit_evaluator import SCALP_V2_EXIT_MONITOR_INTERVAL_SEC
+
+                        await paper.exits({"DAY_V2": self._exit_monitor_interval, "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC)})
                     cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
                     last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
                     if cur_bar is not None and cur_bar > last_done:

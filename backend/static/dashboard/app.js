@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 62;
+const DASHBOARD_VERSION = 63;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -50,6 +50,7 @@ const LAZY_TAB_ENDPOINTS = {
     ],
 };
 const BACKGROUND_ENDPOINTS = [
+    { path: "/api/portfolio-engine/verified-paper", key: "verifiedPaper" },
     { path: "/api/performance/display-context", key: "perfDisplayContext" },
     { path: "/api/system/health/quick", key: "systemHealth" },
     { path: "/api/system/health/comprehensive", key: "systemHealthFull" },
@@ -921,6 +922,9 @@ function updateUI(key, data, stale) {
         case "dashboardCanonical":
             updateDashboardCanonical(data);
             break;
+        case "verifiedPaper":
+            updateVerifiedPaper(data, stale);
+            break;
         case "executionMode":
             updateExecutionMode(data);
             break;
@@ -1525,6 +1529,26 @@ function updateMarketLensFeed(res) {
     set("ml-day-learning", learning.day_learning_rows != null ? String(learning.day_learning_rows) : "--");
     set("ml-scalp-learning", learning.scalp_closed_roundtrips != null ? String(learning.scalp_closed_roundtrips) : "--");
     set("ml-feed-ts", d.timestamp ? String(d.timestamp).replace("T", " ").slice(0, 19) + " UTC" : "--");
+}
+
+function updateVerifiedPaper(data, stale) {
+    const widget = document.getElementById("verified-paper-widget");
+    if (!widget) return;
+    widget.hidden = !data.enabled;
+    if (widget.hidden) return;
+    const money = n => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(n);
+    setCardText("verified-paper-equity", data.initialized ? money(data.equity) : "--");
+    setCardText("verified-paper-cash", data.initialized ? money(data.cash) : "--");
+    setCardText("verified-paper-health", !data.initialized ? "Starting" :
+        (stale || !data.heartbeat || Date.now() / 1000 - data.heartbeat > 120 ? "Heartbeat stale" : "Monitoring"));
+    for (const [engine, label] of [["DAY_V2", "day"], ["SCALP_V2", "scalp"]]) {
+        const stats = data.engines?.[engine];
+        setCardText(`verified-paper-${label}`, stats ?
+            `${stats.buys} entries · ${money(stats.realized)} realized · ${money(stats.unrealized)} unrealized` : "--");
+    }
+    const positions = (data.positions || []).map(p =>
+        `${p.engine_id} ${p.symbol}: ${p.quantity} @ ${money(p.entry_price)}${p.dust ? " (dust)" : ""}`);
+    setCardText("verified-paper-positions", positions.join(" · ") || "None");
 }
 
 function refreshCommandCenter() {

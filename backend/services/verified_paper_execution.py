@@ -1,0 +1,564 @@
+"""Forward-only verified-alpha paper execution. No authenticated order transport."""
+
+from __future__ import annotations
+
+import asyncio
+import math
+import os
+import sqlite3
+import time
+from contextlib import closing
+from datetime import datetime, timezone
+from pathlib import Path
+from statistics import median
+from types import SimpleNamespace
+
+from backend.config.protected_execution import PROTECTED_LIMIT_ALLOW_PARTIAL
+from backend.config.trading_economics import TAKER_FEE
+from backend.config.trading_mode import TradingMode, TradingModeError, resolve_trading_mode
+from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRACTION, account_failsafe_tripped, read_persisted_entry_control
+from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
+from backend.services.day_v2.ranking import clamp_to_sleeve
+from backend.services.execution_adapter import PaperExecutionAdapter
+from backend.services.protected_limit_execution import FRESHNESS_FRESH, _fetch_order_book, assess_book_freshness, run_protected_preflight
+from backend.services.scalp_v2.executable_edge import edge_at_order_boundary, tape_ask_floor
+from backend.services.scalp_v2.exit_evaluator import evaluate_scalp_v2_exit
+from backend.services.scalp_v2.loss_breaker import _evaluate as evaluate_scalp_loss_breaker
+from backend.services.sqlite_large_table_retention import disk_blocks_new_entries
+from backend.services.two_engine_capital import compute_snapshot, get_capital_shares, scalp_order_notional
+from backend.services.verified_alpha_signals import (
+    DAY_LEAD_LAG_CATASTROPHIC_PCT,
+    SCALP_VERIFIED_CATASTROPHIC_PCT,
+    VERIFIED_MAX_CONCURRENT_PER_ENGINE,
+    _parse_ts_epoch,
+    evaluate_day_verified_signals,
+    evaluate_scalp_verified_signals,
+    is_symbol_on_verified_cooldown,
+    verified_alpha_only_enabled,
+    verified_scalp_executable_edge,
+)
+
+DAY = "DAY_V2"
+SCALP = "SCALP_V2"
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_account(id INTEGER PRIMARY KEY CHECK(id=1), principal REAL, cash REAL, high REAL, started REAL, heartbeat REAL, last_bar INTEGER);
+CREATE TABLE IF NOT EXISTS paper_positions(
+    engine_id TEXT, symbol TEXT, setup TEXT, opportunity TEXT UNIQUE, opened REAL, quantity REAL, entry_price REAL,
+    remaining_entry_fee REAL, mark REAL, low REAL, dust INTEGER DEFAULT 0, exit_reason TEXT,
+    PRIMARY KEY(engine_id, symbol, opportunity)
+);
+CREATE TABLE IF NOT EXISTS paper_trades(
+    id INTEGER PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT, side TEXT, quantity REAL, price REAL, fee REAL,
+    timestamp TEXT, submitted REAL, filled REAL, opportunity TEXT, exit_reason TEXT, pnl REAL,
+    counts_toward_realized INTEGER DEFAULT 1, is_synthetic INTEGER DEFAULT 0, mode TEXT DEFAULT 'paper'
+);
+CREATE TABLE IF NOT EXISTS paper_decisions(
+    opportunity TEXT PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT, decision_at REAL, observed_at REAL, result TEXT
+);
+"""
+
+
+def enabled() -> bool:
+    if os.getenv("MYSTIC_VERIFIED_PAPER_ENABLED", "").lower() not in {"true", "1"}:
+        return False
+    try:
+        mode = resolve_trading_mode()
+    except TradingModeError:
+        return False
+    return (
+        mode is TradingMode.PAPER
+        and verified_alpha_only_enabled()
+        and all(os.getenv(k, "").strip().lower() in {"", "false", "0", "no", "off"} for k in ("LIVE_EXECUTION", "LIVE_TRADES_ALLOWED", "FULL_LIVE_CONFIRMED", "SCALP_LIVE", "SCALP_LIVE_ARMED"))
+    )
+
+
+def ledger_path(market_path) -> Path:
+    return Path(market_path).resolve().with_name("verified_paper_execution.db")
+
+
+def _connect(path, *, read_only=False):
+    conn = sqlite3.connect(f"{path.as_uri()}?mode=ro" if read_only else path, uri=read_only, timeout=5)
+    conn.row_factory = sqlite3.Row
+    return closing(conn)
+
+
+def _iso(ts):
+    return datetime.fromtimestamp(ts, timezone.utc).isoformat()
+
+
+def _valid_amount(qty, price, filters):
+    return qty > 0 and price > 0 and qty >= filters.min_qty and qty * price >= filters.min_notional
+
+
+def _floor(qty, step):
+    from backend.services.portfolio_engine import PortfolioEngine
+
+    return PortfolioEngine._floor_to_step(None, qty, step)
+
+
+def _depth_fill(levels, qty, limit, filters, used, *, buy):
+    """Walk only executable levels; account for already consumed displayed size."""
+    takes = []
+    remaining = qty
+    for price, size in levels:
+        if not (math.isfinite(price) and math.isfinite(size) and price > 0 and size > 0):
+            continue
+        if (buy and price > limit) or (not buy and price < limit):
+            break
+        take = min(remaining, max(0.0, size - used.get(price, 0.0)))
+        if take:
+            takes.append((price, take))
+            remaining -= take
+        if remaining <= 1e-12:
+            break
+    executed = _floor(sum(size for _, size in takes), filters.step_size)
+    if not executed or (buy and not PROTECTED_LIMIT_ALLOW_PARTIAL and executed < qty - 1e-12):
+        return None
+    left = executed
+    gross = 0.0
+    allocated = []
+    for price, size in takes:
+        n = min(left, size)
+        if not n:
+            break
+        gross += n * price
+        left -= n
+        allocated.append((price, n))
+    return (executed, gross / executed, allocated) if _valid_amount(executed, gross / executed, filters) else None
+
+
+def _prior_venue_latency(market_path):
+    now = time.time()
+    latencies = {"BUY": [], "SELL": []}
+    with _connect(Path(market_path).resolve(), read_only=True) as db:
+        if not db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='live_exchange_fills'").fetchone():
+            return {}
+        for r in db.execute("""
+            SELECT side,event_ts_submitted,event_ts_exchange,event_ts_recorded
+            FROM live_exchange_fills WHERE executed_qty>0 AND event_ts_submitted IS NOT NULL ORDER BY id DESC LIMIT 1000
+        """):
+            side = r[0]
+            submit, fill, ready = map(_parse_ts_epoch, r[1:])
+            if side in latencies and 0 < submit <= fill <= ready < now:
+                latencies[side].append(fill - submit)
+    return {side: median(samples) for side, samples in latencies.items() if samples}
+
+
+def _operator_blocks(market_path):
+    controls = read_persisted_entry_control(str(market_path))
+    reason = str(controls["requested_kill_reason"])
+    # The live financial breakers cannot measure this separate paper account.
+    # Explicit operator stops and operational pauses still block paper entries.
+    if controls.get("read_failed"):
+        return True
+    if controls.get("trading_paused_persisted") and controls.get("pause_reason") != "circuit_breaker_active":
+        return True
+    if controls["requested_kill_mode"] == "RESUME":
+        return False
+    return controls["requested_kill_mode"] != "PAUSE_BUYS" or reason.partition(" ")[0] not in {
+        "CIRCUIT_BREAKER:DAILY_LOSS_FREEZE",
+        "CIRCUIT_BREAKER:EQUITY_CIRCUIT_BREAKER",
+        "CIRCUIT_BREAKER:ACCOUNT_FAILSAFE",
+    }
+
+
+class VerifiedPaper:
+    def __init__(self, market_path, *, cash=None, latency=None):
+        self.market = Path(market_path).resolve()
+        self.path = ledger_path(self.market)
+        if self.path.is_symlink() or (self.path.exists() and self.path.samefile(self.market)):
+            raise ValueError("paper ledger must not alias market/live data")
+        seed = float(cash if cash is not None else os.environ.get("MYSTIC_PAPER_START_CASH", os.environ.get("PAPER_TRADING_INITIAL_BALANCE", "10000")))
+        if not math.isfinite(seed) or seed <= 0:
+            raise ValueError("paper starting cash must be positive")
+        self.latency = _prior_venue_latency(self.market) if latency is None else latency
+        self.filters = PaperExecutionAdapter()
+        self.lock = asyncio.Lock()
+        self.used = {}
+        self.last_exit_check = {}
+        with _connect(self.path) as db, db:
+            db.executescript(SCHEMA)
+            db.execute("INSERT OR IGNORE INTO paper_account VALUES (1,?,?,?,?,NULL,NULL)", (seed, seed, seed, time.time()))
+
+    @staticmethod
+    def _positions(db):
+        return list(db.execute("SELECT * FROM paper_positions ORDER BY opened,opportunity"))
+
+    @staticmethod
+    def _equity(db):
+        account = db.execute("SELECT * FROM paper_account").fetchone()
+        value = db.execute("SELECT COALESCE(SUM(mark*quantity*(1-?)),0) FROM paper_positions", (TAKER_FEE,)).fetchone()[0]
+        return account, account["cash"] + value
+
+    def _budget(self, db, positions, engine, symbol, ask, atr, filters, cfg):
+        from backend.services.portfolio_engine import PortfolioEngine
+
+        account, equity = self._equity(db)
+        d = {
+            (p["engine_id"], p["symbol"]): SimpleNamespace(
+                engine_id=p["engine_id"],
+                quantity=p["quantity"],
+                entry_price=p["entry_price"],
+                entry_fee=p["remaining_entry_fee"],
+                status="DUST_PENDING" if p["dust"] else "ACTIVE",
+            )
+            for p in positions
+            if not p["dust"]
+        }
+        snapshot = compute_snapshot(str(self.path), equity, account["cash"], d)
+        sleeve = snapshot.for_engine(engine)
+        if engine == DAY:
+            # Use canonical DAY sizing against the paper account and public venue filters.
+            sizing = SimpleNamespace(
+                _available_balance=account["cash"],
+                _assert_min_notional_logged=False,
+                _symbol_constraints={symbol: {"qty_step": filters.step_size, "min_notional": filters.min_notional}},
+                _effective_min_notional=lambda: PortfolioEngine._effective_min_notional(None),
+                _floor_to_step=_floor,
+            )
+            sizing._below_decision_min_notional = lambda s, q, p: PortfolioEngine._below_decision_min_notional(sizing, s, q, p)
+            qty, _, _ = PortfolioEngine.calculate_position_size(sizing, symbol, equity, atr or ask * 0.01, ask)
+            qty = clamp_to_sleeve(qty, ask, sleeve.remaining_budget)
+        else:
+            qty = scalp_order_notional(snapshot, slots=VERIFIED_MAX_CONCURRENT_PER_ENGINE, emergency_max_notional=cfg.scalp_live_max_notional or 0) / ask
+        return qty, min(account["cash"], sleeve.remaining_budget)
+
+    def _pause(self, db, now):
+        account, equity = self._equity(db)
+        high = max(equity, account["high"])
+        db.execute("UPDATE paper_account SET high=? WHERE id=1", (high,))
+        daily = db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE timestamp>=?", (_iso(now)[:10],)).fetchone()[0]
+        if daily <= -0.025 * equity or equity <= high * EQUITY_CIRCUIT_BREAKER_FRACTION or account_failsafe_tripped(equity, account["principal"]):
+            return "PAPER_ACCOUNT_BREAKER"
+        return ""
+
+    def _scalp_paused(self, cfg, now):
+        try:
+            with _connect(self.path) as db, db:
+                # Count a completed lot once, including all its partial exits.
+                db.execute("""
+                    CREATE TEMP VIEW paper_trades AS
+                    SELECT min(t.id) id,t.engine_id,'SELL' side,sum(t.pnl) pnl,max(t.timestamp) timestamp,
+                           1 counts_toward_realized,0 is_synthetic
+                    FROM main.paper_trades t LEFT JOIN main.paper_positions p USING(opportunity)
+                    WHERE t.side='SELL' AND (p.opportunity IS NULL OR p.dust=1)
+                    GROUP BY t.engine_id,t.opportunity
+                """)
+                principal = db.execute("SELECT principal FROM paper_account").fetchone()[0]
+                return evaluate_scalp_loss_breaker(
+                    db,
+                    principal=principal * get_capital_shares()[1],
+                    daily_loss_limit_pct=cfg.daily_loss_limit_pct,
+                    max_consec=cfg.max_consecutive_losses,
+                    recovery_sec=cfg.breaker_recovery_sec,
+                    epoch=cfg.circuit_breaker_epoch,
+                    now=datetime.fromtimestamp(now, timezone.utc),
+                ).halt
+        except (sqlite3.Error, ValueError):
+            return True
+
+    async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None):
+        buy = side == "BUY"
+        pre = await run_protected_preflight(
+            symbol=symbol,
+            side=side,
+            quantity=qty,
+            reference_price=reference,
+            live_capable=True,
+            mandatory_exit=not buy,
+            allow_chunk=not buy,
+        )
+        if not pre.passed or pre.book_age_sec is None:
+            return None, pre.reject_reason or "NO_VERIFIED_PREFLIGHT"
+        if boundary is not None and not await boundary(pre):
+            return None, "EDGE_DECAYED_AT_ORDER"
+        limit = pre.protected_limit_price
+        qty = min(qty, pre.executable_qty)
+        if buy:
+            qty = min(qty, budget / (limit * (1 + TAKER_FEE)))
+        qty = _floor(qty, filters.step_size)
+        if not _valid_amount(qty, limit, filters):
+            return None, "VENUE_MINIMUM"
+        if side not in self.latency:
+            return None, "NO_OBSERVED_VENUE_LATENCY"
+        submitted = time.time()
+        await asyncio.sleep(self.latency[side])
+        book = await _fetch_order_book(symbol, priority="entry" if buy else "exit")
+        if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
+            return None, "NO_FRESH_ARRIVAL_BOOK"
+        identity = book.last_update_id
+        if identity is None:
+            return None, "NO_ARRIVAL_BOOK_ID"
+        key = symbol, side
+        previous, used = self.used.get(key, (None, {}))
+        if identity != previous:
+            used = {}
+        execution = _depth_fill(book.asks if buy else book.bids, qty, limit, filters, used, buy=buy)
+        if execution is None:
+            return None, "PAPER_IOC_UNFILLED"
+        qty, price, allocated = execution
+        for px, size in allocated:
+            used[px] = used.get(px, 0.0) + size
+        self.used[key] = identity, used
+        return (qty, price, qty * price * TAKER_FEE, submitted, time.time()), ""
+
+    @staticmethod
+    def _trade(db, engine, symbol, setup, side, opportunity, fill, *, reason=None, pnl=None):
+        qty, price, fee, submitted, filled = fill
+        db.execute(
+            """
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        """,
+            (engine, symbol, setup, side, qty, price, fee, _iso(filled), submitted, filled, opportunity, reason, pnl),
+        )
+
+    async def entries(self, bar, resolve_ask, cfg):
+        async with self.lock:
+            await self._entries(bar, resolve_ask, cfg)
+
+    async def _entries(self, bar, resolve_ask, cfg):
+        if not enabled():
+            return
+        from backend.services.day_v2.config import DAY_V2_ENABLED
+
+        with _connect(self.path) as db:
+            acct = db.execute("SELECT started,last_bar FROM paper_account").fetchone()
+        if (acct["last_bar"] is not None and bar <= acct["last_bar"]) or bar + 60 <= acct["started"]:
+            return
+        blocked = await asyncio.to_thread(_operator_blocks, self.market)
+        for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
+            if engine == DAY and not DAY_V2_ENABLED:
+                continue
+            signals = await asyncio.to_thread(evaluator, str(self.market))
+            for sig in signals:
+                if sig.bar_open_ts == bar:
+                    await self._candidate(engine, sig, resolve_ask, cfg, blocked)
+        with _connect(self.path) as db, db:
+            db.execute("UPDATE paper_account SET last_bar=? WHERE id=1", (bar,))
+
+    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked):
+        with _connect(self.path) as db:
+            if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
+                return
+            positions = self._positions(db)
+        active = [p for p in positions if p["engine_id"] == engine and not p["dust"]]
+        now = time.time()
+        result = "PAPER_OPERATOR_PAUSE" if blocked else ""
+        if not result:
+            with _connect(self.path) as db, db:
+                result = self._pause(db, now)
+            if not result and engine == SCALP and self._scalp_paused(cfg, now):
+                result = "PAPER_SCALP_BREAKER"
+        if not result and disk_blocks_new_entries(str(self.path))[0]:
+            result = "PAPER_DISK_PRESSURE"
+        if not result and engine == DAY:
+            from backend.services.portfolio_engine import MAX_TOTAL_OPEN_RISK_PCT
+
+            risk = sum(p["quantity"] * p["entry_price"] * (DAY_LEAD_LAG_CATASTROPHIC_PCT if p["engine_id"] == DAY else SCALP_VERIFIED_CATASTROPHIC_PCT) for p in positions if not p["dust"])
+            with _connect(self.path) as db:
+                _, eq = self._equity(db)
+            if risk >= eq * MAX_TOTAL_OPEN_RISK_PCT:
+                result = "PAPER_RISK_CAP"
+        if not result and (len(active) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE or any(p["symbol"] == sig.symbol for p in active)):
+            result = "PAPER_ENGINE_CAPACITY_OR_SYMBOL_OPEN"
+        if not result and is_symbol_on_verified_cooldown(str(self.path), engine, sig.symbol, mode="paper"):
+            result = "PAPER_VERIFIED_COOLDOWN"
+        fill = None
+        if not result:
+            ask, age = await resolve_ask(sig.symbol)
+            filters = await self.filters.get_symbol_filters(sig.symbol)
+            if ask <= 0 or age is None or age > 30 or filters is None or filters.step_size <= 0:
+                result = "STALE_ASK_OR_MISSING_FILTERS"
+            else:
+                with _connect(self.path) as db:
+                    qty, budget = self._budget(db, positions, engine, sig.symbol, ask, sig.atr_15m, filters, cfg)
+                if qty * ask < max(10, filters.min_notional):
+                    result = "PAPER_BELOW_MINIMUM"
+                else:
+
+                    async def boundary(pre):
+                        from backend.config.protected_execution import ORDERBOOK_MAX_AGE_SEC
+                        from backend.services.day_order_flow_tape import read_tape
+
+                        stamp = time.time()
+                        tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
+                        floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
+                        edge = edge_at_order_boundary(
+                            verified_scalp_executable_edge(),
+                            arm_price=ask,
+                            best_ask=max(pre.best_ask, floor or 0),
+                            spread_pct=pre.spread_pct,
+                            impact_pct=pre.price_impact_pct,
+                        )
+                        return edge is not None and edge["eligible"]
+
+                    fill, result = await self._try_fill(sig.symbol, "BUY", qty, ask, filters, budget=budget, boundary=boundary if engine == SCALP else None)
+        with _connect(self.path) as db, db:
+            db.execute(
+                "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
+                (
+                    sig.opportunity_id,
+                    engine,
+                    sig.symbol,
+                    sig.setup,
+                    sig.bar_close_ts,
+                    now,
+                    "PAPER_FILLED" if fill else result,
+                ),
+            )
+            if fill:
+                qty, price, fee, _, stamp = fill
+                db.execute("UPDATE paper_account SET cash=cash-? WHERE id=1", (qty * price + fee,))
+                db.execute(
+                    "INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,0,NULL)",
+                    (
+                        engine,
+                        sig.symbol,
+                        sig.setup,
+                        sig.opportunity_id,
+                        stamp,
+                        qty,
+                        price,
+                        fee,
+                        price,
+                        price,
+                    ),
+                )
+                self._trade(db, engine, sig.symbol, sig.setup, "BUY", sig.opportunity_id, fill)
+
+    async def exits(self, intervals):
+        async with self.lock:
+            await self._exits(intervals)
+
+    async def _exits(self, intervals):
+        if not enabled():
+            return
+        with _connect(self.path) as db:
+            positions = self._positions(db)
+        now = time.time()
+        due = {p["engine_id"] for p in positions if now - self.last_exit_check.get(p["engine_id"], 0) >= intervals[p["engine_id"]]}
+        cache = {}
+        for p in positions:
+            if p["engine_id"] not in due:
+                continue
+            symbol = p["symbol"]
+            if symbol not in cache:
+                cache[symbol] = await _fetch_order_book(symbol, priority="exit")
+            book = cache[symbol]
+            if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
+                continue
+            mark = book.bids[0][0]
+            low = min(mark, p["low"])
+            with _connect(self.path) as db, db:
+                db.execute("UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?", (mark, low, p["opportunity"]))
+            if not p["dust"]:
+                await self._exit(p, mark, low, now)
+        for engine in due:
+            self.last_exit_check[engine] = now
+        if due or now - getattr(self, "last_heartbeat", 0) >= min(intervals.values()):
+            with _connect(self.path) as db, db:
+                self._pause(db, now)
+                db.execute("UPDATE paper_account SET heartbeat=? WHERE id=1", (time.time(),))
+            self.last_heartbeat = now
+
+    async def _exit(self, p, mark, low, now):
+        engine, symbol, setup, price = p["engine_id"], p["symbol"], p["setup"], p["entry_price"]
+        if engine == DAY:
+            outcome = evaluate_day_v2_exit(
+                engine_id=engine,
+                entry_price=price,
+                current_price=mark,
+                bar_low=low,
+                highest_price=price,
+                atr_at_entry=0,
+                structural_anchor=0,
+                target_price=0,
+                entry_time=p["opened"],
+                estimated_roundtrip_cost=2 * TAKER_FEE,
+                setup=setup,
+                now=now,
+            )
+        else:
+            pos = SimpleNamespace(engine_id=engine, entry_price=price, entry_thesis=setup)
+            outcome = evaluate_scalp_v2_exit(
+                position=pos,
+                current_price=mark,
+                net_pnl_pct=mark / price - 1 - 2 * TAKER_FEE,
+                hold_minutes=(now - p["opened"]) / 60,
+                bar_low=low,
+                symbol=symbol,
+            )
+        reason = p["exit_reason"] or ((outcome or {}).get("reason") if (outcome or {}).get("action") == "sell" else None)
+        if not reason:
+            return
+        filters = await self.filters.get_symbol_filters(symbol)
+        if filters is None or filters.step_size <= 0:
+            return
+        qty = _floor(p["quantity"], filters.step_size)
+        with _connect(self.path) as db, db:
+            db.execute("UPDATE paper_positions SET exit_reason=?,dust=? WHERE opportunity=?", (reason, int(not _valid_amount(qty, mark, filters)), p["opportunity"]))
+        if not _valid_amount(qty, mark, filters):
+            return
+        fill, _ = await self._try_fill(symbol, "SELL", qty, mark, filters)
+        if not fill:
+            return
+        sold, px, fee, _, _ = fill
+        entry_fee = p["remaining_entry_fee"] * sold / p["quantity"]
+        net = sold * (px - price) - fee - entry_fee
+        left = max(0, p["quantity"] - sold)
+        with _connect(self.path) as db, db:
+            self._trade(db, engine, symbol, setup, "SELL", p["opportunity"], fill, reason=reason, pnl=net)
+            db.execute("UPDATE paper_account SET cash=cash+? WHERE id=1", (sold * px - fee,))
+            if left <= filters.step_size * 1e-8:
+                db.execute("DELETE FROM paper_positions WHERE opportunity=?", (p["opportunity"],))
+            else:
+                db.execute(
+                    "UPDATE paper_positions SET quantity=?,remaining_entry_fee=?,dust=? WHERE opportunity=?",
+                    (
+                        left,
+                        max(0, p["remaining_entry_fee"] - entry_fee),
+                        int(not _valid_amount(_floor(left, filters.step_size), mark, filters)),
+                        p["opportunity"],
+                    ),
+                )
+
+
+def status(market_path):
+    path = ledger_path(market_path)
+    if not path.is_file():
+        return {"enabled": enabled(), "mode": "paper", "initialized": False}
+    with _connect(path, read_only=True) as db:
+        account, equity = VerifiedPaper._equity(db)
+        counts = {}
+        for engine in (DAY, SCALP):
+            trades = dict(
+                db.execute(
+                    """
+                SELECT count(*) fills,COALESCE(SUM(pnl),0) realized,COALESCE(SUM(fee),0) fees,COALESCE(SUM(side='BUY'),0) buys
+                FROM paper_trades WHERE engine_id=?
+            """,
+                    (engine,),
+                ).fetchone()
+            )
+            unrealized = db.execute(
+                "SELECT COALESCE(SUM(quantity*(mark*(1-?)-entry_price)-remaining_entry_fee),0) FROM paper_positions WHERE engine_id=?",
+                (TAKER_FEE, engine),
+            ).fetchone()[0]
+            counts[engine] = trades | {
+                "unrealized": unrealized,
+                "decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? GROUP BY result", (engine,))),
+            }
+        return {
+            "enabled": enabled(),
+            "mode": "paper",
+            "initialized": True,
+            "execution": "SIMULATED_PROTECTED_IOC",
+            "principal": account["principal"],
+            "cash": account["cash"],
+            "equity": equity,
+            "heartbeat": account["heartbeat"],
+            "last_bar": account["last_bar"],
+            "engines": counts,
+            "positions": [dict(p) for p in VerifiedPaper._positions(db)],
+        }

@@ -2195,6 +2195,14 @@ async def get_execution_mode_status() -> dict[str, Any]:
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
+@router.get("/verified-paper")
+async def get_verified_paper_status() -> dict[str, Any]:
+    """Paper-only account; historic live exposure and P&L stay separate."""
+    from backend.services.verified_paper_execution import status
+
+    return {"success": True, "data": await asyncio.to_thread(status, DATABASE_PATH)}
+
+
 def _write_env_vars(updates: dict) -> None:
     """Read .env, update/append key=value lines, write back."""
     env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), ".env")
