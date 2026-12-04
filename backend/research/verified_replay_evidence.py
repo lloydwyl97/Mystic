@@ -42,7 +42,7 @@ CREATE TABLE IF NOT EXISTS verified_replay_results(
     evidence_digest TEXT PRIMARY KEY, created_at REAL NOT NULL, results_json TEXT NOT NULL
 )
 """
-REPLAY_VERSION = 2
+REPLAY_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -365,6 +365,8 @@ def run_paired_validation(trading_path, ledger_path, state_path, *, force_baseli
             spec = ReplaySpec(cash, equity, day, scalp)
             result["scenario_seed"] = {"timestamp": start, "cash_usd": cash, "equity_usd": equity, "day_share": day, "scalp_share": scalp}
             result["paired"] = compare([candidate for candidate in candidates if candidate.time >= start], spec, DepthVenue(str(trading_path), calibration, preflight, horizon_submit))
+            if not incomplete and result["paired"]["structural"]["coverage_complete"]:
+                result["complete_simulated_outcomes"] = result["paired"]["structural"]["resolved_executions"]
             for engine, arm in (("DAY_V2", "adaptive_day"), ("SCALP_V2", "adaptive_scalp")):
                 baseline = result["paired"]["structural"]
                 alternative = result["paired"][arm]

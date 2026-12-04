@@ -4,7 +4,7 @@ from contextlib import closing
 
 from backend.research import adaptive_predecision as pre
 from backend.research.prospective_collector import _iso_utc
-from backend.research.prospective_ledger import FROZEN_SPEC
+from backend.research.prospective_ledger import connect, prediction_id, resolve, submit
 
 
 def _market(tmp_path):
@@ -33,25 +33,28 @@ def test_issues_only_for_independently_trained_setup_and_survives_restart(tmp_pa
     paths = _market(tmp_path)
     closed = 1796000100
     _patch_bars(monkeypatch, closed - 60)
-    train = [(f"day-{n}", [float(n)] * len(pre.BASE), n * 0.0001) for n in range(int(FROZEN_SPEC["min_train"]))]
+    train = [("day-0", [0.0] * len(pre.BASE), 0.001)]
     monkeypatch.setattr(pre, "_training", lambda *_: {"DAY": train, "SCALP_LAG": [], "SCALP_CAP": []})
     result = pre.issue_predecision(*paths, clock=lambda: closed + 2)
     assert result["inputs"] == 12
-    assert result["issued"] == 4
+    assert result["issued"] == 12
     assert pre.issue_predecision(*paths, clock=lambda: closed + 10)["inputs"] == 0
     with closing(sqlite3.connect(paths[-1])) as db:
         rows = [{"prediction_id": strategy, "strategy": strategy, "symbol": "BTC-USDT", "decision_time_utc": _iso_utc(closed + 60)} for strategy in pre.ENGINE]
         assert set(pre.predecision_scores(db, rows)) == {"DAY"}
         assert pre.predecision_scores(db, rows)["DAY"][0] == closed + 2
         assert db.execute("SELECT COUNT(*) FROM adaptive_predecision").fetchone()[0] == 12
+        models = dict(db.execute("SELECT strategy,model_json FROM adaptive_predecision WHERE symbol='BTC'"))
+        assert json.loads(models["DAY"])["n"] == 1
+        assert json.loads(models["SCALP_CAP"])["n"] == 0
+        assert json.loads(models["DAY"])["predictive_sd"] > 0
 
 
 def test_late_commit_is_not_sealed_or_backdated(tmp_path, monkeypatch):
     paths = _market(tmp_path)
     closed = 1796000100
     _patch_bars(monkeypatch, closed - 60)
-    n = int(FROZEN_SPEC["min_train"])
-    monkeypatch.setattr(pre, "_training", lambda *_: {strategy: [(str(i), [1.0] * len(pre.BASE), 0.01) for i in range(n)] for strategy in pre.ENGINE})
+    monkeypatch.setattr(pre, "_training", lambda *_: {strategy: [("one", [1.0] * len(pre.BASE), 0.01)] for strategy in pre.ENGINE})
     ticks = iter([closed + 2] * 13 + [closed + 60])
     assert pre.issue_predecision(*paths, clock=lambda: next(ticks))["issued"] == 0
     with closing(sqlite3.connect(paths[-1])) as db:
@@ -78,3 +81,77 @@ def test_training_does_not_use_late_historical_capture_or_incomplete_close(tmp_p
             db.execute("INSERT INTO adaptive_attributions VALUES (1,?,?,?)", (pid, outcome, status))
         assert [x[0] for x in pre._training(db, ledger, decision + 101)["DAY"]] == ["ETH"]
         assert not pre._training(db, ledger, decision + 100)
+
+
+def test_forward_forecasts_resolve_and_learn_separately_after_restart(tmp_path, monkeypatch):
+    broker, ledger, state = paths = _market(tmp_path)
+    closed = 1796000100
+    decision = closed + 60
+    _patch_bars(monkeypatch, closed - 60)
+    assert pre.issue_predecision(*paths, clock=lambda: closed + 3)["issued"] == 12
+
+    def candidate(db, strategy, symbol, at):
+        submit(
+            db,
+            {
+                "strategy": strategy,
+                "symbol": symbol,
+                "model_version": pre.MODEL_VERSION,
+                "decision_time_utc": _iso_utc(at),
+                "submitted_at_utc": _iso_utc(at + 1),
+                "feature_asof_utc": _iso_utc(at - 60),
+                "feature_availability": "TEST",
+                "execution_provenance": "TEST",
+                "population": "TEST",
+            },
+        )
+        return prediction_id(pre.MODEL_VERSION, strategy, symbol, _iso_utc(at))
+
+    with closing(connect(ledger)) as db:
+        day = candidate(db, "DAY", "ETH", decision)
+        proxy = candidate(db, "SCALP_CAP", "SOL", decision)
+        overlap = candidate(db, "SCALP_CAP", "XRP", decision)
+        waiting = candidate(db, "SCALP_LAG", "XRP", decision)
+        for key in (proxy, overlap, waiting):
+            resolve(
+                db,
+                key,
+                {
+                    "outcome_time_utc": _iso_utc(decision + 30),
+                    "realized_net": 0.015,
+                    "resolved_execution_provenance": pre.UNFUNDED,
+                },
+            )
+    with closing(sqlite3.connect(state)) as db, db:
+        db.executescript("""
+            CREATE TABLE adaptive_cycles(id,observed_at,version);
+            CREATE TABLE adaptive_attributions(cycle_id,prediction_id,broker_outcome_json,status);
+            CREATE TABLE verified_replay_results(evidence_digest TEXT PRIMARY KEY, created_at REAL NOT NULL, results_json TEXT NOT NULL);
+        """)
+        db.execute("INSERT INTO adaptive_cycles VALUES (1,?,?)", (decision + 50, pre.VERSION))
+        outcome = {"submit": decision + 2, "filled": decision + 3, "ready": decision + 40, "cost_basis": 100, "net_usd": 1.5}
+        db.execute("INSERT INTO adaptive_attributions VALUES (1,?,?,'BROKER_RECONCILED')", (day, json.dumps(outcome)))
+        db.execute("INSERT INTO adaptive_attributions VALUES (1,?,NULL,'AWAITING_VERIFIED_CLOSE')", (waiting,))
+        db.execute(
+            "INSERT INTO verified_replay_results VALUES ('sim',?,?)",
+            (
+                decision + 51,
+                json.dumps({"complete_simulated_outcomes": [{"prediction_id": proxy, "closed_at": decision + 30, "net_return": -0.003}]}),
+            ),
+        )
+
+    _patch_bars(monkeypatch, decision)
+    next_cycle = pre.issue_predecision(*paths, clock=lambda: decision + 62)
+    assert next_cycle["training_counts"] == {"DAY": 1, "SCALP_CAP": 0, "SCALP_LAG": 0}
+    assert next_cycle["unfunded_training_counts"] == {"DAY": 0, "SCALP_CAP": 1, "SCALP_LAG": 0}
+    assert next_cycle["depth_simulation_training_counts"] == {"DAY": 0, "SCALP_CAP": 1, "SCALP_LAG": 0}
+    assert next_cycle["unfunded_audit"]["SCALP_CAP"]["overlap"] == 1
+    assert next_cycle["forward_outcome_comparisons"]["DAY"][pre.BROKER]["broker_net_usd"] == 1.5
+    assert pre.UNFUNDED in next_cycle["forward_outcome_comparisons"]["SCALP_CAP"]
+    assert "SCALP_LAG" not in next_cycle["forward_outcome_comparisons"]
+    assert pre.issue_predecision(broker, ledger, state, clock=lambda: decision + 64)["inputs"] == 0
+    with closing(sqlite3.connect(state)) as db:
+        original, updated = db.execute("SELECT estimate FROM adaptive_predecision WHERE strategy='DAY' AND symbol='ETH' ORDER BY decision_at").fetchall()
+        assert 0 < updated[0] < outcome["net_usd"] / outcome["cost_basis"]
+        assert original[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM adaptive_forward_resolutions WHERE provenance=?", (pre.BROKER,)).fetchone()[0] == 1

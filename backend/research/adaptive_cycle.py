@@ -14,12 +14,14 @@ from urllib.parse import quote
 
 import numpy as np
 
-from backend.research.prospective_collector import SETUP_TO_STRATEGY, _parse_epoch
+from backend.research.incremental_posterior import MODEL, Posterior
+from backend.research.prospective_collector import SETUP_TO_STRATEGY, STRATEGY_FIXED_FORECAST, _parse_epoch
 from backend.research.prospective_ledger import FROZEN_SPEC, assert_research_path
 
 ENGINE = {"DAY": "DAY_V2", "SCALP_LAG": "SCALP_V2", "SCALP_CAP": "SCALP_V2"}
 SYMBOLS = {"BTC", "ETH", "SOL", "XRP"}
 BASE = tuple(FROZEN_SPEC["features"])
+BASE_SCALES = (0.01, 0.01, 0.03, 0.01, 0.01, 0.03, 0.01, 0.0001, 2.0, 0.002, 0.005, 0.01, 0.01)
 FLOW = (
     "trade_flow_imbalance_1m",
     "window_5m_trade_flow_imbalance",
@@ -28,12 +30,13 @@ FLOW = (
 ARMS = ("ohlcv", "ohlcv_on_flow_population", "ohlcv_plus_finalized_flow")
 SPEC = json.dumps(
     {
-        "revision": 3,
+        "revision": 4,
         "base": BASE,
         "flow": FLOW,
         "arms": ARMS,
         "target": "broker_confirmed_booked_net_per_sold_cost_basis",
-        "min_train": FROZEN_SPEC["min_train"],
+        "learner": MODEL,
+        "feature_scales": BASE_SCALES,
         "ridge_lambda": FROZEN_SPEC["ridge_lambda"],
     },
     sort_keys=True,
@@ -104,10 +107,48 @@ class Outcome:
     ready: float
     net_usd: float
     cost_basis: float
+    residual_conversion_ref: str | None = None
 
     @property
     def net(self) -> float:
         return self.net_usd / self.cost_basis
+
+
+def _venue_conversions(conn):
+    """Require a lot allocation and a coherent, non-overallocated venue conversion."""
+    groups = defaultdict(list)
+    for r in conn.execute("""
+        SELECT * FROM external_balance_events WHERE event_class='EXTERNAL_BALANCE_CONVERSION' AND venue_ref<>''
+    """):
+        groups[r["venue_ref"], r["asset"]].append(r)
+    allocations = defaultdict(list)
+    for (ref, asset), rows in groups.items():
+        evidence = [_json(r["venue_evidence_json"]) for r in rows]
+        if any(e != evidence[0] for e in evidence):
+            continue
+        proof = evidence[0]
+        try:
+            amount = float(proof["amount"])
+            venue_time = float(proof["operate_time_ms"]) / 1000
+        except (KeyError, TypeError, ValueError):
+            continue
+        times = [_parse_epoch(r["detected_at"]) for r in rows]
+        if (
+            proof.get("tran_id") != ref
+            or proof.get("from_asset") != asset
+            or proof.get("to_asset") != "USDT"
+            or not np.isfinite(amount)
+            or not np.isfinite(venue_time)
+            or not 0 < venue_time <= min(times)
+            or any(not 0 < r["quantity"] <= amount or _parse_epoch(r["venue_time_utc"]) != venue_time for r in rows)
+            or sum(r["quantity"] for r in rows) > amount + 1e-10
+            or len({r["source_trade_id"] for r in rows}) != len(rows)
+        ):
+            continue
+        for r, available in zip(rows, times, strict=True):
+            if _symbol(r["symbol"]) == asset:
+                allocations[r["source_trade_id"], r["engine_id"], asset].append((r["quantity"], venue_time, available, ref))
+    return {key: items[0] for key, items in allocations.items() if len(items) == 1}
 
 
 def _broker_records(conn: sqlite3.Connection) -> tuple[list[dict], dict[str, Outcome]]:
@@ -120,6 +161,7 @@ def _broker_records(conn: sqlite3.Connection) -> tuple[list[dict], dict[str, Out
         if "engine_strategy_dust" in tables
         else {}
     )
+    conversions = _venue_conversions(conn) if "external_balance_events" in tables else {}
     if "portfolio_engine_positions" in tables:
         for r in conn.execute("SELECT trade_id, quantity, dust_detected_at, last_updated FROM portfolio_engine_positions WHERE status='DUST_PENDING'"):
             archived_dust.setdefault(r["trade_id"], (r["quantity"], _parse_epoch(r["dust_detected_at"] or r["last_updated"])))
@@ -180,17 +222,34 @@ def _broker_records(conn: sqlite3.Connection) -> tuple[list[dict], dict[str, Out
         sold = sum(r["quantity"] for r in own)
         dust = max(r["dust_remaining_qty"] or 0 for r in own)
         dust_ready = 0.0
+        conversion_ref = None
         if not dust and not np.isclose(sold, buy["booked_quantity"], rtol=1e-8, atol=1e-12):
             dust, dust_ready = archived_dust.get(buy["buy_id"], (0, 0.0))
             if not dust_ready:
-                continue
+                conversion = conversions.get((buy["buy_id"], buy["engine_id"], _symbol(buy["symbol"])))
+                if not conversion:
+                    continue
+                dust, event_time, dust_ready, conversion_ref = conversion
+                if event_time < max(_parse_epoch(r["event_ts_exchange"]) for r in own):
+                    continue
         if not np.isclose(sold + dust, buy["booked_quantity"], rtol=1e-8, atol=1e-12):
             continue
         submit, filled = (_parse_epoch(buy[k]) for k in ("event_ts_submitted", "event_ts_exchange"))
         clocks = [_parse_epoch(r[k]) for r in own for k in ("event_ts_exchange", "event_ts_recorded", "written_at_utc", "exit_timestamp")]
         if not filled > 0 or submit > filled or min(clocks) <= 0 or min(_parse_epoch(r["event_ts_exchange"]) for r in own) < filled:
             continue
-        outcomes[buy["buy_id"]] = Outcome(buy["buy_id"], orders, submit, filled, max(*clocks, dust_ready), sum(r["net_profit_usd"] for r in own), sum(r["quantity"] * r["entry_price"] for r in own))
+        # A conversion proves no residual still belongs to the lot. Its proceeds
+        # are external; the training target remains booked net / sold cost basis.
+        outcomes[buy["buy_id"]] = Outcome(
+            buy["buy_id"],
+            orders,
+            submit,
+            filled,
+            max(*clocks, dust_ready),
+            sum(r["net_profit_usd"] for r in own),
+            sum(r["quantity"] * r["entry_price"] for r in own),
+            conversion_ref,
+        )
     return buys, outcomes
 
 
@@ -269,19 +328,9 @@ def _vector(row: dict, arm: str) -> tuple[float, ...] | None:
     return x[: len(BASE)] if arm == "ohlcv_on_flow_population" else x
 
 
-def _fit(train: list[tuple], x: tuple[float, ...]) -> tuple[float, dict]:
-    matrix = np.asarray([t[1] for t in train])
-    target = np.asarray([t[2] for t in train])
-    mean, scale = matrix.mean(axis=0), matrix.std(axis=0)
-    scale[scale == 0] = 1
-    z = (matrix - mean) / scale
-    coeff = np.linalg.solve(z.T @ z + float(FROZEN_SPEC["ridge_lambda"]) * np.eye(z.shape[1]), z.T @ (target - target.mean()))
-    return float(target.mean() + ((x - mean) / scale) @ coeff), {
-        "mean": mean.tolist(),
-        "scale": scale.tolist(),
-        "coefficients": coeff.tolist(),
-        "intercept": float(target.mean()),
-    }
+def _learner(strategy: str, dimensions: int = len(BASE)) -> Posterior:
+    scales = BASE_SCALES + (1.0,) * (dimensions - len(BASE))
+    return Posterior(STRATEGY_FIXED_FORECAST[strategy], scales, float(FROZEN_SPEC["ridge_lambda"]), float(FROZEN_SPEC["training_cost_bps"]) / 1e4)
 
 
 def _metrics(records: list[tuple[float, float, float, float]]) -> dict:
@@ -421,7 +470,7 @@ def run_adaptive_cycle(trading_path: str | Path, ledger_path: str | Path, state_
                                 and 0 < _parse_epoch(by_id[other]["event_emitted_at_utc"]) <= (label.submit or label.filled)
                                 and vectors[other] is not None
                             ]
-                            if len(train) < int(FROZEN_SPEC["min_train"]):
+                            if not train:
                                 continue
                             digest = _digest([x, train])
                             saved = store.execute(
@@ -432,7 +481,10 @@ def run_adaptive_cycle(trading_path: str | Path, ledger_path: str | Path, state_
                             if saved:
                                 estimate = saved[0]
                             else:
-                                estimate, params = _fit(train, x)
+                                learner = _learner(strategy, len(x))
+                                for _, vector, net in train:
+                                    learner.update(vector, net)
+                                estimate, params = learner.predict(x)
                                 store.execute(
                                     "INSERT INTO adaptive_forecasts VALUES (?,?,?,?,?,?,?,?,?,?)",
                                     (VERSION, pid, arm, timing, cutoff, time.time() if now is None else now, estimate, json.dumps([t[0] for t in train]), json.dumps(params), digest),

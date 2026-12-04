@@ -2,7 +2,7 @@ import json
 import sqlite3
 from contextlib import closing
 
-from backend.research.adaptive_cycle import BASE, ENGINE, FLOW, SETUP_TO_STRATEGY, _attribute, run_adaptive_cycle
+from backend.research.adaptive_cycle import BASE, ENGINE, FLOW, SETUP_TO_STRATEGY, _attribute, _broker_records, run_adaptive_cycle
 
 LEDGER = """
 CREATE TABLE research_predictions(
@@ -99,8 +99,8 @@ def test_collect_refit_persist_then_validate_on_later_broker_outcome(tmp_path):
 
         first = run_adaptive_cycle(broker_path, ledger_path, state, now=opportunity + 2)
         assert first["DAY_V2"]["DAY"]["broker_labels"] == 26
-        assert first["DAY_V2"]["DAY"]["predictions"]["ohlcv"]["historical_reconstruction"]["n"] == 1
-        assert first["DAY_V2"]["DAY"]["paired_feature_comparison"]["historical_reconstruction"]["ohlcv_on_flow_population"]["n"] == 0
+        assert first["DAY_V2"]["DAY"]["predictions"]["ohlcv"]["historical_reconstruction"]["n"] == 25
+        assert first["DAY_V2"]["DAY"]["paired_feature_comparison"]["historical_reconstruction"]["ohlcv_on_flow_population"]["n"] == 24
         assert first["SCALP_V2"]["SCALP_CAP"]["broker_labels"] == 1
         assert first["SCALP_V2"]["SCALP_LAG"]["broker_labels"] == 1
         assert first["validated_portfolio_profit_improvement"] is None
@@ -129,7 +129,37 @@ def test_collect_refit_persist_then_validate_on_later_broker_outcome(tmp_path):
         broker.execute("UPDATE trade_learning_outcomes SET written_at_utc=? WHERE event_key='live-close:sell-DAY-25'", (opportunity + 200,))
         broker.commit()
         corrected = run_adaptive_cycle(broker_path, ledger_path, state, now=opportunity + 201)
-        assert corrected["DAY_V2"]["DAY"]["predictions"]["ohlcv_plus_finalized_flow"]["historical_reconstruction"]["n"] == 0
+        assert corrected["DAY_V2"]["DAY"]["predictions"]["ohlcv_plus_finalized_flow"]["historical_reconstruction"]["n"] == 25
+        with closing(sqlite3.connect(state)) as store:
+            ids = store.execute("""
+                SELECT training_ids_json FROM adaptive_forecasts
+                WHERE prediction_id='DAY-27' AND arm='ohlcv_plus_finalized_flow' AND cohort='historical_reconstruction'
+                ORDER BY generated_at DESC LIMIT 1
+            """).fetchone()[0]
+            assert "DAY-25" not in json.loads(ids)
+
+
+def test_only_exact_venue_residual_allocation_can_complete_partial_lot():
+    with closing(sqlite3.connect(":memory:")) as ledger, closing(sqlite3.connect(":memory:")) as broker:
+        broker.row_factory = sqlite3.Row
+        broker.executescript(TRADING)
+        decision = _insert(ledger, broker, "DAY", 0, partial=True, row=False)
+        broker.execute("""
+            CREATE TABLE external_balance_events(
+                venue_ref, asset, event_class, venue_evidence_json, detected_at, venue_time_utc, quantity, source_trade_id, symbol, engine_id
+            )
+        """)
+        proof = json.dumps({"tran_id": "venue", "from_asset": "ETH", "to_asset": "USDT", "operate_time_ms": (decision + 200) * 1000, "amount": 0.6})
+        sql = "INSERT INTO external_balance_events VALUES ('venue','ETH','EXTERNAL_BALANCE_CONVERSION',?,?,?,?,?,'ETH/USDT','DAY_V2')"
+        assert not _broker_records(broker)[1]
+        broker.execute(sql, (proof, decision + 201, decision + 200, 0.5, "DAY-0"))
+        actual = _broker_records(broker)[1]["DAY-0"]
+        assert actual.residual_conversion_ref == "venue"
+        assert actual.ready == decision + 201
+        assert actual.cost_basis == 50
+        assert actual.net_usd == -3
+        broker.execute(sql, (proof, decision + 201, decision + 200, 0.2, "other"))
+        assert not _broker_records(broker)[1]
 
 
 def test_reused_decision_id_is_not_sufficient():

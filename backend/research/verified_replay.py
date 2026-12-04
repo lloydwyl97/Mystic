@@ -140,6 +140,7 @@ class _Scenario:
         self.engines = {engine: _Coverage() for engine in _ENGINES}
         self.strategies: dict[str, dict[str, _Coverage]] = {engine: {} for engine in _ENGINES}
         self.adaptive_groups: Counter[str] = Counter()
+        self.resolved_executions: list[dict] = []
 
     def _coverage(self, candidate: Candidate) -> tuple[_Coverage, ...]:
         engine = _engine(candidate)
@@ -171,8 +172,17 @@ class _Scenario:
                 self.equity += proceeds - position.cost
                 del self.positions[engine][symbol]
                 self._order(candidate, "exit_filled")
+                net = proceeds - position.cost - position.entry_fee
+                self.resolved_executions.append(
+                    {
+                        "prediction_id": candidate.key,
+                        "closed_at": time,
+                        "net_usd": net,
+                        "net_return": net / (position.cost + position.entry_fee),
+                    }
+                )
                 for stats in self._coverage(candidate):
-                    stats.realized_pnl += proceeds - position.cost - position.entry_fee
+                    stats.realized_pnl += net
                     stats.peak_realized_pnl = max(stats.peak_realized_pnl, stats.realized_pnl)
                     stats.realized_drawdown = max(stats.realized_drawdown, stats.peak_realized_pnl - stats.realized_pnl)
                 continue
@@ -282,6 +292,7 @@ class _Scenario:
             "ending_free_cash": self.cash,
             "open_positions": sum(map(len, self.positions.values())),
             "adaptive_groups": dict(self.adaptive_groups),
+            "resolved_executions": self.resolved_executions,
             "by_engine": {engine: stats.as_dict() for engine, stats in self.engines.items()},
             "by_strategy": {engine: {setup: stats.as_dict() for setup, stats in strategies.items()} for engine, strategies in self.strategies.items()},
         }
