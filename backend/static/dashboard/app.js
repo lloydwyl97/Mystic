@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 63;
+const DASHBOARD_VERSION = 64;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -1534,6 +1534,7 @@ function updateMarketLensFeed(res) {
 function updateVerifiedPaper(data, stale) {
     const widget = document.getElementById("verified-paper-widget");
     if (!widget) return;
+    data = data.data || data;
     widget.hidden = !data.enabled;
     if (widget.hidden) return;
     const money = n => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(n);
