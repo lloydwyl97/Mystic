@@ -155,3 +155,66 @@ def test_forward_forecasts_resolve_and_learn_separately_after_restart(tmp_path, 
         assert 0 < updated[0] < outcome["net_usd"] / outcome["cost_basis"]
         assert original[0] == 0
         assert db.execute("SELECT COUNT(*) FROM adaptive_forward_resolutions WHERE provenance=?", (pre.BROKER,)).fetchone()[0] == 1
+
+
+def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monkeypatch):
+    paths = _market(tmp_path)
+    _, _, state = paths
+    paper = tmp_path / "verified_paper_execution.db"
+    decision = 1796000160
+    schema = """
+        CREATE TABLE paper_decisions(opportunity,engine_id,symbol,setup,decision_at,observed_at,result);
+        CREATE TABLE paper_positions(opportunity);
+        CREATE TABLE paper_trades(id INTEGER PRIMARY KEY,side,quantity,price,fee,submitted,filled,pnl,engine_id,symbol,setup,mode,opportunity);
+    """
+    setup = "BTC_LEAD_LAG_CATCHUP"
+
+    def buy(db, opportunity, symbol, at):
+        db.execute("INSERT INTO paper_decisions VALUES (?,'DAY_V2',?,?,?,?, 'PAPER_FILLED')", (opportunity, symbol, setup, at, at + 1))
+        db.execute("INSERT INTO paper_trades VALUES (NULL,'BUY',1,100,.02,?,?,NULL,'DAY_V2',?,?, 'paper',?)", (at + 2, at + 3, symbol, setup, opportunity))
+
+    def sell(db, opportunity, symbol, at, quantity):
+        db.execute(
+            "INSERT INTO paper_trades VALUES (NULL,'SELL',?,102,?,?,?,?, 'DAY_V2',?,?, 'paper',?)",
+            (quantity, 0.02 * quantity, at + 4, at + 5, 1.96 * quantity, symbol, setup, opportunity),
+        )
+
+    _patch_bars(monkeypatch, decision - 120)
+    assert pre.issue_predecision(*paths, clock=lambda: decision - 58)["issued"] == 12
+    with closing(sqlite3.connect(paper)) as db, db:
+        db.executescript(schema)
+        buy(db, "eth-first", "ETHUSDT", decision)
+        sell(db, "eth-first", "ETHUSDT", decision, 0.5)
+        sell(db, "eth-first", "ETHUSDT", decision + 1, 0.5)
+        buy(db, "sol-residual", "SOLUSDT", decision)
+        sell(db, "sol-residual", "SOLUSDT", decision, 0.5)
+        db.execute("INSERT INTO paper_positions VALUES ('sol-residual')")
+        buy(db, "xrp-no-forecast", "XRPUSDT", decision - 60)
+        sell(db, "xrp-no-forecast", "XRPUSDT", decision - 60, 1)
+
+    _patch_bars(monkeypatch, decision - 60)
+    update = pre.issue_predecision(*paths, clock=lambda: decision + 10)
+    assert update["paper_training_counts"] == {"DAY": 1, "SCALP_CAP": 0, "SCALP_LAG": 0}
+    assert update["training_counts"] == {"DAY": 0, "SCALP_CAP": 0, "SCALP_LAG": 0}
+    assert update["paper_forward_comparison"]["DAY"]["awaiting_full_close"] == 1
+    assert update["paper_forward_comparison"]["DAY"]["no_causal_forecast"] == 1
+    assert update["paper_forward_comparison"]["DAY"]["resolved_learned_forecasts"] == 0
+    with closing(sqlite3.connect(paper)) as db, db:
+        buy(db, "eth-next", "ETHUSDT", decision + 60)
+        sell(db, "eth-next", "ETHUSDT", decision + 60, 1)
+        sell(db, "sol-residual", "SOLUSDT", decision + 60, 0.5)
+        db.execute("DELETE FROM paper_positions WHERE opportunity='sol-residual'")
+
+    _patch_bars(monkeypatch, decision)
+    repeat = pre.issue_predecision(*paths, clock=lambda: decision + 66)
+    assert repeat["paper_training_counts"]["DAY"] == 3
+    assert repeat["paper_forward_comparison"]["DAY"]["resolved_learned_forecasts"] == 1
+    assert repeat["paper_forward_comparison"]["DAY"]["adaptive_mae_bps"] is not None
+    assert repeat["paper_incremental_profitability"] is None
+    assert pre.issue_predecision(*paths, clock=lambda: decision + 67)["inputs"] == 0
+    with closing(sqlite3.connect(state)) as db:
+        models = [json.loads(row[0]) for row in db.execute("SELECT model_json FROM adaptive_predecision WHERE strategy='DAY' AND symbol='ETH' ORDER BY decision_at")]
+        assert [m[pre.PAPER]["n"] for m in models] == [0, 1, 3]
+        assert models[1][pre.PAPER]["training_ids"] == ["eth-first"]
+        assert all(m["n"] == 0 for m in models)
+        assert db.execute("SELECT count(*) FROM adaptive_forward_resolutions WHERE provenance=?", (pre.PAPER,)).fetchone()[0] == 3

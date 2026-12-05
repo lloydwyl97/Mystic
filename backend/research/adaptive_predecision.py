@@ -23,6 +23,7 @@ SPEC = "next_closed_minute_ohlcv_posterior_v2"
 BROKER = "BROKER_EXECUTION"
 UNFUNDED = "UNFUNDED_COUNTERFACTUAL"
 SIMULATED = "EXECUTABLE_DEPTH_SIMULATION"
+PAPER = "VERIFIED_FORWARD_PAPER_EXECUTION"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS adaptive_predecision (
     specification TEXT NOT NULL, strategy TEXT NOT NULL, symbol TEXT NOT NULL,
@@ -263,6 +264,113 @@ def _simulation_training(store, ledger, before, spool_dir, outcomes):
     return data
 
 
+def _paper_evidence(store, paper, before):
+    """Reconcile the forward executor by immutable opportunity, not by nearest trade."""
+    training = defaultdict(list)
+    review = defaultdict(lambda: defaultdict(int))
+    records = defaultdict(list)
+    if not paper.is_file():
+        return training, {}
+    with closing(_read_only(paper)) as source:
+        source.execute("BEGIN")
+        fills = defaultdict(list)
+        for leg in source.execute("""
+            SELECT side,quantity,price,fee,submitted,filled,pnl,engine_id,symbol,setup,mode,opportunity
+            FROM paper_trades ORDER BY filled,id
+        """):
+            fills[leg["opportunity"]].append(tuple(leg)[:-1])
+        for row in source.execute(
+            """
+            SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.observed_at,
+                   p.opportunity IS NOT NULL AS inventory_remains
+            FROM paper_decisions d LEFT JOIN paper_positions p USING(opportunity)
+            WHERE d.result='PAPER_FILLED' AND d.observed_at<?
+            ORDER BY d.observed_at, d.opportunity
+        """,
+            (before,),
+        ):
+            opportunity, engine, symbol, setup, decision, observed, inventory = row
+            strategy = SETUP_TO_STRATEGY.get(setup)
+            symbol = _symbol(symbol)
+            if strategy is None or ENGINE[strategy] != engine or symbol not in SYMBOLS:
+                continue
+            counts = review[strategy]
+            counts["entries"] += 1
+            sealed = _sealed(store, {"strategy": strategy, "symbol": symbol, "decision_time_utc": decision})
+            if not sealed or not 0 < sealed[1] < decision <= observed < before:
+                counts["no_causal_forecast"] += 1
+                continue
+            if inventory:  # Includes dust and partially closed lots.
+                counts["awaiting_full_close"] += 1
+                continue
+            legs = fills[opportunity]
+            if len(legs) < 2:
+                counts["awaiting_full_close"] += 1
+                continue
+            if (
+                legs[0][0] != "BUY"
+                or any(leg[0] != "SELL" for leg in legs[1:])
+                or any(
+                    leg[7] != engine
+                    or _symbol(leg[8]) != symbol
+                    or leg[9:] != (setup, "paper")
+                    or not all(isinstance(x, (int, float)) and math.isfinite(x) for x in leg[1:6])
+                    or not (observed <= leg[4] <= leg[5] < before and leg[1] > 0 and leg[2] > 0 and leg[3] >= 0)
+                    for leg in legs
+                )
+                or any(leg[4] < legs[0][5] for leg in legs[1:])
+                or not math.isclose(legs[0][1], sum(leg[1] for leg in legs[1:]), rel_tol=1e-8, abs_tol=1e-12)
+            ):
+                counts["unreconciled_fills"] += 1
+                continue
+            basis = legs[0][1] * legs[0][2] + legs[0][3]
+            net = sum(qty * price - fee for _, qty, price, fee, *_ in legs[1:]) - basis
+            if any(not isinstance(leg[6], (int, float)) or not math.isfinite(leg[6]) for leg in legs[1:]) or not math.isclose(net, sum(leg[6] for leg in legs[1:]), abs_tol=1e-7):
+                counts["unreconciled_fills"] += 1
+                continue
+            vector = json.loads(sealed[0])
+            if len(vector) != len(BASE) or not np.isfinite(vector).all():
+                counts["no_causal_forecast"] += 1
+                continue
+            training[strategy].append((opportunity, vector, net / basis))
+            counts["learned_examples"] += 1
+            model = json.loads(sealed[3]).get(PAPER)
+            if model is not None and opportunity not in model["training_ids"]:
+                record = {
+                    "strategy": strategy,
+                    "engine": engine,
+                    "symbol": symbol,
+                    "decision_at": decision,
+                    "sealed_at": sealed[1],
+                    "closed_at": legs[-1][5],
+                    "net_usd": net,
+                    "observed_net": net / basis,
+                    "cost_basis": basis,
+                    "adaptive_net": model["estimate"],
+                    "structural_net": STRATEGY_FIXED_FORECAST[strategy],
+                    "prior_only": not model["training_ids"],
+                }
+                store.execute(
+                    "INSERT OR IGNORE INTO adaptive_forward_resolutions VALUES (?,?,?,?,?,?)",
+                    (SPEC, opportunity, PAPER, _digest(record), before, json.dumps(record)),
+                )
+                records[strategy].append(record)
+            else:
+                counts["training_only_no_paper_forecast"] += 1
+    for strategy, matched in records.items():
+        learned = [r for r in matched if not r["prior_only"]]
+        review[strategy].update(
+            {
+                "resolved_paper_forecasts": len(matched),
+                "resolved_learned_forecasts": len(learned),
+                "matched_structural_book_net_usd": sum(r["net_usd"] for r in matched),
+                "adaptive_mae_bps": float(np.mean([abs(r["adaptive_net"] - r["observed_net"]) for r in learned]) * 1e4) if learned else None,
+                "structural_mae_bps": float(np.mean([abs(r["structural_net"] - r["observed_net"]) for r in learned]) * 1e4) if learned else None,
+            }
+        )
+    return training, {strategy: dict(counts) for strategy, counts in review.items()}
+
+
 def _resolution_report(store, ledger, before, simulated):
     """Resolve immutable predictions by exact strategy/symbol/minute and broker attribution."""
     if not Path(ledger).is_file():
@@ -330,9 +438,12 @@ def _resolution_report(store, ledger, before, simulated):
     }
 
 
-def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None):
+def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None, paper_path=None):
     """Freeze visible bars for the next decision; a second transaction seals the commit."""
     target = _check_path(trading, ledger, state)
+    paper = Path(paper_path).resolve() if paper_path is not None else Path(trading).resolve().with_name("verified_paper_execution.db")
+    if target == paper or (target.exists() and paper.exists() and target.samefile(paper)):
+        raise ValueError("predecision state must not alias the paper ledger")
     started = clock()
     closed = math.floor(started / 60) * 60
     decision = closed + 60
@@ -356,25 +467,30 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
         depth_training = _simulation_training(store, ledger, started, spool_dir, simulated_outcomes)
         issued = []
         with store:
+            paper_training, paper_report = _paper_evidence(store, paper, started)
             resolved = _resolution_report(store, ledger, started, simulated_outcomes)
             for strategy in ENGINE:
                 train = training[strategy]
                 proxy = proxies[strategy]
                 depth = depth_training[strategy]
+                paper_examples = paper_training[strategy]
                 ids = [t[0] for t in train]
                 proxy_ids = [t[0] for t in proxy]
-                digest = _digest([SPEC, strategy, train, proxy, depth])
+                digest = _digest([SPEC, strategy, train, proxy, depth, paper_examples])
                 broker_learner, shadow_learner, depth_learner = (_learner(strategy) for _ in range(3))
-                for learner, examples in ((broker_learner, train), (shadow_learner, proxy), (depth_learner, depth)):
+                paper_learner = _learner(strategy)
+                for learner, examples in ((broker_learner, train), (shadow_learner, proxy), (depth_learner, depth), (paper_learner, paper_examples)):
                     for _, x, net in examples:
                         learner.update(x, net)
                 for symbol, x in features.items():
                     estimate, model = broker_learner.predict(x)
                     shadow, shadow_model = shadow_learner.predict(x)
                     simulated, depth_model = depth_learner.predict(x)
+                    paper_estimate, paper_model = paper_learner.predict(x)
                     model["broker_training_ids"] = ids
                     model["unfunded"] = shadow_model | {"estimate": shadow, "training_ids": proxy_ids}
                     model[SIMULATED] = depth_model | {"estimate": simulated, "training_ids": [t[0] for t in depth]}
+                    model[PAPER] = paper_model | {"estimate": paper_estimate, "training_ids": [t[0] for t in paper_examples]}
                     calculated = clock()
                     if not closed <= calculated < decision:
                         continue
@@ -411,6 +527,9 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
             "training_counts": {strategy: len(training[strategy]) for strategy in ENGINE},
             "unfunded_training_counts": {strategy: len(proxies[strategy]) for strategy in ENGINE},
             "depth_simulation_training_counts": {strategy: len(depth_training[strategy]) for strategy in ENGINE},
+            "paper_training_counts": {strategy: len(paper_training[strategy]) for strategy in ENGINE},
+            "paper_forward_comparison": paper_report,
+            "paper_incremental_profitability": None,
             "unfunded_audit": dict(proxy_counts),
             "forward_outcome_comparisons": resolved,
         }
