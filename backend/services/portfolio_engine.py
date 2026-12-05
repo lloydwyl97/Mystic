@@ -2658,6 +2658,11 @@ def _book_not_current_executable(reader: Any, symbol: str, best_ask: float) -> b
         return False
 
 
+def snapshot_should_record(*, accounting_ok: bool, equity_bounds_ok: bool, settlement_pending: bool) -> bool:
+    """A snapshot must balance and must not be taken while sell proceeds are still unbooked."""
+    return bool(accounting_ok and equity_bounds_ok and not settlement_pending)
+
+
 class PortfolioEngine:
     """
     Mystic Pro Portfolio Engine
@@ -6655,7 +6660,20 @@ class PortfolioEngine:
                         max_snapshot_equity = float(self.principal) * 1.15
                         accounting_ok = abs(snapshot_equity - (snapshot_cash + snapshot_positions)) <= 0.05
                         equity_bounds_ok = 0.5 * float(self.principal) <= snapshot_equity <= max_snapshot_equity
-                        if accounting_ok and equity_bounds_ok:
+                        # A sold lot can leave position value before its proceeds reach cash.
+                        # Recording that interval creates a false drawdown; the next booked snapshot is complete.
+                        settlement_pending = False
+                        try:
+                            from backend.services.strategy_order_intent import has_unbooked_executed_sell
+
+                            settlement_pending = has_unbooked_executed_sell(self.db_path)
+                        except Exception:
+                            logger.debug("SNAPSHOT_SETTLEMENT_CHECK_FAILED", exc_info=True)
+                        if snapshot_should_record(
+                            accounting_ok=accounting_ok,
+                            equity_bounds_ok=equity_bounds_ok,
+                            settlement_pending=settlement_pending,
+                        ):
                             cursor.execute(
                                 """INSERT INTO portfolio_snapshots
                                    (timestamp, cash_balance, principal, positions_value,
@@ -6673,13 +6691,14 @@ class PortfolioEngine:
                             )
                         else:
                             logger.warning(
-                                "SNAPSHOT_SKIP: equity=%.2f cash=%.2f positions=%.2f principal=%.2f accounting_ok=%s equity_bounds_ok=%s",
+                                "SNAPSHOT_SKIP: equity=%.2f cash=%.2f positions=%.2f principal=%.2f accounting_ok=%s equity_bounds_ok=%s settlement_pending=%s",
                                 snapshot_equity,
                                 snapshot_cash,
                                 snapshot_positions,
                                 float(self.principal),
                                 accounting_ok,
                                 equity_bounds_ok,
+                                settlement_pending,
                             )
                         cursor.execute(
                             "DELETE FROM portfolio_snapshots WHERE timestamp < datetime('now', ?)",
