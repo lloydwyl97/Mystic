@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import math
 import os
 import sqlite3
@@ -20,6 +21,7 @@ from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRAC
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 from backend.services.day_v2.ranking import clamp_to_sleeve
 from backend.services.execution_adapter import PaperExecutionAdapter
+from backend.services.paper_learning_contract import BTC_PAPER_EXIT_SETUP, FORECAST_SPEC, PAPER_POSTERIOR, PAPER_SERIES
 from backend.services.protected_limit_execution import FRESHNESS_FRESH, _fetch_order_book, assess_book_freshness, run_protected_preflight
 from backend.services.scalp_v2.executable_edge import edge_at_order_boundary, tape_ask_floor
 from backend.services.scalp_v2.exit_evaluator import evaluate_scalp_v2_exit
@@ -32,6 +34,7 @@ from backend.services.verified_alpha_signals import (
     VERIFIED_MAX_CONCURRENT_PER_ENGINE,
     _parse_ts_epoch,
     evaluate_day_verified_signals,
+    evaluate_paper_btc_signals,
     evaluate_scalp_verified_signals,
     is_symbol_on_verified_cooldown,
     verified_alpha_only_enabled,
@@ -40,6 +43,7 @@ from backend.services.verified_alpha_signals import (
 
 DAY = "DAY_V2"
 SCALP = "SCALP_V2"
+_DEFAULT_LEARNING_DB = "/home/mystic/mystic_research/prediction_ledger.adaptive.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_account(id INTEGER PRIMARY KEY CHECK(id=1), principal REAL, cash REAL, high REAL, started REAL, heartbeat REAL, last_bar INTEGER);
 CREATE TABLE IF NOT EXISTS paper_positions(
@@ -54,6 +58,11 @@ CREATE TABLE IF NOT EXISTS paper_trades(
 );
 CREATE TABLE IF NOT EXISTS paper_decisions(
     opportunity TEXT PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT, decision_at REAL, observed_at REAL, result TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_entry_priority(
+    engine_id TEXT NOT NULL, decision_at INTEGER NOT NULL, recorded_at REAL NOT NULL, policy TEXT NOT NULL,
+    structural_json TEXT NOT NULL, chosen_json TEXT NOT NULL, forecasts_json TEXT NOT NULL,
+    PRIMARY KEY(engine_id,decision_at)
 );
 """
 
@@ -162,6 +171,53 @@ def _operator_blocks(market_path):
     }
 
 
+def _paper_priority(path, signals, decision):
+    """Use only the exact, pre-decision paper forecasts; never veto a signal."""
+    audit = {}
+    if not path.is_file():
+        return "STRUCTURAL_NO_FORECAST", signals, audit
+    try:
+        # A busy/missing learner must not delay the order path or change
+        # candidate eligibility. Forecasts are committed before this bar.
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            for sig in signals:
+                strategy = PAPER_SERIES.get(sig.setup)
+                symbol = sig.symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
+                row = db.execute(
+                    """
+                    SELECT observed_committed_at,model_json,model_digest FROM adaptive_predecision
+                    WHERE specification=? AND strategy=? AND symbol=? AND decision_at=?
+                      AND features_closed_at=decision_at-60 AND calculated_at>=features_closed_at
+                      AND calculated_at<=observed_committed_at AND observed_committed_at<decision_at
+                    """,
+                    (FORECAST_SPEC, strategy, symbol, decision),
+                ).fetchone()
+                if row is None or not row[2]:
+                    continue
+                try:
+                    model = json.loads(row[1])[PAPER_POSTERIOR]
+                    n, weight_ids = model["n"], model["training_ids"]
+                    estimate, uncertainty = float(model["estimate"]), float(model["predictive_sd"])
+                    if not isinstance(n, int) or not isinstance(weight_ids, list) or not (n == len(weight_ids) and n > 0):
+                        continue
+                    if not (math.isfinite(estimate) and math.isfinite(uncertainty) and uncertainty > 0):
+                        continue
+                except (KeyError, TypeError, ValueError, OverflowError):
+                    continue
+                audit[sig.opportunity_id] = {"expected_net": estimate, "predictive_sd": uncertainty, "n": n, "sealed_at": row[0], "model_digest": row[2]}
+    except sqlite3.Error:
+        return "STRUCTURAL_NO_FORECAST", signals, {}
+    comparable = signals
+    if len(audit) != len(signals):
+        # A cold-start BTC trial must not disable the existing altcoin
+        # comparison or jump ahead of the structural order without a score.
+        comparable = [sig for sig in signals if sig.setup not in BTC_PAPER_EXIT_SETUP]
+        if len(comparable) < 2 or any(sig.opportunity_id not in audit for sig in comparable):
+            return "STRUCTURAL_INCOMPLETE_FORECASTS", signals, audit
+    ranked = sorted(comparable, key=lambda sig: -audit[sig.opportunity_id]["expected_net"])
+    return "ADAPTIVE_PAPER_PRIORITY", ranked + [sig for sig in signals if sig not in comparable], audit
+
+
 class VerifiedPaper:
     def __init__(self, market_path, *, cash=None, latency=None):
         self.market = Path(market_path).resolve()
@@ -172,6 +228,7 @@ class VerifiedPaper:
         if not math.isfinite(seed) or seed <= 0:
             raise ValueError("paper starting cash must be positive")
         self.latency = _prior_venue_latency(self.market) if latency is None else latency
+        self.learning = Path(os.getenv("MYSTIC_PAPER_LEARNING_DB", _DEFAULT_LEARNING_DB))
         self.filters = PaperExecutionAdapter()
         self.lock = asyncio.Lock()
         self.used = {}
@@ -327,15 +384,35 @@ class VerifiedPaper:
         if (acct["last_bar"] is not None and bar <= acct["last_bar"]) or bar + 60 <= acct["started"]:
             return
         blocked = await asyncio.to_thread(_operator_blocks, self.market)
+        btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar)
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
             signals = await asyncio.to_thread(evaluator, str(self.market))
+            signals = [sig for sig in signals if sig.bar_open_ts == bar]
+            if engine in btc:
+                signals.append(btc[engine])
+            if len(signals) > 1:
+                signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
-                if sig.bar_open_ts == bar:
-                    await self._candidate(engine, sig, resolve_ask, cfg, blocked)
+                await self._candidate(engine, sig, resolve_ask, cfg, blocked)
         with _connect(self.path) as db, db:
             db.execute("UPDATE paper_account SET last_bar=? WHERE id=1", (bar,))
+
+    def _decision_order(self, engine, decision, signals):
+        ids = [sig.opportunity_id for sig in signals]
+        with _connect(self.path) as db, db:
+            previous = db.execute("SELECT chosen_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?", (engine, decision)).fetchone()
+            if previous:
+                remaining = {sig.opportunity_id: sig for sig in signals}
+                ordered = [remaining.pop(key) for key in json.loads(previous[0]) if key in remaining]
+                return ordered + list(remaining.values())
+            mode, ordered, forecasts = _paper_priority(self.learning, signals, decision)
+            db.execute(
+                "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
+                (engine, decision, time.time(), mode, json.dumps(ids), json.dumps([sig.opportunity_id for sig in ordered]), json.dumps(forecasts)),
+            )
+        return ordered
 
     async def _candidate(self, engine, sig, resolve_ask, cfg, blocked):
         with _connect(self.path) as db:
@@ -384,6 +461,8 @@ class VerifiedPaper:
                         stamp = time.time()
                         tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
                         floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
+                        # The BTC trial must meet the existing SCALP execution
+                        # cost budget too. This budget is not a BTC forecast.
                         edge = edge_at_order_boundary(
                             verified_scalp_executable_edge(),
                             arm_price=ask,
@@ -464,6 +543,7 @@ class VerifiedPaper:
 
     async def _exit(self, p, mark, low, now):
         engine, symbol, setup, price = p["engine_id"], p["symbol"], p["setup"], p["entry_price"]
+        exit_setup = BTC_PAPER_EXIT_SETUP.get(setup, setup)
         if engine == DAY:
             outcome = evaluate_day_v2_exit(
                 engine_id=engine,
@@ -476,11 +556,11 @@ class VerifiedPaper:
                 target_price=0,
                 entry_time=p["opened"],
                 estimated_roundtrip_cost=2 * TAKER_FEE,
-                setup=setup,
+                setup=exit_setup,
                 now=now,
             )
         else:
-            pos = SimpleNamespace(engine_id=engine, entry_price=price, entry_thesis=setup)
+            pos = SimpleNamespace(engine_id=engine, entry_price=price, entry_thesis=exit_setup)
             outcome = evaluate_scalp_v2_exit(
                 position=pos,
                 current_price=mark,
@@ -530,6 +610,7 @@ def status(market_path):
         return {"enabled": enabled(), "mode": "paper", "initialized": False}
     with _connect(path, read_only=True) as db:
         account, equity = VerifiedPaper._equity(db)
+        priority_exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='paper_entry_priority'").fetchone()
         counts = {}
         for engine in (DAY, SCALP):
             trades = dict(
@@ -548,6 +629,14 @@ def status(market_path):
             counts[engine] = trades | {
                 "unrealized": unrealized,
                 "decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? GROUP BY result", (engine,))),
+                "btc_decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? AND symbol='BTCUSDT' GROUP BY result", (engine,))),
+                "priority": dict(db.execute("SELECT policy,count(*) FROM paper_entry_priority WHERE engine_id=? GROUP BY policy", (engine,))) if priority_exists else {},
+                "adaptive_reorders": db.execute(
+                    "SELECT count(*) FROM paper_entry_priority WHERE engine_id=? AND policy='ADAPTIVE_PAPER_PRIORITY' AND structural_json<>chosen_json",
+                    (engine,),
+                ).fetchone()[0]
+                if priority_exists
+                else 0,
             }
         return {
             "enabled": enabled(),

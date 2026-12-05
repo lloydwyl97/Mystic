@@ -31,6 +31,10 @@ DAY_VERIFIED_LEAD_LAG_SETUP = "BTC_LEAD_LAG_CATCHUP"
 SCALP_VERIFIED_CAPITULATION_SETUP = "CAPITULATION_FLUSH_REBOUND"
 SCALP_VERIFIED_LEAD_LAG_SETUP = "BTC_LEAD_LAG_SCALP"
 
+# These identifiers are deliberately outside the live verified allowlists.
+DAY_PAPER_BTC_SETUP = "PAPER_BTC_15M_IMPULSE"
+SCALP_PAPER_BTC_SETUP = "PAPER_BTC_60M_CAPITULATION"
+
 DAY_VERIFIED_SETUPS: frozenset[str] = frozenset({DAY_VERIFIED_LEAD_LAG_SETUP})
 SCALP_VERIFIED_SETUPS: frozenset[str] = frozenset(
     {
@@ -430,6 +434,41 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
             signals.append(cand_list[0])
 
     signals.sort(key=lambda s: s.score, reverse=True)
+    return signals
+
+
+def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | None = None) -> dict[str, VerifiedAlphaSignal]:
+    """Standalone BTC paper trials using the existing impulse/flush thresholds.
+
+    Never compare BTC with itself for lead-lag and never emit a live setup ID.
+    A signal is tied to the exact synchronized closed minute, as with the alts.
+    """
+    moment = float(now_ts if now_ts is not None else time.time())
+    symbol = "BTCUSDT"
+    bars = _load_closed_1m_bars(db_path, symbol, limit=75, as_of=min(moment, bar_open + 60))
+    if not _btc_market_healthy(bars, moment) or round(bars[-1][0]) != bar_open or bars[-1][5] <= 0:
+        return {}
+    signals = {}
+    for engine, setup, lookback, direction, threshold in (
+        ("DAY_V2", DAY_PAPER_BTC_SETUP, 15, 1, DAY_BTC_15M_MIN_RET),
+        ("SCALP_V2", SCALP_PAPER_BTC_SETUP, 60, -1, -SCALP_CRASH_60M_MAX_RET),
+    ):
+        move = _aligned_return(bars, lookback)
+        if move is None or direction * move < threshold:
+            continue
+        signals[engine] = VerifiedAlphaSignal(
+            engine_id=engine,
+            symbol=symbol,
+            setup=setup,
+            score=direction * move,
+            bar_open_ts=bar_open,
+            bar_close_ts=bar_open + 60,
+            close_price=float(bars[-1][4]),
+            atr_15m=_estimate_atr_15m(bars),
+            detail=f"btc{lookback}m={move * 1e4:+.1f}bp paper_only",
+            opportunity_id=_make_opportunity_id(engine, symbol, setup, bar_open),
+            frozen_features=_compute_frozen_spec_features(bars, bars, bar_open),
+        )
     return signals
 
 

@@ -1,3 +1,4 @@
+import json
 import sqlite3
 import time
 from contextlib import closing
@@ -5,7 +6,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.services import verified_alpha_signals as signals
 from backend.services import verified_paper_execution as paper
+from backend.services.paper_learning_contract import FORECAST_SCHEMA
 from backend.services.verified_alpha_signals import DAY_VERIFIED_SETUPS, SCALP_VERIFIED_LEAD_LAG_SETUP, is_symbol_on_verified_cooldown
 
 
@@ -86,6 +89,95 @@ async def test_forward_dual_engine_fills_exit_restart_and_no_live_writes(tmp_pat
     assert result["engines"][paper.DAY]["realized"] == pytest.approx(-0.81584)
     assert result["engines"][paper.SCALP]["realized"] == pytest.approx(-0.81584)
     assert market.read_bytes() == original
+
+
+def test_paper_priority_only_uses_exact_sealed_paper_scores_and_survives_restart(tmp_path, monkeypatch):
+    learning = tmp_path / "learning.db"
+    monkeypatch.setenv("MYSTIC_PAPER_LEARNING_DB", str(learning))
+    decision = 1796000100
+
+    def candidate(symbol, id_, setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP):
+        return SimpleNamespace(symbol=f"{symbol}USDT", opportunity_id=id_, setup=setup)
+
+    eth, sol, btc = candidate("ETH", "eth"), candidate("SOL", "sol"), candidate("BTC", "btc", signals.DAY_PAPER_BTC_SETUP)
+    with closing(sqlite3.connect(learning)) as db, db:
+        db.executescript(FORECAST_SCHEMA)
+        for symbol, estimate, sealed in (("ETH", -0.02, decision - 1), ("SOL", -0.01, decision), ("BTC", 0.3, decision - 1)):
+            strategy = "DAY_BTC_IMPULSE" if symbol == "BTC" else "DAY"
+            paper_model = {"n": int(symbol != "BTC"), "training_ids": [] if symbol == "BTC" else ["trained"], "estimate": estimate, "predictive_sd": 0.05}
+            model = json.dumps({paper.PAPER_POSTERIOR: paper_model})
+            db.execute(
+                "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (paper.FORECAST_SPEC, strategy, symbol, decision, decision - 60, decision - 20, sealed, "[]", -estimate, model, "[]", "digest"),
+            )
+    policy, order, audit = paper._paper_priority(learning, [eth, sol, btc], decision)
+    assert policy == "STRUCTURAL_INCOMPLETE_FORECASTS"
+    assert order == [eth, sol, btc] and set(audit) == {"eth"}
+    with closing(sqlite3.connect(learning)) as db, db:
+        db.execute("UPDATE adaptive_predecision SET observed_committed_at=? WHERE symbol='SOL'", (decision - 1,))
+    market = tmp_path / "market.db"
+    with closing(sqlite3.connect(market)):
+        pass
+    runner = paper.VerifiedPaper(market, cash=960, latency={})
+    assert runner._decision_order(paper.DAY, decision, [eth, sol, btc]) == [sol, eth, btc]
+    with closing(sqlite3.connect(learning)) as db, db:
+        db.execute("DELETE FROM adaptive_predecision")
+    assert paper.VerifiedPaper(market, cash=1, latency={})._decision_order(paper.DAY, decision, [eth, sol, btc]) == [sol, eth, btc]
+    assert paper.status(market)["engines"][paper.DAY]["adaptive_reorders"] == 1
+
+
+@pytest.mark.asyncio
+async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, paper_mode, monkeypatch):
+    from backend.services.day_v2 import config
+
+    market = tmp_path / "market.db"
+    bar = int(time.time()) // 60 * 60 - 60
+    prices = {0: 100, 15: 99, 60: 104}
+    bars = [(bar - i * 60, 100, 105, 98, prices.get(i, 100), 1) for i in range(74, -1, -1)]
+    monkeypatch.setattr(signals, "_load_closed_1m_bars", lambda *_args, **_kwargs: bars)
+    btc = signals.evaluate_paper_btc_signals(str(market), bar, now_ts=bar + 61)
+    assert {s.setup for s in btc.values()} == {signals.DAY_PAPER_BTC_SETUP, signals.SCALP_PAPER_BTC_SETUP}
+    assert all(s.symbol == "BTCUSDT" and s.setup not in signals.ALL_VERIFIED_SETUPS for s in btc.values())
+    assert signals.evaluate_paper_btc_signals(str(market), bar, now_ts=bar + 241) == {}
+    monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_: btc)
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_: [])
+    monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
+    monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
+    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    runner = paper.VerifiedPaper(market, cash=960, latency={})
+    with closing(sqlite3.connect(runner.path)) as db, db:
+        db.execute("UPDATE paper_account SET started=?", (bar,))
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 100.0, 0.01
+
+    async def try_fill(symbol, side, qty, _reference, _filters, **kwargs):
+        assert symbol == "BTCUSDT" and qty > 0
+        stamp = time.time()
+        px = 100 if side == "BUY" else 99
+        return (0.5 if side == "BUY" else qty, px, 0.01, stamp, stamp), ""
+
+    runner.filters.get_symbol_filters = get_filters
+    monkeypatch.setattr(runner, "_try_fill", try_fill)
+    await runner.entries(bar, ask, cfg)
+    positions = paper.status(market)["positions"]
+    assert {(p["engine_id"], p["symbol"]) for p in positions} == {(paper.DAY, "BTCUSDT"), (paper.SCALP, "BTCUSDT")}
+    for pos in positions:
+        await runner._exit(pos, 99, 99, pos["opened"] + 3601)
+    assert not paper.status(market)["positions"]
+    with closing(sqlite3.connect(runner.path)) as db:
+        assert db.execute("SELECT setup,side FROM paper_trades ORDER BY id").fetchall() == [
+            (signals.DAY_PAPER_BTC_SETUP, "BUY"),
+            (signals.SCALP_PAPER_BTC_SETUP, "BUY"),
+            (signals.DAY_PAPER_BTC_SETUP, "SELL"),
+            (signals.SCALP_PAPER_BTC_SETUP, "SELL"),
+        ]
 
 
 def test_financial_freeze_is_mode_scoped_but_manual_pause_is_not(tmp_path, monkeypatch):
