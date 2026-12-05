@@ -513,6 +513,7 @@ async def run_protected_preflight(
     mandatory_exit: bool = False,
     allow_chunk: bool = False,
     max_impact_pct: float | None = None,
+    fetch_book=None,
 ) -> ProtectedPreflightResult:
     """
     Order-book preflight for BUY or SELL.
@@ -554,7 +555,7 @@ async def run_protected_preflight(
         )
 
     _PREFLIGHT_FRESHNESS.set({})
-    fetched = await _fetch_order_book(ns, priority="exit" if side_u == "SELL" else "entry")
+    fetched = await (fetch_book or _fetch_order_book)(ns, priority="exit" if side_u == "SELL" else "entry")
     if fetched is None or not fetched.bids or not fetched.asks:
         return _fail(
             ns,

@@ -1,0 +1,271 @@
+"""Forward paper policy comparison. Neither comparison arm can submit real orders."""
+
+from __future__ import annotations
+
+import asyncio
+import json
+import logging
+import math
+import sqlite3
+import time
+
+from backend.config.trading_economics import TAKER_FEE
+from backend.services.verified_paper_execution import DAY, SCALP, VerifiedPaper, _connect
+
+log = logging.getLogger(__name__)
+ENGINES = (DAY, SCALP)
+_MISSING_EXECUTION = {
+    "STALE_ASK_OR_MISSING_FILTERS",
+    "ORDERBOOK_MISSING",
+    "ORDERBOOK_STALE",
+    "NO_VERIFIED_PREFLIGHT",
+    "NO_OBSERVED_VENUE_LATENCY",
+    "NO_FRESH_ARRIVAL_BOOK",
+    "NO_ARRIVAL_BOOK_ID",
+}
+_SCHEMA = """
+CREATE TABLE IF NOT EXISTS policy_seed (
+    id INTEGER PRIMARY KEY CHECK(id=1), seeded_at REAL NOT NULL, last_bar INTEGER,
+    last_fill INTEGER NOT NULL, seed_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS policy_pairs (
+    bar INTEGER PRIMARY KEY, observed_at REAL NOT NULL, coverage_gaps INTEGER NOT NULL,
+    adaptive_json TEXT NOT NULL, structural_json TEXT NOT NULL
+);
+CREATE TABLE IF NOT EXISTS policy_episodes (
+    engine_id TEXT NOT NULL, decision_at INTEGER NOT NULL, candidates_json TEXT NOT NULL,
+    disposition TEXT NOT NULL, net_delta REAL, PRIMARY KEY(engine_id,decision_at)
+);
+CREATE INDEX IF NOT EXISTS idx_policy_pending ON policy_episodes(disposition) WHERE disposition='pending_close';
+"""
+
+
+def _baseline_path(primary):
+    return primary.with_name("verified_paper_structural.db")
+
+
+def _measure(db, after_fill):
+    account, equity = VerifiedPaper._equity(db)
+    sleeves = {}
+    for engine in ENGINES:
+        realized, notional, fees = db.execute(
+            """SELECT coalesce(sum(pnl), 0), coalesce(sum(quantity*price), 0), coalesce(sum(fee), 0)
+               FROM paper_trades WHERE engine_id=? AND id>?""",
+            (engine, after_fill),
+        ).fetchone()
+        unrealized = db.execute(
+            "SELECT coalesce(sum(quantity*(mark*(1-?)-entry_price)-remaining_entry_fee),0) FROM paper_positions WHERE engine_id=?",
+            (TAKER_FEE, engine),
+        ).fetchone()[0]
+        sleeves[engine] = {"realized": realized, "unrealized": unrealized, "turnover": notional, "fees": fees}
+    return {"equity": equity, "cash": account["cash"], "engines": sleeves}
+
+
+class SharedMarketInputs:
+    """Share overlapping reads, never reuse a completed read at a later order boundary."""
+
+    def __init__(self):
+        self.tasks = {}
+
+    async def get(self, fn, *args, **kwargs):
+        key = (fn, args, tuple(sorted(kwargs.items())))
+        task = self.tasks.get(key)
+        if task is None or task.done():
+            task = asyncio.create_task(fn(*args, **kwargs))
+            self.tasks[key] = task
+        try:
+            return await asyncio.shield(task)
+        finally:
+            if task.done() and self.tasks.get(key) is task:
+                self.tasks.pop(key)
+
+
+class PaperPolicyComparison:
+    def __init__(self, primary):
+        self.primary = primary
+        path = _baseline_path(primary.path)
+        if path.is_symlink() or (path.exists() and any(p.exists() and path.samefile(p) for p in (primary.path, primary.market))):
+            raise ValueError("structural ledger must not alias primary or market data")
+        # A missing seed means no comparison ever committed. Clone cash, risk
+        # state, inventory, cooldowns and loss history together before the fork.
+        with _connect(path) as target:
+            target.executescript(_SCHEMA)
+            if target.execute("SELECT 1 FROM policy_seed").fetchone() is None:
+                with _connect(primary.path, read_only=True) as source:
+                    source.backup(target)
+                target.executescript(_SCHEMA)
+                last_fill = target.execute("SELECT coalesce(max(id),0) FROM paper_trades").fetchone()[0]
+                last_bar = target.execute("SELECT last_bar FROM paper_account").fetchone()[0]
+                last_bar = last_bar if last_bar is not None else int(time.time()) // 60 * 60 - 60
+                with target:
+                    target.execute("INSERT INTO policy_seed VALUES (1,?,?,?,?)", (time.time(), last_bar, last_fill, json.dumps(_measure(target, last_fill))))
+        self.baseline = VerifiedPaper(primary.market, cash=1, latency=primary.latency, _baseline_path=path)
+        self.baseline.filters = primary.filters
+        self.baseline.last_exit_check = primary.last_exit_check.copy()
+
+    async def _paired(self, primary_call, baseline_call):
+        shared = SharedMarketInputs()
+        self.primary._shared_inputs = self.baseline._shared_inputs = shared
+        try:
+            adaptive, structural = await asyncio.gather(primary_call, baseline_call, return_exceptions=True)
+        finally:
+            self.primary._shared_inputs = self.baseline._shared_inputs = None
+        if isinstance(adaptive, BaseException):
+            raise adaptive
+        if isinstance(structural, Exception):
+            log.error("PAPER_STRUCTURAL_ARM_FAILED", exc_info=(type(structural), structural, structural.__traceback__))
+        return structural
+
+    async def entries(self, bar, resolve_ask, cfg, blocked, candidates):
+        inputs = blocked, candidates
+        await self._paired(self.primary._entries(bar, resolve_ask, cfg, inputs=inputs), self.baseline._entries(bar, resolve_ask, cfg, inputs=inputs))
+        try:
+            await asyncio.to_thread(self._checkpoint, bar, candidates)
+        except Exception:
+            log.exception("PAPER_COMPARISON_CHECKPOINT_FAILED")
+
+    async def exits(self, intervals):
+        await self._paired(self.primary._exits(intervals), self.baseline._exits(intervals))
+
+    def _checkpoint(self, bar, candidates):
+        with _connect(self.baseline.path) as structural, _connect(self.primary.path, read_only=True) as adaptive:
+            seed = structural.execute("SELECT * FROM policy_seed").fetchone()
+            initial = json.loads(seed["seed_json"])
+            prior = structural.execute("SELECT * FROM policy_pairs ORDER BY bar DESC LIMIT 1").fetchone()
+            after = prior["bar"] if prior else seed["last_bar"]
+            keys = {s.opportunity_id for signals in candidates.values() for s in signals}
+            marks = []
+            gaps = 0
+            for db, arm in ((adaptive, "adaptive_json"), (structural, "structural_json")):
+                last_bar = db.execute("SELECT last_bar FROM paper_account").fetchone()[0]
+                decisions = _decisions(db, keys)
+                gaps += int(last_bar != bar)
+                gaps += sum(key not in decisions or decisions[key] in _MISSING_EXECUTION for key in keys)
+                marks.append(json.dumps(_metrics(initial, _measure(db, seed["last_fill"]), json.loads(prior[arm]) if prior else None)))
+            with structural:
+                _update_episodes(adaptive, structural, after, bar)
+                structural.execute("INSERT OR IGNORE INTO policy_pairs VALUES (?,?,?,?,?)", (bar, time.time(), gaps, *marks))
+
+
+def _decisions(db, opportunities):
+    return {key: row[0] for key in opportunities if (row := db.execute("SELECT result FROM paper_decisions WHERE opportunity=?", (key,)).fetchone()) is not None}
+
+
+def _bought(db, decisions):
+    return {key: sum(r[0] for r in db.execute("SELECT quantity FROM paper_trades WHERE opportunity=? AND side='BUY'", (key,))) for key, result in decisions.items() if result == "PAPER_FILLED"}
+
+
+def _resolved_net(db, funded):
+    total = 0.0
+    for key, qty in funded.items():
+        if db.execute("SELECT 1 FROM paper_positions WHERE opportunity=?", (key,)).fetchone():
+            return None  # Partial exits and residual inventory do not complete a round trip.
+        basis, sold, returned, reported = db.execute(
+            """SELECT sum(CASE WHEN side='BUY' THEN quantity*price+fee ELSE 0 END),
+                      sum(CASE WHEN side='SELL' THEN quantity ELSE 0 END),
+                      sum(CASE WHEN side='SELL' THEN quantity*price-fee ELSE 0 END), sum(pnl)
+               FROM paper_trades WHERE opportunity=?""",
+            (key,),
+        ).fetchone()
+        if not (qty > 0 and basis and reported is not None and math.isclose(sold, qty, rel_tol=1e-8, abs_tol=1e-12) and math.isclose(returned - basis, reported, abs_tol=1e-7)):
+            return None
+        total += reported
+    return total
+
+
+def _update_episodes(adaptive, structural, after_bar, through_bar):
+    rows = list(structural.execute("SELECT engine_id,decision_at,candidates_json FROM policy_episodes WHERE disposition='pending_close'"))
+    rows.extend(
+        adaptive.execute(
+            """SELECT engine_id, decision_at, structural_json FROM paper_entry_priority
+           WHERE decision_at>? AND decision_at<=? AND policy='ADAPTIVE_PAPER_PRIORITY' AND chosen_json<>structural_json""",
+            (after_bar + 60, through_bar + 60),
+        )
+    )
+    for engine, decision, candidates in rows:
+        keys = set(json.loads(candidates))
+        a, b = _decisions(adaptive, keys), _decisions(structural, keys)
+        outcome, delta = "execution_evidence_missing", None
+        if all(len(d) == len(keys) and not _MISSING_EXECUTION.intersection(d.values()) for d in (a, b)):
+            a, b = _bought(adaptive, a), _bought(structural, b)
+            if all(qty > 0 for qty in (*a.values(), *b.values())):
+                if a.keys() == b.keys() and all(math.isclose(qty, b[key], rel_tol=1e-8, abs_tol=1e-12) for key, qty in a.items()):
+                    outcome = "same_funding"
+                else:
+                    net_a, net_b = _resolved_net(adaptive, a), _resolved_net(structural, b)
+                    if net_a is None or net_b is None:
+                        outcome = "pending_close"
+                    else:
+                        outcome, delta = "closed_changed_batches", net_a - net_b
+        structural.execute(
+            """INSERT INTO policy_episodes VALUES (?,?,?,?,?)
+               ON CONFLICT(engine_id,decision_at) DO UPDATE SET disposition=excluded.disposition,net_delta=excluded.net_delta""",
+            (engine, decision, candidates, outcome, delta),
+        )
+
+
+def _metrics(seed, latest, previous):
+    prev = previous or {}
+    high = max(prev.get("peak_equity_usd", seed["equity"]), latest["equity"])
+    drawdown = max(prev.get("max_drawdown_usd", 0.0), high - latest["equity"])
+    path = {}
+    for engine in ENGINES:
+        baseline = seed["engines"][engine]["unrealized"]
+        row = latest["engines"][engine]
+        contribution = row["realized"] + row["unrealized"] - baseline
+        prior = prev.get("engines", {}).get(engine, {})
+        peak = max(prior.get("peak_contribution_usd", 0.0), contribution)
+        path[engine] = row | {"net_change_usd": contribution, "max_drawdown_usd": max(prior.get("max_drawdown_usd", 0.0), peak - contribution), "peak_contribution_usd": peak}
+    return latest | {"engines": path, "net_change_usd": latest["equity"] - seed["equity"], "max_drawdown_usd": drawdown, "peak_equity_usd": high}
+
+
+def comparison_status(primary_path):
+    path = _baseline_path(primary_path)
+    if not path.is_file():
+        return {"status": "NOT_STARTED"}
+    try:
+        with _connect(path, read_only=True) as structural:
+            structural.execute("BEGIN")
+            seed = structural.execute("SELECT * FROM policy_seed").fetchone()
+            if seed is None:
+                return {"status": "NOT_STARTED"}
+            initial = json.loads(seed["seed_json"])
+            last = structural.execute("SELECT * FROM policy_pairs ORDER BY bar DESC LIMIT 1").fetchone()
+            a, b = (json.loads(last[arm]) if last else _metrics(initial, initial, None) for arm in ("adaptive_json", "structural_json"))
+            bars, gaps = structural.execute("SELECT count(*), coalesce(sum(coverage_gaps),0) FROM policy_pairs").fetchone()
+            skipped = max(0, (last["bar"] - seed["last_bar"]) // 60 - bars) if last else 0
+            funding = {}
+            for engine in ENGINES:
+                count, same, missing, pending, done, delta = structural.execute(
+                    """SELECT count(*),count(*) FILTER(WHERE disposition='same_funding'),
+                              count(*) FILTER(WHERE disposition='execution_evidence_missing'),count(*) FILTER(WHERE disposition='pending_close'),
+                              count(*) FILTER(WHERE disposition='closed_changed_batches'),sum(net_delta)
+                       FROM policy_episodes WHERE engine_id=?""",
+                    (engine,),
+                ).fetchone()
+                funding[engine] = {
+                    "reordered_batches": count,
+                    "funding_changed": pending + done,
+                    "same_funding": same,
+                    "pending_close": pending,
+                    "execution_evidence_missing": missing,
+                    "closed_changed_batches": done,
+                    "closed_batch_net_delta_usd": delta,
+                }
+            return {
+                "status": "FORWARD_PAPER_COMPARISON",
+                "inference": "DESCRIPTIVE_ONLY",
+                "seeded_at": seed["seeded_at"],
+                "seed_equity_usd": initial["equity"],
+                "paired_bars": bars,
+                "last_paired_bar": last["bar"] if last else None,
+                "unobserved_minutes": skipped,
+                "execution_evidence_gaps": gaps,
+                "adaptive": a,
+                "structural": b,
+                "marked_net_delta_usd": a["net_change_usd"] - b["net_change_usd"],
+                "by_engine": {engine: funding[engine] | {"marked_net_delta_usd": a["engines"][engine]["net_change_usd"] - b["engines"][engine]["net_change_usd"]} for engine in ENGINES},
+            }
+    except sqlite3.Error:
+        log.exception("PAPER_COMPARISON_READ_FAILED")
+        return {"status": "COMPARISON_STATE_UNAVAILABLE"}

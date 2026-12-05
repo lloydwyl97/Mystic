@@ -1550,6 +1550,20 @@ function updateVerifiedPaper(data, stale) {
     const positions = (data.positions || []).map(p =>
         `${p.engine_id} ${p.symbol}: ${p.quantity} @ ${money(p.entry_price)}${p.dust ? " (dust)" : ""}`);
     setCardText("verified-paper-positions", positions.join(" · ") || "None");
+    const comparison = data.policy_comparison;
+    const active = comparison?.status === "FORWARD_PAPER_COMPARISON";
+    setCardText("paper-comparison-evidence", active
+        ? `${comparison.paired_bars} paired bars · ${comparison.execution_evidence_gaps} execution gaps · ${comparison.unobserved_minutes} unobserved min`
+        : "Comparison not ready");
+    setCardText("paper-comparison-total", active && comparison.paired_bars
+        ? `${money(comparison.marked_net_delta_usd)} marked difference · drawdown ${money(comparison.adaptive.max_drawdown_usd)} adaptive / ${money(comparison.structural.max_drawdown_usd)} fixed`
+        : "--");
+    for (const [engine, label] of [["DAY_V2", "day"], ["SCALP_V2", "scalp"]]) {
+        const stats = comparison?.by_engine?.[engine];
+        setCardText(`paper-comparison-${label}`, active && stats && comparison.paired_bars
+            ? `${money(stats.marked_net_delta_usd)} marked difference · ${stats.closed_changed_batches} complete · ${stats.pending_close} pending`
+            : "--");
+    }
 }
 
 function refreshCommandCenter() {

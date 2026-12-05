@@ -1,0 +1,107 @@
+import asyncio
+import time
+from types import SimpleNamespace
+
+import pytest
+
+from backend.services import verified_paper_execution as paper
+from backend.services.paper_policy_comparison import SharedMarketInputs, comparison_status
+from backend.services.verified_alpha_signals import DAY_VERIFIED_LEAD_LAG_SETUP, SCALP_VERIFIED_LEAD_LAG_SETUP
+
+
+@pytest.mark.asyncio
+async def test_market_inputs_share_only_overlapping_requests():
+    reads = 0
+    ready = asyncio.Event()
+    shared = SharedMarketInputs()
+
+    async def venue(symbol, *, priority):
+        nonlocal reads
+        reads += 1
+        await ready.wait()
+        return symbol, priority, reads
+
+    first = asyncio.create_task(shared.get(venue, "BTCUSDT", priority="entry"))
+    second = asyncio.create_task(shared.get(venue, "BTCUSDT", priority="entry"))
+    await asyncio.sleep(0)
+    ready.set()
+    assert await first == await second == ("BTCUSDT", "entry", 1)
+    assert await shared.get(venue, "BTCUSDT", priority="entry") == ("BTCUSDT", "entry", 2)
+
+
+@pytest.mark.asyncio
+async def test_forward_comparison_preserves_state_and_only_resolves_quantity_matched_batches(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper, "enabled", lambda: True)
+    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    market = tmp_path / "market.db"
+    market.touch()
+    bar = int(time.time()) // 60 * 60 - 60
+    runner = paper.VerifiedPaper(market, cash=960, latency={"BUY": 0.1, "SELL": 0.1}, compare=True)
+    with paper._connect(runner.path) as db, db:
+        db.execute("UPDATE paper_account SET started=?,last_bar=?,cash=910,high=970", (bar - 120, bar - 60))
+        db.execute(
+            "INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (paper.DAY, "BTCUSDT", "PAPER_BTC_15M_IMPULSE", "carried", bar - 70, 0.5, 100, 0, 100, 100, 0, None),
+        )
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=1)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 100.0, 0.01
+
+    def signal(engine, symbol, at):
+        setup = DAY_VERIFIED_LEAD_LAG_SETUP if engine == paper.DAY else SCALP_VERIFIED_LEAD_LAG_SETUP
+        return SimpleNamespace(symbol=symbol, setup=setup, opportunity_id=f"{engine}-{symbol}-{at}", atr_15m=1, bar_close_ts=at + 60)
+
+    async def inputs(at):
+        # Both sleeves see identical inputs. DAY has one pre-existing position
+        # and competes for its last slot. SCALP does not need to displace a lot.
+        if at == bar:
+            return False, {engine: [signal(engine, "ETHUSDT", at), signal(engine, "SOLUSDT", at)] for engine in (paper.DAY, paper.SCALP)}
+        return False, {paper.DAY: [signal(paper.DAY, "XRPUSDT", at)]}
+
+    async def fills(self, symbol, side, qty, _reference, _filters, **_kwargs):
+        stamp = time.time()
+        assert qty > 0
+        if symbol == "XRPUSDT":
+            return None, "NO_FRESH_ARRIVAL_BOOK"
+        px = 100 if side == "BUY" else 102 if symbol == "SOLUSDT" else 99
+        return (0.5 if side == "BUY" else qty, px, 0.01, stamp, stamp), ""
+
+    monkeypatch.setattr(paper.VerifiedPaper, "_entry_inputs", lambda _self, at: inputs(at))
+    monkeypatch.setattr(paper.VerifiedPaper, "_try_fill", fills)
+    monkeypatch.setattr(paper, "_paper_priority", lambda _db, signals, _stamp: ("ADAPTIVE_PAPER_PRIORITY", list(reversed(signals)), {}))
+    runner.filters.get_symbol_filters = get_filters
+    await runner.entries(bar, ask, cfg)
+    baseline = runner.comparison.baseline
+    assert baseline.path != runner.path != market
+    first = comparison_status(runner.path)
+    assert first["paired_bars"] == 1
+    assert first["execution_evidence_gaps"] == 0
+    assert first["by_engine"][paper.DAY]["funding_changed"] == first["by_engine"][paper.DAY]["pending_close"] == 1
+    assert first["by_engine"][paper.DAY]["closed_batch_net_delta_usd"] is None
+    assert first["by_engine"][paper.SCALP]["same_funding"] == 1
+
+    restart = paper.VerifiedPaper(market, cash=1, latency=runner.latency, compare=True)
+    restart.filters.get_symbol_filters = get_filters
+    await restart.entries(bar, ask, cfg)
+    restored = await restart._comparison_runner()
+    assert comparison_status(restart.path) == first
+    for arm in (restart, restored.baseline):
+        with paper._connect(arm.path) as db:
+            p = next(p for p in arm._positions(db) if p["engine_id"] == paper.DAY and p["opportunity"] != "carried")
+        # Leave the inherited BTC alone. Both changed lots reach their real
+        # exit evaluator with the same horizon and then reconcile in full.
+        await arm._exit(p, 100, 100, p["opened"] + 3601)
+    await restart.entries(bar + 60, ask, cfg)
+    report = comparison_status(restart.path)
+    assert report["paired_bars"] == 2
+    assert report["execution_evidence_gaps"] == 2
+    assert report["by_engine"][paper.DAY]["closed_changed_batches"] == 1
+    assert report["by_engine"][paper.DAY]["closed_batch_net_delta_usd"] == pytest.approx(1.50)
+    assert report["marked_net_delta_usd"] == pytest.approx(1.50)
+    assert report["structural"]["engines"][paper.DAY]["max_drawdown_usd"] > 0
+    assert market.read_bytes() == b""

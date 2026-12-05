@@ -2421,7 +2421,7 @@ class PortfolioEngineIntegration:
         if not enabled() or getattr(self.engine, "_live_execution_enabled", False):
             return None
         if getattr(self, "_verified_paper", None) is None:
-            self._verified_paper = VerifiedPaper(self.engine.db_path)
+            self._verified_paper = VerifiedPaper(self.engine.db_path, compare=True)
         return self._verified_paper
 
     async def _verified_alpha_bar_loop(self) -> None:

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import logging
 import math
 import os
 import sqlite3
@@ -43,6 +44,7 @@ from backend.services.verified_alpha_signals import (
 
 DAY = "DAY_V2"
 SCALP = "SCALP_V2"
+logger = logging.getLogger(__name__)
 _DEFAULT_LEARNING_DB = "/home/mystic/mystic_research/prediction_ledger.adaptive.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_account(id INTEGER PRIMARY KEY CHECK(id=1), principal REAL, cash REAL, high REAL, started REAL, heartbeat REAL, last_bar INTEGER);
@@ -219,10 +221,10 @@ def _paper_priority(path, signals, decision):
 
 
 class VerifiedPaper:
-    def __init__(self, market_path, *, cash=None, latency=None):
+    def __init__(self, market_path, *, cash=None, latency=None, compare=False, _baseline_path=None):
         self.market = Path(market_path).resolve()
-        self.path = ledger_path(self.market)
-        if self.path.is_symlink() or (self.path.exists() and self.path.samefile(self.market)):
+        self.path = _baseline_path or ledger_path(self.market)
+        if self.path.is_symlink() or (self.path.exists() and self.market.exists() and self.path.samefile(self.market)):
             raise ValueError("paper ledger must not alias market/live data")
         seed = float(cash if cash is not None else os.environ.get("MYSTIC_PAPER_START_CASH", os.environ.get("PAPER_TRADING_INITIAL_BALANCE", "10000")))
         if not math.isfinite(seed) or seed <= 0:
@@ -233,9 +235,31 @@ class VerifiedPaper:
         self.lock = asyncio.Lock()
         self.used = {}
         self.last_exit_check = {}
+        self.comparison = None
+        self.compare = compare
+        self.structural = _baseline_path is not None
+        self._shared_inputs = None
         with _connect(self.path) as db, db:
             db.executescript(SCHEMA)
             db.execute("INSERT OR IGNORE INTO paper_account VALUES (1,?,?,?,?,NULL,NULL)", (seed, seed, seed, time.time()))
+
+    async def _market_input(self, fn, *args, **kwargs):
+        if self._shared_inputs is not None:
+            return await self._shared_inputs.get(fn, *args, **kwargs)
+        return await fn(*args, **kwargs)
+
+    async def _shared_book(self, symbol, *, priority):
+        return await self._market_input(_fetch_order_book, symbol, priority=priority)
+
+    async def _comparison_runner(self):
+        if self.compare and self.comparison is None:
+            try:
+                from backend.services.paper_policy_comparison import PaperPolicyComparison
+
+                self.comparison = await asyncio.to_thread(PaperPolicyComparison, self)
+            except Exception:
+                logger.exception("PAPER_COMPARISON_INIT_FAILED")
+        return self.comparison
 
     @staticmethod
     def _positions(db):
@@ -324,6 +348,7 @@ class VerifiedPaper:
             live_capable=True,
             mandatory_exit=not buy,
             allow_chunk=not buy,
+            **({"fetch_book": self._shared_book} if self._shared_inputs is not None else {}),
         )
         if not pre.passed or pre.book_age_sec is None:
             return None, pre.reject_reason or "NO_VERIFIED_PREFLIGHT"
@@ -340,7 +365,7 @@ class VerifiedPaper:
             return None, "NO_OBSERVED_VENUE_LATENCY"
         submitted = time.time()
         await asyncio.sleep(self.latency[side])
-        book = await _fetch_order_book(symbol, priority="entry" if buy else "exit")
+        book = await self._shared_book(symbol, priority="entry" if buy else "exit")
         if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
             return None, "NO_FRESH_ARRIVAL_BOOK"
         identity = book.last_update_id
@@ -372,19 +397,21 @@ class VerifiedPaper:
 
     async def entries(self, bar, resolve_ask, cfg):
         async with self.lock:
-            await self._entries(bar, resolve_ask, cfg)
+            if not enabled() or not self._bar_due(bar):
+                return
+            comparison = await self._comparison_runner()
+            if comparison is None:
+                await self._entries(bar, resolve_ask, cfg)
+                return
+            blocked, candidates = await self._entry_inputs(bar)
+            await comparison.entries(bar, resolve_ask, cfg, blocked, candidates)
 
-    async def _entries(self, bar, resolve_ask, cfg):
-        if not enabled():
-            return
+    async def _entry_inputs(self, bar):
         from backend.services.day_v2.config import DAY_V2_ENABLED
 
-        with _connect(self.path) as db:
-            acct = db.execute("SELECT started,last_bar FROM paper_account").fetchone()
-        if (acct["last_bar"] is not None and bar <= acct["last_bar"]) or bar + 60 <= acct["started"]:
-            return
         blocked = await asyncio.to_thread(_operator_blocks, self.market)
         btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar)
+        candidates = {}
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
@@ -392,7 +419,21 @@ class VerifiedPaper:
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
             if engine in btc:
                 signals.append(btc[engine])
-            if len(signals) > 1:
+            candidates[engine] = signals
+        return blocked, candidates
+
+    def _bar_due(self, bar):
+        with _connect(self.path) as db:
+            acct = db.execute("SELECT started,last_bar FROM paper_account").fetchone()
+        return (acct["last_bar"] is None or bar > acct["last_bar"]) and bar + 60 > acct["started"]
+
+    async def _entries(self, bar, resolve_ask, cfg, *, inputs=None):
+        if not enabled() or not self._bar_due(bar):
+            return
+        blocked, candidates = await self._entry_inputs(bar) if inputs is None else inputs
+        for engine, structural in candidates.items():
+            signals = structural
+            if len(signals) > 1 and not self.structural:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
                 await self._candidate(engine, sig, resolve_ask, cfg, blocked)
@@ -443,8 +484,8 @@ class VerifiedPaper:
             result = "PAPER_VERIFIED_COOLDOWN"
         fill = None
         if not result:
-            ask, age = await resolve_ask(sig.symbol)
-            filters = await self.filters.get_symbol_filters(sig.symbol)
+            ask, age = await self._market_input(resolve_ask, sig.symbol)
+            filters = await self._market_input(self.filters.get_symbol_filters, sig.symbol)
             if ask <= 0 or age is None or age > 30 or filters is None or filters.step_size <= 0:
                 result = "STALE_ASK_OR_MISSING_FILTERS"
             else:
@@ -508,7 +549,13 @@ class VerifiedPaper:
 
     async def exits(self, intervals):
         async with self.lock:
-            await self._exits(intervals)
+            if not enabled():
+                return
+            comparison = await self._comparison_runner()
+            if comparison is None:
+                await self._exits(intervals)
+            else:
+                await comparison.exits(intervals)
 
     async def _exits(self, intervals):
         if not enabled():
@@ -523,7 +570,7 @@ class VerifiedPaper:
                 continue
             symbol = p["symbol"]
             if symbol not in cache:
-                cache[symbol] = await _fetch_order_book(symbol, priority="exit")
+                cache[symbol] = await self._shared_book(symbol, priority="exit")
             book = cache[symbol]
             if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
                 continue
@@ -572,7 +619,7 @@ class VerifiedPaper:
         reason = p["exit_reason"] or ((outcome or {}).get("reason") if (outcome or {}).get("action") == "sell" else None)
         if not reason:
             return
-        filters = await self.filters.get_symbol_filters(symbol)
+        filters = await self._market_input(self.filters.get_symbol_filters, symbol)
         if filters is None or filters.step_size <= 0:
             return
         qty = _floor(p["quantity"], filters.step_size)
@@ -638,6 +685,8 @@ def status(market_path):
                 if priority_exists
                 else 0,
             }
+        from backend.services.paper_policy_comparison import comparison_status
+
         return {
             "enabled": enabled(),
             "mode": "paper",
@@ -650,4 +699,5 @@ def status(market_path):
             "last_bar": account["last_bar"],
             "engines": counts,
             "positions": [dict(p) for p in VerifiedPaper._positions(db)],
+            "policy_comparison": comparison_status(path),
         }
