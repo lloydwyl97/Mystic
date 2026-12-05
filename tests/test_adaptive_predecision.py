@@ -228,3 +228,62 @@ def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monke
         assert btc_model[pre.PAPER]["training_ids"] == ["btc-loss"]
         assert btc_model[pre.PAPER]["estimate"] < 0
         assert db.execute("SELECT count(*) FROM adaptive_forward_resolutions WHERE provenance=?", (pre.PAPER,)).fetchone()[0] == 4
+
+
+def test_separated_broker_outcome_learning_and_economic_cohort_isolation(tmp_path):
+    broker, ledger, state = tmp_path / "broker.db", tmp_path / "ledger.db", tmp_path / "state.db"
+    base_ts = 1796260200  # Dec 3 window
+    from datetime import datetime, timezone
+
+    def iso(ts: int) -> str:
+        return datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+
+    with closing(sqlite3.connect(broker)) as db, db:
+        db.executescript("""
+            CREATE TABLE feature_ohlcv(symbol,interval,ts,open,high,low,close,volume);
+            CREATE TABLE live_exchange_fills(
+                mystic_trade_id,symbol,decision_id,intent_id,exchange_order_id,
+                client_order_id,side,executed_qty REAL,event_ts_submitted,
+                event_ts_exchange,event_ts_recorded
+            );
+            CREATE TABLE strategy_order_intents(trade_id,side,client_order_id,engine_id,setup);
+            CREATE TABLE paper_trades(trade_id,side,mode,engine_id,entry_bar_timestamp,quantity REAL);
+            CREATE TABLE trade_learning_outcomes(
+                event_key,engine_id,setup,written_at_utc,exit_timestamp,
+                net_profit_usd REAL,quantity REAL,entry_price REAL,
+                dust_remaining_qty REAL,mode,manual_sell_flag,realized_profit_unknown,symbol
+            );
+        """)
+        for sym, px0 in (("BTC-USDT", 90000.0), ("ETH-USDT", 3000.0), ("SOL-USDT", 180.0), ("XRP-USDT", 2.0)):
+            for i in range(115):
+                t = base_ts - (95 - i) * 60
+                px = px0 * (1.0 + 0.0002 * i)
+                db.execute("INSERT INTO feature_ohlcv VALUES (?,?,?, ?,?,?,?, ?)", (sym, "1m", iso(t), px, px * 1.001, px * 0.999, px, 10.0))
+            for h in range(32):
+                th = (base_ts // 3600) * 3600 - (32 - h) * 3600
+                px = px0 * (1.0 + 0.001 * h)
+                db.execute("INSERT INTO feature_ohlcv VALUES (?,?,?, ?,?,?,?, ?)", (sym, "1h", iso(th), px, px * 1.003, px * 0.997, px, 500.0))
+        # Broker trade with unlinked legacy UUID decision_id (no research_predictions row fabricated!)
+        db.execute("INSERT INTO live_exchange_fills VALUES ('dec3-buy-1','ETH/USDT','legacy-random-uuid',NULL,'ex-buy-1','cli-1','BUY',0.1,?,?,?)", (base_ts + 5, base_ts + 6, base_ts + 7))
+        db.execute("INSERT INTO strategy_order_intents VALUES ('dec3-buy-1','BUY','cli-1','DAY_V2','BTC_LEAD_LAG_CATCHUP')")
+        db.execute("INSERT INTO paper_trades VALUES ('dec3-buy-1','BUY','live','DAY_V2',?,0.1)", (base_ts - 60,))
+        db.execute("INSERT INTO live_exchange_fills VALUES ('dec3-buy-1','ETH/USDT','legacy-random-uuid',NULL,'ex-sell-1',NULL,'SELL',0.1,?,?,?)", (base_ts + 600, base_ts + 601, base_ts + 602))
+        db.execute("INSERT INTO trade_learning_outcomes VALUES ('live-close:ex-sell-1','DAY_V2','BTC_LEAD_LAG_CATCHUP',?,?,2.40,0.1,3000.0,0,'live',0,0,'ETH/USDT')", (base_ts + 605, base_ts + 603))
+
+    report = pre.issue_predecision(broker, ledger, state, clock=lambda: base_ts + 662)
+    # Separated contract: pre-decision forecast training stays 0 while broker outcome learning incorporates the trade!
+    assert report["training_counts"]["DAY"] == 0
+    assert report["broker_outcome_learning"]["total_incorporated"] == 1
+    assert report["broker_outcome_learning"]["by_strategy"]["DAY"]["completed_outcomes"] == 1
+    assert report["broker_outcome_learning"]["by_strategy"]["DAY"]["with_mtf_context"] == 1
+    assert not ledger.exists()  # Zero fabricated historical predictions!
+
+    # Restart persistence check
+    report2 = pre.issue_predecision(broker, ledger, state, clock=lambda: base_ts + 722)
+    assert report2["broker_outcome_learning"]["total_incorporated"] == 1
+    with closing(sqlite3.connect(state)) as db:
+        cohorts = {r[0] for r in db.execute("SELECT DISTINCT cohort FROM economic_context_evaluations")}
+        assert cohorts == {"broker", "paper", "counterfactual"}
+        row = json.loads(db.execute("SELECT model_json FROM adaptive_predecision WHERE strategy='DAY' AND symbol='ETH' ORDER BY decision_at DESC LIMIT 1").fetchone()[0])
+        assert row["BROKER_OUTCOME_LEARNING"]["training_ids"] == ["dec3-buy-1"]
+        assert "mtf_context" in row

@@ -17,6 +17,7 @@ import numpy as np
 from backend.research.incremental_posterior import MODEL, Posterior
 from backend.research.prospective_collector import SETUP_TO_STRATEGY, STRATEGY_FIXED_FORECAST, _parse_epoch
 from backend.research.prospective_ledger import FROZEN_SPEC, assert_research_path
+from backend.services.paper_learning_contract import venue_step_size
 
 ENGINE = {"DAY": "DAY_V2", "SCALP_LAG": "SCALP_V2", "SCALP_CAP": "SCALP_V2"}
 SYMBOLS = {"BTC", "ETH", "SOL", "XRP"}
@@ -162,9 +163,16 @@ def _broker_records(conn: sqlite3.Connection) -> tuple[list[dict], dict[str, Out
         else {}
     )
     conversions = _venue_conversions(conn) if "external_balance_events" in tables else {}
+    active_open_ids: set[str] = set()
     if "portfolio_engine_positions" in tables:
-        for r in conn.execute("SELECT trade_id, quantity, dust_detected_at, last_updated FROM portfolio_engine_positions WHERE status='DUST_PENDING'"):
-            archived_dust.setdefault(r["trade_id"], (r["quantity"], _parse_epoch(r["dust_detected_at"] or r["last_updated"])))
+        pos_cols = {r[1] for r in conn.execute("PRAGMA table_info(portfolio_engine_positions)")}
+        if {"trade_id", "quantity", "dust_detected_at", "last_updated"} <= pos_cols:
+            for r in conn.execute("SELECT trade_id, quantity, dust_detected_at, last_updated FROM portfolio_engine_positions WHERE status='DUST_PENDING'"):
+                archived_dust.setdefault(r["trade_id"], (r["quantity"], _parse_epoch(r["dust_detected_at"] or r["last_updated"])))
+        if {"trade_id", "status", "quantity"} <= pos_cols:
+            active_open_ids = {
+                str(r["trade_id"]) for r in conn.execute("SELECT trade_id FROM portfolio_engine_positions WHERE COALESCE(status,'ACTIVE')<>'DUST_PENDING' AND COALESCE(quantity,0)>0") if r["trade_id"]
+            }
     buys = [
         dict(row)
         for row in conn.execute("""
@@ -227,11 +235,19 @@ def _broker_records(conn: sqlite3.Connection) -> tuple[list[dict], dict[str, Out
             dust, dust_ready = archived_dust.get(buy["buy_id"], (0, 0.0))
             if not dust_ready:
                 conversion = conversions.get((buy["buy_id"], buy["engine_id"], _symbol(buy["symbol"])))
-                if not conversion:
-                    continue
-                dust, event_time, dust_ready, conversion_ref = conversion
-                if event_time < max(_parse_epoch(r["event_ts_exchange"]) for r in own):
-                    continue
+                if conversion:
+                    dust, event_time, dust_ready, conversion_ref = conversion
+                    if event_time < max(_parse_epoch(r["event_ts_exchange"]) for r in own):
+                        continue
+                else:
+                    rem_sub = float(buy["booked_quantity"]) - float(sold)
+                    step_sz = venue_step_size(buy["symbol"])
+                    if step_sz > 0.0 and 0.0 < rem_sub <= step_sz * 1.000001 and buy["buy_id"] not in active_open_ids:
+                        dust = rem_sub
+                        dust_ready = max(_parse_epoch(r["event_ts_exchange"]) for r in own)
+                        conversion_ref = "VENUE_SUB_STEP_FEE_RESIDUAL"
+                    else:
+                        continue
         if not np.isclose(sold + dust, buy["booked_quantity"], rtol=1e-8, atol=1e-12):
             continue
         submit, filled = (_parse_epoch(buy[k]) for k in ("event_ts_submitted", "event_ts_exchange"))
@@ -273,6 +289,13 @@ def _attribute(row: dict, buys: list[dict], events: tuple[dict, ...] = ()) -> se
         # IDs require a corroborating order identity (the submission is not the signal bar).
         exact_bar = _parse_epoch(buy["entry_bar_timestamp"]) == decision - 60
         decision_matches = bool(decision_id and decision_id == buy["decision_id"])
+        canonical_id_match = bool(
+            decision_matches
+            and row.get("prediction_id")
+            and decision_id == row.get("prediction_id")
+            and len(str(decision_id)) == 32
+            and (sub or _parse_epoch(buy["event_ts_exchange"])) <= decision + 60
+        )
         # A conflicting explicit order cannot be overridden by a weaker match.
         has_order = any(a for a, _ in explicit)
         staged_order = False
@@ -299,7 +322,7 @@ def _attribute(row: dict, buys: list[dict], events: tuple[dict, ...] = ()) -> se
         if (
             (exact_order and all(not a or not b or a == b for a, b in explicit))
             or durable_day_lot
-            or (not has_order and (staged_order or (exact_bar and (decision_matches or row["strategy"] == "DAY"))))
+            or (not has_order and (staged_order or canonical_id_match or (exact_bar and (decision_matches or row["strategy"] == "DAY"))))
         ):
             matches.add(buy["buy_id"])
     return matches

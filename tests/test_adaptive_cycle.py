@@ -217,3 +217,40 @@ def test_legacy_day_client_alias_requires_independent_consumed_lot():
     assert not _attribute(row, [buy], (event | {"mystic_trade_id": "other"},))
     assert not _attribute(row | {"decision_time_utc": decision - 60}, [buy], (event,))
     assert not _attribute(row | {"client_order_id": "b" * 32 + "-bogus"}, [buy])
+
+
+def test_sub_step_venue_fee_dust_completes_broker_lot_and_canonical_id_attributes():
+    from backend.services.paper_learning_contract import canonical_prediction_id
+
+    decision = 1796001800
+    pred_id = canonical_prediction_id("SCALP_LAG", "XRPUSDT", decision)
+    with closing(sqlite3.connect(":memory:")) as broker:
+        broker.row_factory = sqlite3.Row
+        broker.executescript(TRADING + "CREATE TABLE portfolio_engine_positions(trade_id, status, quantity REAL);")
+        broker.execute(
+            "INSERT INTO live_exchange_fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("xrp-lot", "XRP/USDT", pred_id, None, "buy-ord-1", "cid-1", "BUY", 100.04326, decision + 2, decision + 3, decision + 4),
+        )
+        broker.execute("INSERT INTO strategy_order_intents VALUES ('xrp-lot','BUY','cid-1','SCALP_V2','BTC_LEAD_LAG_SCALP')")
+        broker.execute("INSERT INTO paper_trades VALUES ('xrp-lot','BUY','live','SCALP_V2',?,100.04326)", (decision - 60,))
+        broker.execute(
+            "INSERT INTO live_exchange_fills VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+            ("xrp-lot", "XRP/USDT", pred_id, None, "sell-ord-1", None, "SELL", 100.0, decision + 120, decision + 121, decision + 122),
+        )
+        broker.execute(
+            "INSERT INTO trade_learning_outcomes VALUES ('live-close:sell-ord-1','SCALP_V2','BTC_LEAD_LAG_SCALP',?,?,1.25,100.0,2.0,0,'live',0,0,'XRP/USDT')",
+            (decision + 125, decision + 123),
+        )
+        buys, outcomes = _broker_records(broker)
+        assert "xrp-lot" in outcomes
+        assert outcomes["xrp-lot"].residual_conversion_ref == "VENUE_SUB_STEP_FEE_RESIDUAL"
+        row = {
+            "prediction_id": pred_id,
+            "strategy": "SCALP_LAG",
+            "symbol": "XRP",
+            "decision_time_utc": decision,
+            "original_decision_id": pred_id,
+            "exchange_order_id": None,
+            "client_order_id": None,
+        }
+        assert _attribute(row, buys) == {"xrp-lot"}
