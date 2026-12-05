@@ -158,6 +158,8 @@ def test_forward_forecasts_resolve_and_learn_separately_after_restart(tmp_path, 
 
 
 def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monkeypatch):
+    from backend.services.verified_alpha_signals import DAY_PAPER_BTC_SETUP
+
     paths = _market(tmp_path)
     _, _, state = paths
     paper = tmp_path / "verified_paper_execution.db"
@@ -169,14 +171,14 @@ def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monke
     """
     setup = "BTC_LEAD_LAG_CATCHUP"
 
-    def buy(db, opportunity, symbol, at):
-        db.execute("INSERT INTO paper_decisions VALUES (?,'DAY_V2',?,?,?,?, 'PAPER_FILLED')", (opportunity, symbol, setup, at, at + 1))
-        db.execute("INSERT INTO paper_trades VALUES (NULL,'BUY',1,100,.02,?,?,NULL,'DAY_V2',?,?, 'paper',?)", (at + 2, at + 3, symbol, setup, opportunity))
+    def buy(db, opportunity, symbol, at, strategy_setup=setup):
+        db.execute("INSERT INTO paper_decisions VALUES (?,'DAY_V2',?,?,?,?, 'PAPER_FILLED')", (opportunity, symbol, strategy_setup, at, at + 1))
+        db.execute("INSERT INTO paper_trades VALUES (NULL,'BUY',1,100,.02,?,?,NULL,'DAY_V2',?,?, 'paper',?)", (at + 2, at + 3, symbol, strategy_setup, opportunity))
 
-    def sell(db, opportunity, symbol, at, quantity):
+    def sell(db, opportunity, symbol, at, quantity, strategy_setup=setup, price=102):
         db.execute(
-            "INSERT INTO paper_trades VALUES (NULL,'SELL',?,102,?,?,?,?, 'DAY_V2',?,?, 'paper',?)",
-            (quantity, 0.02 * quantity, at + 4, at + 5, 1.96 * quantity, symbol, setup, opportunity),
+            "INSERT INTO paper_trades VALUES (NULL,'SELL',?,?,?,?,?,?,'DAY_V2',?,?, 'paper',?)",
+            (quantity, price, 0.02 * quantity, at + 4, at + 5, (price - 100 - 0.04) * quantity, symbol, strategy_setup, opportunity),
         )
 
     _patch_bars(monkeypatch, decision - 120)
@@ -194,12 +196,14 @@ def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monke
 
     _patch_bars(monkeypatch, decision - 60)
     update = pre.issue_predecision(*paths, clock=lambda: decision + 10)
-    assert update["paper_training_counts"] == {"DAY": 1, "SCALP_CAP": 0, "SCALP_LAG": 0}
+    assert update["paper_training_counts"] == {"DAY": 1, "SCALP_CAP": 0, "SCALP_LAG": 0, "DAY_BTC_IMPULSE": 0, "SCALP_BTC_CAP": 0}
     assert update["training_counts"] == {"DAY": 0, "SCALP_CAP": 0, "SCALP_LAG": 0}
     assert update["paper_forward_comparison"]["DAY"]["awaiting_full_close"] == 1
     assert update["paper_forward_comparison"]["DAY"]["no_causal_forecast"] == 1
     assert update["paper_forward_comparison"]["DAY"]["resolved_learned_forecasts"] == 0
     with closing(sqlite3.connect(paper)) as db, db:
+        buy(db, "btc-loss", "BTCUSDT", decision + 60, DAY_PAPER_BTC_SETUP)
+        sell(db, "btc-loss", "BTCUSDT", decision + 60, 1, DAY_PAPER_BTC_SETUP, price=99)
         buy(db, "eth-next", "ETHUSDT", decision + 60)
         sell(db, "eth-next", "ETHUSDT", decision + 60, 1)
         sell(db, "sol-residual", "SOLUSDT", decision + 60, 0.5)
@@ -208,6 +212,9 @@ def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monke
     _patch_bars(monkeypatch, decision)
     repeat = pre.issue_predecision(*paths, clock=lambda: decision + 66)
     assert repeat["paper_training_counts"]["DAY"] == 3
+    assert repeat["paper_training_counts"]["DAY_BTC_IMPULSE"] == 1
+    assert repeat["paper_training_counts"]["SCALP_BTC_CAP"] == 0
+    assert repeat["paper_forward_comparison"]["DAY_BTC_IMPULSE"]["matched_paper_book_net_usd"] < 0
     assert repeat["paper_forward_comparison"]["DAY"]["resolved_learned_forecasts"] == 1
     assert repeat["paper_forward_comparison"]["DAY"]["adaptive_mae_bps"] is not None
     assert repeat["paper_incremental_profitability"] is None
@@ -217,4 +224,7 @@ def test_paper_exec_trains_only_sealed_and_fully_reconciled_lots(tmp_path, monke
         assert [m[pre.PAPER]["n"] for m in models] == [0, 1, 3]
         assert models[1][pre.PAPER]["training_ids"] == ["eth-first"]
         assert all(m["n"] == 0 for m in models)
-        assert db.execute("SELECT count(*) FROM adaptive_forward_resolutions WHERE provenance=?", (pre.PAPER,)).fetchone()[0] == 3
+        btc_model = json.loads(db.execute("SELECT model_json FROM adaptive_predecision WHERE strategy='DAY_BTC_IMPULSE' ORDER BY decision_at DESC LIMIT 1").fetchone()[0])
+        assert btc_model[pre.PAPER]["training_ids"] == ["btc-loss"]
+        assert btc_model[pre.PAPER]["estimate"] < 0
+        assert db.execute("SELECT count(*) FROM adaptive_forward_resolutions WHERE provenance=?", (pre.PAPER,)).fetchone()[0] == 4

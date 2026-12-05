@@ -17,22 +17,19 @@ import numpy as np
 from backend.research.adaptive_cycle import BASE, ENGINE, SYMBOLS, VERSION, _digest, _learner, _read_only, _symbol, _vector
 from backend.research.prospective_collector import DEFAULT_SPOOL_DIR, SETUP_TO_STRATEGY, STRATEGY_FIXED_FORECAST, _extract_feature_dict, _load_bars, _parse_epoch
 from backend.research.prospective_ledger import DEFAULT_PATH, MODEL_VERSION, assert_research_path
+from backend.services.paper_learning_contract import BTC_PAPER_ENGINES, FORECAST_SCHEMA, FORECAST_SPEC, PAPER_POSTERIOR, PAPER_SERIES
 
 LEGACY_SPEC = "next_closed_minute_ohlcv_v1"
-SPEC = "next_closed_minute_ohlcv_posterior_v2"
+SPEC = FORECAST_SPEC
 BROKER = "BROKER_EXECUTION"
 UNFUNDED = "UNFUNDED_COUNTERFACTUAL"
 SIMULATED = "EXECUTABLE_DEPTH_SIMULATION"
-PAPER = "VERIFIED_FORWARD_PAPER_EXECUTION"
-SCHEMA = """
-CREATE TABLE IF NOT EXISTS adaptive_predecision (
-    specification TEXT NOT NULL, strategy TEXT NOT NULL, symbol TEXT NOT NULL,
-    decision_at INTEGER NOT NULL, features_closed_at INTEGER NOT NULL,
-    calculated_at REAL NOT NULL, observed_committed_at REAL,
-    features_json TEXT NOT NULL, estimate REAL, model_json TEXT,
-    training_ids_json TEXT NOT NULL, model_digest TEXT,
-    PRIMARY KEY (specification, strategy, symbol, decision_at)
-);
+PAPER = PAPER_POSTERIOR
+PAPER_ENGINES = ENGINE | BTC_PAPER_ENGINES
+PAPER_FIXED_FORECAST = STRATEGY_FIXED_FORECAST | dict.fromkeys(BTC_PAPER_ENGINES, 0.0)
+SCHEMA = (
+    FORECAST_SCHEMA
+    + """
 CREATE TABLE IF NOT EXISTS adaptive_forward_resolutions (
     specification TEXT NOT NULL, prediction_id TEXT NOT NULL, provenance TEXT NOT NULL,
     evidence_digest TEXT NOT NULL, observed_at REAL NOT NULL, result_json TEXT NOT NULL,
@@ -43,6 +40,7 @@ CREATE TABLE IF NOT EXISTS adaptive_forward_cycles (
     report_json TEXT NOT NULL, PRIMARY KEY (specification, decision_at)
 );
 """
+)
 
 
 def _check_path(trading, ledger, state) -> Path:
@@ -290,9 +288,9 @@ def _paper_evidence(store, paper, before):
             (before,),
         ):
             opportunity, engine, symbol, setup, decision, observed, inventory = row
-            strategy = SETUP_TO_STRATEGY.get(setup)
+            strategy = PAPER_SERIES.get(setup)
             symbol = _symbol(symbol)
-            if strategy is None or ENGINE[strategy] != engine or symbol not in SYMBOLS:
+            if strategy is None or PAPER_ENGINES[strategy] != engine or symbol not in SYMBOLS or (strategy in BTC_PAPER_ENGINES) != (symbol == "BTC"):
                 continue
             counts = review[strategy]
             counts["entries"] += 1
@@ -347,7 +345,7 @@ def _paper_evidence(store, paper, before):
                     "observed_net": net / basis,
                     "cost_basis": basis,
                     "adaptive_net": model["estimate"],
-                    "structural_net": STRATEGY_FIXED_FORECAST[strategy],
+                    "structural_net": PAPER_FIXED_FORECAST[strategy],
                     "prior_only": not model["training_ids"],
                 }
                 store.execute(
@@ -363,7 +361,7 @@ def _paper_evidence(store, paper, before):
             {
                 "resolved_paper_forecasts": len(matched),
                 "resolved_learned_forecasts": len(learned),
-                "matched_structural_book_net_usd": sum(r["net_usd"] for r in matched),
+                "matched_paper_book_net_usd": sum(r["net_usd"] for r in matched),
                 "adaptive_mae_bps": float(np.mean([abs(r["adaptive_net"] - r["observed_net"]) for r in learned]) * 1e4) if learned else None,
                 "structural_mae_bps": float(np.mean([abs(r["structural_net"] - r["observed_net"]) for r in learned]) * 1e4) if learned else None,
             }
@@ -469,20 +467,27 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
         with store:
             paper_training, paper_report = _paper_evidence(store, paper, started)
             resolved = _resolution_report(store, ledger, started, simulated_outcomes)
-            for strategy in ENGINE:
-                train = training[strategy]
-                proxy = proxies[strategy]
-                depth = depth_training[strategy]
+            cohorts = PAPER_ENGINES if paper.is_file() else ENGINE
+            for strategy in cohorts:
+                btc_trial = strategy in BTC_PAPER_ENGINES
+                if btc_trial and "BTC" not in features:
+                    continue
+                train = training.get(strategy, [])
+                proxy = proxies.get(strategy, [])
+                depth = depth_training.get(strategy, [])
                 paper_examples = paper_training[strategy]
                 ids = [t[0] for t in train]
                 proxy_ids = [t[0] for t in proxy]
                 digest = _digest([SPEC, strategy, train, proxy, depth, paper_examples])
-                broker_learner, shadow_learner, depth_learner = (_learner(strategy) for _ in range(3))
-                paper_learner = _learner(strategy)
+                # BTC starts with the existing neutral 0% prior; neither
+                # altcoin labels nor the verified SCALP forecast transfer.
+                prior = "DAY" if btc_trial else strategy
+                broker_learner, shadow_learner, depth_learner = (_learner(prior) for _ in range(3))
+                paper_learner = _learner(prior)
                 for learner, examples in ((broker_learner, train), (shadow_learner, proxy), (depth_learner, depth), (paper_learner, paper_examples)):
                     for _, x, net in examples:
                         learner.update(x, net)
-                for symbol, x in features.items():
+                for symbol, x in ({"BTC": features["BTC"]} if btc_trial else features).items():
                     estimate, model = broker_learner.predict(x)
                     shadow, shadow_model = shadow_learner.predict(x)
                     simulated, depth_model = depth_learner.predict(x)
@@ -527,7 +532,7 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
             "training_counts": {strategy: len(training[strategy]) for strategy in ENGINE},
             "unfunded_training_counts": {strategy: len(proxies[strategy]) for strategy in ENGINE},
             "depth_simulation_training_counts": {strategy: len(depth_training[strategy]) for strategy in ENGINE},
-            "paper_training_counts": {strategy: len(paper_training[strategy]) for strategy in ENGINE},
+            "paper_training_counts": {strategy: len(paper_training[strategy]) for strategy in cohorts},
             "paper_forward_comparison": paper_report,
             "paper_incremental_profitability": None,
             "unfunded_audit": dict(proxy_counts),
