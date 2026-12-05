@@ -507,6 +507,87 @@ def test_learned_adjustment_bounded_after_sufficient_samples() -> None:
     print(f"  TEST 16 PASS: learned_adjustment={adj:.6f} within ±0.02, status={stats.confidence_status}, samples={stats.sample_count}")
 
 
+def test_integrated_mtf_states_and_mode_separated_normalized_learner() -> None:
+    """Verify multi-timeframe state distinctions and symbol/mode learner separation."""
+    import asyncio
+
+    from backend.services.market_role_intelligence import (
+        classify_integrated_market_intelligence,
+        compute_market_role_context,
+    )
+
+    record_outcome, get_stats, _, _ = _get_learner()
+    db_path = _make_temp_db()
+
+    # 1. Countertrend rebound beneath persistent broad selling pressure vs genuine recovery
+    bear_1h = [[i * 3600_000, 100 - i * 0.4, 100.3 - i * 0.4, 99.6 - i * 0.4, 100 - i * 0.4, 100.0] for i in range(40)]
+    bear_1h[-1][4] = bear_1h[-2][4] * 1.007  # short 1h bounce while still deep below 4h/72h high
+    rebound = classify_integrated_market_intelligence(
+        is_btc=False,
+        sym_rows_1h=bear_1h,
+        btc_rows_1h=bear_1h,
+        rs_short_1h=-0.01,
+        rs_medium_4h=-0.015,
+        volume_accel=1.0,
+        universe_breadth_4h=0.0,
+        broad_24h_change_pct=-0.09,
+    )
+    assert rebound["mtf_state"] == "countertrend_rebound"
+    assert rebound["relative_state"] == "relative_weakness"
+    assert rebound["broad_selling_pressure"] >= 0.50
+
+    # 2. Capitulation climax
+    cap_1h = [[i * 3600_000, 100.0, 100.2, 99.8, 100.0, 100.0] for i in range(30)]
+    cap_1h[-1] = [30 * 3600_000, 100.0, 100.1, 95.5, 96.2, 350.0]
+    cap = classify_integrated_market_intelligence(
+        is_btc=False,
+        sym_rows_1h=cap_1h,
+        btc_rows_1h=cap_1h,
+        rs_short_1h=0.01,
+        rs_medium_4h=0.01,
+        volume_accel=2.4,
+        universe_breadth_4h=0.25,
+        broad_24h_change_pct=-0.06,
+    )
+    assert cap["mtf_state"] == "capitulation"
+    assert cap["relative_state"] == "relative_strength"
+
+    # 3. Sustained uptrend + trend continuation
+    up_1h = [[i * 3600_000, 100 + i * 0.5, 100.6 + i * 0.5, 99.9 + i * 0.5, 100.5 + i * 0.5, 120.0] for i in range(40)]
+    up_ctx = asyncio.run(
+        compute_market_role_context(
+            "SOL/USDT",
+            btc_rows_1h=up_1h,
+            sym_rows_1h=up_1h,
+            universe_breadth_4h=1.0,
+            broad_24h_change_pct=0.05,
+        )
+    )
+    assert up_ctx.mtf_state == "sustained_uptrend"
+    assert up_ctx.continuation_state in {"trend_continuation", "trend_exhaustion"}
+    assert -0.06 <= up_ctx.live_ranking_delta() <= 0.06
+
+    # 4. Slash symbol normalization ('SOL/USDT' -> 'SOLUSDT') and broker vs paper separation
+    snap = json.dumps(up_ctx.to_dict())
+    record_outcome(
+        db_path,
+        trade_id="live-1",
+        buy_trade_id="buy-1",
+        symbol="SOL/USDT",
+        strategy="day@day_v2_five_setup_runner_v1",
+        realized_pnl_pct=0.012,
+        hold_seconds=900,
+        exit_reason="TP",
+        mfe_pct=0.015,
+        mae_pct=0.002,
+        market_regime="trending_up",
+        context_snapshot_json=snap,
+        execution_mode="broker",
+    )
+    assert get_stats(db_path, "SOLUSDT", "day", execution_mode="broker").sample_count == 1
+    assert get_stats(db_path, "SOLUSDT", "day", execution_mode="paper").sample_count == 0
+
+
 # ---------------------------------------------------------------------------
 # Run directly
 # ---------------------------------------------------------------------------

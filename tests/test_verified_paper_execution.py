@@ -250,3 +250,79 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
     await paper.VerifiedPaper(runner.market, cash=200, latency={}).entries(bar, None, None)
     assert seen == [(paper.DAY, bar), (paper.SCALP, bar)]
     assert paper.status(runner.market)["last_bar"] == bar
+
+
+def test_floor_eliminates_multi_level_float_ulp_dust_without_rounding_up():
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=1.0)
+    # 64.1 + (114.2 - 64.1) in IEEE-754 binary float previously shaved 0.1 XRP
+    execution = paper._depth_fill([[2.10, 64.1], [2.09, 200.0]], 114.2, 2.08, filters, {}, buy=False)
+    assert execution is not None
+    assert execution[0] == pytest.approx(114.2, abs=1e-12)
+    # Genuine fractional steps must still strictly floor
+    assert paper._floor(1.599, 0.1) == pytest.approx(1.5, abs=1e-12)
+
+
+@pytest.mark.asyncio
+async def test_prospective_execution_chain_and_shadow_economic_authority(tmp_path, paper_mode, monkeypatch):
+    from backend.services.paper_learning_contract import canonical_prediction_id
+
+    learning = tmp_path / "learning.db"
+    monkeypatch.setenv("MYSTIC_PAPER_LEARNING_DB", str(learning))
+    decision = 1796000400
+    eth = SimpleNamespace(symbol="ETHUSDT", opportunity_id="opp-eth", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=decision)
+    sol = SimpleNamespace(symbol="SOLUSDT", opportunity_id="opp-sol", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=decision)
+
+    with closing(sqlite3.connect(learning)) as db, db:
+        db.executescript(FORECAST_SCHEMA)
+        for sym, est in (("ETH", -0.02), ("SOL", 0.03)):
+            pm = {"n": 2, "training_ids": ["a", "b"], "estimate": est, "predictive_sd": 0.04, "economic_authority": "SHADOW_ONLY"}
+            db.execute(
+                "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (paper.FORECAST_SPEC, "DAY", sym, decision, decision - 60, decision - 20, decision - 5, "[]", est, json.dumps({paper.PAPER_POSTERIOR: pm}), "[]", "dig-shadow"),
+            )
+    policy, ordered, audit = paper._paper_priority(learning, [eth, sol], decision)
+    assert policy == "ADAPTIVE_SHADOW_STRUCTURAL_FALLBACK"
+    assert ordered == [eth, sol]  # Unvalidated model must not override structural order
+    assert audit["opp-eth"]["prediction_id"] == canonical_prediction_id("DAY", "ETHUSDT", decision)
+
+    # Once economic authority is validated, adaptive ranking activates cleanly
+    with closing(sqlite3.connect(learning)) as db, db:
+        for sym, est in (("ETH", -0.02), ("SOL", 0.03)):
+            pm = {"n": 6, "training_ids": [str(i) for i in range(6)], "estimate": est, "predictive_sd": 0.03, "economic_authority": "VALIDATED_ACTIVE"}
+            db.execute("UPDATE adaptive_predecision SET model_json=? WHERE symbol=?", (json.dumps({paper.PAPER_POSTERIOR: pm}), sym))
+    policy2, ordered2, _ = paper._paper_priority(learning, [eth, sol], decision)
+    assert policy2 == "ADAPTIVE_PAPER_PRIORITY"
+    assert ordered2 == [sol, eth]
+
+    # Verify full prospective prediction -> decision -> order -> fill -> exit -> learning chain
+    market = tmp_path / "market.db"
+    market.touch()
+    runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0, "SELL": 0.0})
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+
+    async def _filters(_):
+        return filters
+
+    runner.filters.get_symbol_filters = _filters
+    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+
+    async def ask(_):
+        return 100.0, 0.01
+
+    async def fill_fn(symbol, side, qty, *_a, **_k):
+        ts = float(decision + (2 if side == "BUY" else 3700))
+        return (1.0, 100.0 if side == "BUY" else 101.0, 0.01, ts, ts), ""
+
+    monkeypatch.setattr(runner, "_try_fill", fill_fn)
+    await runner._candidate(paper.DAY, eth, ask, cfg, False)
+    with closing(sqlite3.connect(runner.path)) as db:
+        row = db.execute("SELECT prediction_id, decision_id, entry_order_id, entry_fill_id, chain_status, model_digest FROM paper_execution_chain WHERE opportunity='opp-eth'").fetchone()
+    expected_pid = canonical_prediction_id("DAY", "ETHUSDT", decision)
+    assert row == (expected_pid, expected_pid, f"paper-buy:{expected_pid}:1", 1, "ENTRY_FILLED", "dig-shadow")
+
+    pos = paper.status(market)["positions"][0]
+    await runner._exit(pos, 101.0, 100.0, decision + 3700)
+    with closing(sqlite3.connect(runner.path)) as db:
+        closed = db.execute("SELECT chain_status, exit_fill_ids_json, learning_id FROM paper_execution_chain WHERE opportunity='opp-eth'").fetchone()
+    assert closed == ("ROUND_TRIP_CLOSED", "[2]", f"paper-learn:{expected_pid}:opp-eth")

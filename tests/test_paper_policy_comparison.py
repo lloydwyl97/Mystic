@@ -105,3 +105,32 @@ async def test_forward_comparison_preserves_state_and_only_resolves_quantity_mat
     assert report["marked_net_delta_usd"] == pytest.approx(1.50)
     assert report["structural"]["engines"][paper.DAY]["max_drawdown_usd"] > 0
     assert market.read_bytes() == b""
+
+
+def test_resolved_net_reconciles_completed_sub_step_dust_lot_and_blocks_active_partial(tmp_path):
+    from backend.services.paper_policy_comparison import _resolved_net
+
+    db_path = tmp_path / "arm.db"
+    with paper._connect(db_path) as db, db:
+        db.executescript(paper.SCHEMA)
+        # 114.2 XRP bought at $2.00 + $0.04 fee; 114.1 XRP sold at $2.10 - $0.04 fee, 0.1 XRP unmarketable dust=1
+        buy_fee = 0.04568
+        sell_fee = 0.047922
+        entry_fee_pro_rata = buy_fee * (114.1 / 114.2)
+        pnl = 114.1 * (2.10 - 2.00) - sell_fee - entry_fee_pro_rata
+        db.execute(
+            "INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,opportunity,pnl) VALUES ('SCALP_V2','XRPUSDT','BTC_LEAD_LAG_SCALP','BUY',114.2,2.0,?,'xrp-dust',NULL)",
+            (buy_fee,),
+        )
+        db.execute(
+            "INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,opportunity,pnl) VALUES ('SCALP_V2','XRPUSDT','BTC_LEAD_LAG_SCALP','SELL',114.1,2.1,?,'xrp-dust',?)",
+            (sell_fee, pnl),
+        )
+        db.execute(
+            "INSERT INTO paper_positions VALUES ('SCALP_V2','XRPUSDT','BTC_LEAD_LAG_SCALP','xrp-dust',1.0,0.1,2.0,?,2.1,2.0,1,'VERIFIED_MAX_HOLD_30M')",
+            (buy_fee - entry_fee_pro_rata,),
+        )
+        assert _resolved_net(db, {"xrp-dust": 114.2}) == pytest.approx(pnl, abs=1e-7)
+        # Active partial (dust=0) must remain unresolved (None)
+        db.execute("UPDATE paper_positions SET dust=0 WHERE opportunity='xrp-dust'")
+        assert _resolved_net(db, {"xrp-dust": 114.2}) is None

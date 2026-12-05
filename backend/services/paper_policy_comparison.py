@@ -156,10 +156,17 @@ def _bought(db, decisions):
 
 
 def _resolved_net(db, funded):
+    from backend.services.paper_learning_contract import venue_step_size
+
     total = 0.0
+    pos_cols = {r[1] for r in db.execute("PRAGMA table_info(paper_positions)")}
+    has_dust_cols = {"quantity", "dust", "exit_reason", "symbol"} <= pos_cols
     for key, qty in funded.items():
-        if db.execute("SELECT 1 FROM paper_positions WHERE opportunity=?", (key,)).fetchone():
-            return None  # Partial exits and residual inventory do not complete a round trip.
+        pos_row = (
+            db.execute("SELECT quantity, dust, exit_reason, symbol FROM paper_positions WHERE opportunity=?", (key,)).fetchone()
+            if has_dust_cols
+            else db.execute("SELECT 1 FROM paper_positions WHERE opportunity=?", (key,)).fetchone()
+        )
         basis, sold, returned, reported = db.execute(
             """SELECT sum(CASE WHEN side='BUY' THEN quantity*price+fee ELSE 0 END),
                       sum(CASE WHEN side='SELL' THEN quantity ELSE 0 END),
@@ -167,6 +174,24 @@ def _resolved_net(db, funded):
                FROM paper_trades WHERE opportunity=?""",
             (key,),
         ).fetchone()
+        if pos_row is not None:
+            if not has_dust_cols or not pos_row["dust"] or not pos_row["exit_reason"]:
+                return None  # Genuine partial exits and active inventory do not complete a round trip.
+            rem_qty = float(pos_row["quantity"] or 0.0)
+            step = venue_step_size(pos_row["symbol"])
+            if not (
+                qty > 0
+                and sold
+                and basis
+                and reported is not None
+                and rem_qty >= 0
+                and rem_qty <= max(step * 1.01, qty * 1e-4)
+                and math.isclose(sold + rem_qty, qty, rel_tol=1e-8, abs_tol=1e-9)
+                and math.isclose(returned - basis * (sold / qty), reported, abs_tol=1e-6)
+            ):
+                return None
+            total += reported
+            continue
         if not (qty > 0 and basis and reported is not None and math.isclose(sold, qty, rel_tol=1e-8, abs_tol=1e-12) and math.isclose(returned - basis, reported, abs_tol=1e-7)):
             return None
         total += reported

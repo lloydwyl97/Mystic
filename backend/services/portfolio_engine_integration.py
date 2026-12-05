@@ -2520,7 +2520,6 @@ class PortfolioEngineIntegration:
 
             if not DAY_V2_ENABLED:
                 return
-            import uuid as _uuid_diag
 
             from backend.services.diagnostic_decision_emitter import get_decision_event_emitter
 
@@ -2724,12 +2723,16 @@ class PortfolioEngineIntegration:
                     logger.info("DAY_V2_VERIFIED_BLOCKED symbol=%s reason=%s", norm, gate_reason)
                     continue
 
-                def _claim_verified_day(_norm: str = norm, _opp: str = sig.opportunity_id, _notl: float = notional):
+                from backend.services.paper_learning_contract import canonical_prediction_id
+
+                day_did = canonical_prediction_id("DAY", norm, sig.bar_close_ts)
+
+                def _claim_verified_day(_norm: str = norm, _did: str = day_did, _notl: float = notional):
                     return claim_symbol(
                         db_path,
                         _norm,
                         "DAY_V2",
-                        _opp,
+                        _did,
                         float(_notl),
                         positions=getattr(self.engine, "open_positions", None),
                     )
@@ -2750,6 +2753,7 @@ class PortfolioEngineIntegration:
                         signal_bar_close_ts=sig.bar_close_ts,
                         disposition="PROSPECTIVE_BLOCKED_CLAIM",
                         block_reason=str(claim_reason or ""),
+                        decision_id=day_did,
                         opportunity_id=sig.opportunity_id,
                         signal_score=sig.score,
                         close_price=sig.close_price,
@@ -2768,7 +2772,6 @@ class PortfolioEngineIntegration:
                     logger.info("DAY_V2_VERIFIED_CLAIM_BLOCKED symbol=%s reason=%s", norm, claim_reason)
                     continue
 
-                day_did = str(_uuid_diag.uuid4())
                 diag_emitter.emit_decision_event(
                     engine_id="DAY_V2",
                     strategy="DAY",
@@ -2816,7 +2819,15 @@ class PortfolioEngineIntegration:
                     db_symbol=norm.replace("USDT", "-USDT"),
                     decision_id=day_did,
                     reservation_id=str(reservation_id or ""),
-                    adaptive={"setup": sig.setup, "regime": "verified_lead_lag", "verified_alpha": True, "detail": sig.detail},
+                    adaptive={
+                        "setup": sig.setup,
+                        "regime": "verified_lead_lag",
+                        "verified_alpha": True,
+                        "detail": sig.detail,
+                        "prediction_id": day_did,
+                        "decision_id": day_did,
+                        "opportunity_id": sig.opportunity_id,
+                    },
                 )
                 if filled:
                     already_open.add(norm)
@@ -2990,6 +3001,9 @@ class PortfolioEngineIntegration:
                     )
                     logger.warning("SCALP_V2_VERIFIED_STALE_ASK symbol=%s ask=%.8f age=%s", norm_key, ask_price, book_age)
                     continue
+                from backend.services.paper_learning_contract import canonical_prediction_id
+
+                scalp_did = canonical_prediction_id(s_strat, norm_key, sig.bar_close_ts)
                 opp_id, blocked = arm_opportunity(db_path, norm, sig.setup, ask_price, engine_id="SCALP_V2")
                 if blocked:
                     diag_emitter.emit_decision_event(
@@ -3001,6 +3015,7 @@ class PortfolioEngineIntegration:
                         signal_bar_close_ts=sig.bar_close_ts,
                         disposition="PROSPECTIVE_BLOCKED_OPPORTUNITY",
                         block_reason="OPPORTUNITY_ARM_BLOCKED",
+                        decision_id=scalp_did,
                         opportunity_id=str(opp_id or sig.opportunity_id),
                         signal_score=sig.score,
                         close_price=sig.close_price,
@@ -3040,7 +3055,7 @@ class PortfolioEngineIntegration:
                         signal_bar_close_ts=sig.bar_close_ts,
                         disposition="PROSPECTIVE_BLOCKED_MIN_NOTIONAL",
                         block_reason="BELOW_10_USD_MIN_NOTIONAL",
-                        decision_id=str(opp_id or ""),
+                        decision_id=scalp_did,
                         opportunity_id=str(opp_id or sig.opportunity_id),
                         intent_id=str(opp_id or ""),
                         signal_score=sig.score,
@@ -3066,7 +3081,7 @@ class PortfolioEngineIntegration:
                     signal_bar_open_ts=sig.bar_open_ts,
                     signal_bar_close_ts=sig.bar_close_ts,
                     disposition="PROSPECTIVE_ELIGIBLE_AT_DECISION",
-                    decision_id=str(opp_id or ""),
+                    decision_id=scalp_did,
                     opportunity_id=str(opp_id or sig.opportunity_id),
                     intent_id=str(opp_id or ""),
                     signal_score=sig.score,
@@ -3091,12 +3106,16 @@ class PortfolioEngineIntegration:
                     atr=float(sig.atr_15m or 0.0),
                     setup_name=sig.setup,
                     opportunity_id=opp_id,
+                    decision_id=scalp_did,
                     entry_authority=ENTRY_AUTHORITY_SCALP_V2_CONFIRMED,
                     adaptive_decision={
                         "setup": sig.setup,
                         "regime": "verified_alpha",
                         "verified_alpha": True,
                         "detail": sig.detail,
+                        "prediction_id": scalp_did,
+                        "decision_id": scalp_did,
+                        "opportunity_id": str(opp_id or sig.opportunity_id),
                         "executable_edge": verified_scalp_executable_edge(),
                     },
                 )
@@ -3109,7 +3128,7 @@ class PortfolioEngineIntegration:
                         symbol=norm_key,
                         signal_bar_close_ts=sig.bar_close_ts,
                         outcome="ORDER_FILLED",
-                        decision_id=str(opp_id or ""),
+                        decision_id=scalp_did,
                         opportunity_id=str(opp_id or sig.opportunity_id),
                         intent_id=str(opp_id or ""),
                         exchange_order_id=str(res_dict.get("order_id") or ""),
@@ -3119,7 +3138,7 @@ class PortfolioEngineIntegration:
                         filled_price=float(res_dict.get("price") or ask_price),
                         filled_qty=float(res_dict.get("quantity") or qty),
                     )
-                    record_scalp_decision(db_path, norm, "FILLED", sig.setup, cycle_ts=now_ts, detail={"setup": sig.setup, "detail": sig.detail, "opportunity_id": opp_id})
+                    record_scalp_decision(db_path, norm, "FILLED", sig.setup, cycle_ts=now_ts, detail={"setup": sig.setup, "detail": sig.detail, "opportunity_id": opp_id, "decision_id": scalp_did})
                 else:
                     rej_reason = str(getattr(self.engine, "last_buy_reject_reason", "") or "")
                     diag_emitter.emit_order_lifecycle_event(
@@ -3128,7 +3147,7 @@ class PortfolioEngineIntegration:
                         symbol=norm_key,
                         signal_bar_close_ts=sig.bar_close_ts,
                         outcome="ORDER_REJECTED",
-                        decision_id=str(opp_id or ""),
+                        decision_id=scalp_did,
                         opportunity_id=str(opp_id or sig.opportunity_id),
                         intent_id=str(opp_id or ""),
                         order_submitted_at_utc=sub_started_utc,

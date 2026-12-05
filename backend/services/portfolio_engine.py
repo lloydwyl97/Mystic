@@ -12533,6 +12533,7 @@ class PortfolioEngine:
         atr: float = 0.0,
         setup_name: str = "SCALP_STRUCTURAL",
         opportunity_id: str = "",
+        decision_id: str = "",
         entry_authority: str = "",
         adaptive_decision: dict | None = None,
     ) -> dict[str, Any] | None:
@@ -12734,7 +12735,7 @@ class PortfolioEngine:
                 self.last_buy_reject_reason = "INSUFFICIENT_EXECUTABLE_CASH"
                 return None
 
-            decision_key = str(opportunity_id or f"scalp_{exchange_sym}_{self._now_ms()}")
+            decision_key = str(decision_id or opportunity_id or f"scalp_{exchange_sym}_{self._now_ms()}")
             claimed, claim_reason, reservation_id = claim_symbol(
                 self.db_path,
                 norm,
@@ -16904,6 +16905,7 @@ class PortfolioEngine:
                                 mae_pct=_mae_val,
                                 market_regime=_regime,
                                 context_snapshot_json=_ctx_snap_for_learning,
+                                execution_mode="paper",
                             )
                         except Exception as _le:
                             logger.debug("market_role learning update skipped: %s", _le)
@@ -17763,6 +17765,35 @@ class PortfolioEngine:
                 self._record_thesis_regime_outcome(position, float(realized_pnl))
             with contextlib.suppress(Exception):
                 self._record_day_bucket_outcome(position, float(realized_pnl), exit_trigger=exit_trigger)
+            with contextlib.suppress(Exception):
+                from backend.services.market_role_outcome_learner import record_trade_outcome as _record_role_outcome
+
+                _ctx_live_snap = ""
+                with sqlite3.connect(self.db_path) as _rconn:
+                    _crow = _rconn.execute(
+                        "SELECT context_snapshot_json FROM paper_trades WHERE trade_id = ? AND UPPER(side) = 'BUY' LIMIT 1",
+                        (_entry_trade,),
+                    ).fetchone()
+                    if _crow and _crow[0]:
+                        _ctx_live_snap = str(_crow[0])
+                if _ctx_live_snap:
+                    _eng_id = str(getattr(position, "engine_id", "") or "").upper()
+                    _live_strat = "scalp" if "SCALP" in _eng_id else str(getattr(position, "entry_strategy_id", "") or "day")
+                    _record_role_outcome(
+                        self.db_path,
+                        trade_id=str(sell_trade_id or _entry_trade),
+                        buy_trade_id=_entry_trade,
+                        symbol=normalized_symbol,
+                        strategy=_live_strat,
+                        realized_pnl_pct=float(pnl_pct) if pnl_pct is not None else 0.0,
+                        hold_seconds=int(hold_time_seconds) if hold_time_seconds else 0,
+                        exit_reason=str(exit_trigger or ""),
+                        mfe_pct=float(_mfe_pct),
+                        mae_pct=float(_mae_pct),
+                        market_regime=str(getattr(position, "entry_regime", "") or "unknown"),
+                        context_snapshot_json=_ctx_live_snap,
+                        execution_mode="broker",
+                    )
 
         # Canonical: total_equity = cash_balance + positions_value (market)
         await self._recompute_positions_values()

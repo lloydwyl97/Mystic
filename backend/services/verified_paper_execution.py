@@ -11,6 +11,7 @@ import sqlite3
 import time
 from contextlib import closing
 from datetime import datetime, timezone
+from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
@@ -22,7 +23,13 @@ from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRAC
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 from backend.services.day_v2.ranking import clamp_to_sleeve
 from backend.services.execution_adapter import PaperExecutionAdapter
-from backend.services.paper_learning_contract import BTC_PAPER_EXIT_SETUP, FORECAST_SPEC, PAPER_POSTERIOR, PAPER_SERIES
+from backend.services.paper_learning_contract import (
+    BTC_PAPER_EXIT_SETUP,
+    FORECAST_SPEC,
+    PAPER_POSTERIOR,
+    PAPER_SERIES,
+    canonical_prediction_id,
+)
 from backend.services.protected_limit_execution import FRESHNESS_FRESH, _fetch_order_book, assess_book_freshness, run_protected_preflight
 from backend.services.scalp_v2.executable_edge import edge_at_order_boundary, tape_ask_floor
 from backend.services.scalp_v2.exit_evaluator import evaluate_scalp_v2_exit
@@ -66,6 +73,26 @@ CREATE TABLE IF NOT EXISTS paper_entry_priority(
     structural_json TEXT NOT NULL, chosen_json TEXT NOT NULL, forecasts_json TEXT NOT NULL,
     PRIMARY KEY(engine_id,decision_at)
 );
+CREATE TABLE IF NOT EXISTS paper_execution_chain(
+    opportunity TEXT PRIMARY KEY,
+    prediction_id TEXT NOT NULL,
+    decision_id TEXT NOT NULL,
+    engine_id TEXT NOT NULL,
+    strategy TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    decision_at INTEGER NOT NULL,
+    sealed_forecast_at REAL,
+    model_digest TEXT,
+    decision_result TEXT NOT NULL,
+    entry_order_id TEXT,
+    entry_fill_id INTEGER,
+    exit_order_ids_json TEXT NOT NULL DEFAULT '[]',
+    exit_fill_ids_json TEXT NOT NULL DEFAULT '[]',
+    chain_status TEXT NOT NULL,
+    closed_at REAL,
+    learning_id TEXT
+);
 """
 
 
@@ -102,27 +129,42 @@ def _valid_amount(qty, price, filters):
 
 
 def _floor(qty, step):
-    from backend.services.portfolio_engine import PortfolioEngine
+    if not (math.isfinite(qty) and math.isfinite(step)) or qty <= 0:
+        return 0.0
+    if step <= 0:
+        return float(qty)
+    try:
+        q = Decimal(str(qty))
+        s = Decimal(str(step))
+        if s <= 0:
+            return float(qty)
+        # Compensate IEEE-754 multi-level sum ULP drift (e.g. 114.19999999999999 / 0.1)
+        # while strictly flooring any genuine sub-step fraction.
+        n = (q / s + Decimal("1e-9")).quantize(Decimal("1"), rounding=ROUND_FLOOR)
+        return float(n * s)
+    except Exception:
+        from backend.services.portfolio_engine import PortfolioEngine
 
-    return PortfolioEngine._floor_to_step(None, qty, step)
+        return PortfolioEngine._floor_to_step(None, qty, step)
 
 
 def _depth_fill(levels, qty, limit, filters, used, *, buy):
     """Walk only executable levels; account for already consumed displayed size."""
     takes = []
-    remaining = qty
+    taken_total = 0.0
     for price, size in levels:
         if not (math.isfinite(price) and math.isfinite(size) and price > 0 and size > 0):
             continue
         if (buy and price > limit) or (not buy and price < limit):
             break
+        remaining = max(0.0, qty - taken_total)
         take = min(remaining, max(0.0, size - used.get(price, 0.0)))
         if take:
             takes.append((price, take))
-            remaining -= take
-        if remaining <= 1e-12:
+            taken_total += take
+        if qty - taken_total <= 1e-12:
             break
-    executed = _floor(sum(size for _, size in takes), filters.step_size)
+    executed = _floor(min(qty, taken_total), filters.step_size)
     if not executed or (buy and not PROTECTED_LIMIT_ALLOW_PARTIAL and executed < qty - 1e-12):
         return None
     left = executed
@@ -173,14 +215,41 @@ def _operator_blocks(market_path):
     }
 
 
+def _lookup_sealed_forecast(path: Path, strategy: str | None, symbol: str, decision: int) -> tuple[float | None, str | None, dict | None]:
+    """Nonblocking read of pre-decision sealed forecast metadata for identity tracing."""
+    if not strategy or not path.is_file():
+        return None, None, None
+    base = symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
+    try:
+        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            row = db.execute(
+                """
+                SELECT observed_committed_at, model_json, model_digest FROM adaptive_predecision
+                WHERE specification=? AND strategy=? AND symbol=? AND decision_at=?
+                  AND features_closed_at=decision_at-60 AND calculated_at>=features_closed_at
+                  AND calculated_at<=observed_committed_at AND observed_committed_at<decision_at
+                """,
+                (FORECAST_SPEC, strategy, base, int(decision)),
+            ).fetchone()
+            if row is None or not row[2]:
+                return None, None, None
+            parsed = json.loads(row[1]) if row[1] else {}
+            return float(row[0]), str(row[2]), parsed if isinstance(parsed, dict) else {}
+    except (sqlite3.Error, TypeError, ValueError):
+        return None, None, None
+
+
 def _paper_priority(path, signals, decision):
-    """Use only the exact, pre-decision paper forecasts; never veto a signal."""
+    """Use only the exact, pre-decision paper forecasts; never veto a signal.
+
+    Unvalidated adaptive models (`economic_authority == 'SHADOW_ONLY'`) record full
+    pre-decision forecasts for continuous economic evaluation while preserving
+    structural order until net shared-capital economic lift is proven positive.
+    """
     audit = {}
     if not path.is_file():
         return "STRUCTURAL_NO_FORECAST", signals, audit
     try:
-        # A busy/missing learner must not delay the order path or change
-        # candidate eligibility. Forecasts are committed before this bar.
         with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
             for sig in signals:
                 strategy = PAPER_SERIES.get(sig.setup)
@@ -197,7 +266,8 @@ def _paper_priority(path, signals, decision):
                 if row is None or not row[2]:
                     continue
                 try:
-                    model = json.loads(row[1])[PAPER_POSTERIOR]
+                    full_model = json.loads(row[1])
+                    model = full_model[PAPER_POSTERIOR]
                     n, weight_ids = model["n"], model["training_ids"]
                     estimate, uncertainty = float(model["estimate"]), float(model["predictive_sd"])
                     if not isinstance(n, int) or not isinstance(weight_ids, list) or not (n == len(weight_ids) and n > 0):
@@ -206,7 +276,24 @@ def _paper_priority(path, signals, decision):
                         continue
                 except (KeyError, TypeError, ValueError, OverflowError):
                     continue
-                audit[sig.opportunity_id] = {"expected_net": estimate, "predictive_sd": uncertainty, "n": n, "sealed_at": row[0], "model_digest": row[2]}
+                pred_id = canonical_prediction_id(str(strategy), sig.symbol, int(decision))
+                entry_audit = {
+                    "prediction_id": pred_id,
+                    "expected_net": estimate,
+                    "predictive_sd": uncertainty,
+                    "n": n,
+                    "sealed_at": row[0],
+                    "model_digest": row[2],
+                }
+                if "economic_authority" in model:
+                    entry_audit["economic_authority"] = model["economic_authority"]
+                if "active_arm" in model:
+                    entry_audit["active_arm"] = model["active_arm"]
+                if "mtf_estimate" in model:
+                    entry_audit["mtf_estimate"] = model["mtf_estimate"]
+                if isinstance(full_model.get("mtf_context"), dict):
+                    entry_audit["mtf_state"] = full_model["mtf_context"].get("mtf_state")
+                audit[sig.opportunity_id] = entry_audit
     except sqlite3.Error:
         return "STRUCTURAL_NO_FORECAST", signals, {}
     comparable = signals
@@ -216,6 +303,8 @@ def _paper_priority(path, signals, decision):
         comparable = [sig for sig in signals if sig.setup not in BTC_PAPER_EXIT_SETUP]
         if len(comparable) < 2 or any(sig.opportunity_id not in audit for sig in comparable):
             return "STRUCTURAL_INCOMPLETE_FORECASTS", signals, audit
+    if any(audit[sig.opportunity_id].get("economic_authority") == "SHADOW_ONLY" for sig in comparable):
+        return "ADAPTIVE_SHADOW_STRUCTURAL_FALLBACK", signals, audit
     ranked = sorted(comparable, key=lambda sig: -audit[sig.opportunity_id]["expected_net"])
     return "ADAPTIVE_PAPER_PRIORITY", ranked + [sig for sig in signals if sig not in comparable], audit
 
@@ -289,7 +378,6 @@ class VerifiedPaper:
         snapshot = compute_snapshot(str(self.path), equity, account["cash"], d)
         sleeve = snapshot.for_engine(engine)
         if engine == DAY:
-            # Use canonical DAY sizing against the paper account and public venue filters.
             sizing = SimpleNamespace(
                 _available_balance=account["cash"],
                 _assert_min_notional_logged=False,
@@ -385,15 +473,16 @@ class VerifiedPaper:
         return (qty, price, qty * price * TAKER_FEE, submitted, time.time()), ""
 
     @staticmethod
-    def _trade(db, engine, symbol, setup, side, opportunity, fill, *, reason=None, pnl=None):
+    def _trade(db, engine, symbol, setup, side, opportunity, fill, *, reason=None, pnl=None) -> int:
         qty, price, fee, submitted, filled = fill
-        db.execute(
+        cur = db.execute(
             """
             INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
             VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
             (engine, symbol, setup, side, qty, price, fee, _iso(filled), submitted, filled, opportunity, reason, pnl),
         )
+        return int(cur.lastrowid or 0)
 
     async def entries(self, bar, resolve_ask, cfg):
         async with self.lock:
@@ -502,8 +591,6 @@ class VerifiedPaper:
                         stamp = time.time()
                         tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
                         floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
-                        # The BTC trial must meet the existing SCALP execution
-                        # cost budget too. This budget is not a BTC forecast.
                         edge = edge_at_order_boundary(
                             verified_scalp_executable_edge(),
                             arm_price=ask,
@@ -514,6 +601,13 @@ class VerifiedPaper:
                         return edge is not None and edge["eligible"]
 
                     fill, result = await self._try_fill(sig.symbol, "BUY", qty, ask, filters, budget=budget, boundary=boundary if engine == SCALP else None)
+
+        decision_epoch = round(float(sig.bar_close_ts))
+        strategy = PAPER_SERIES.get(sig.setup) or sig.setup
+        pred_id = canonical_prediction_id(str(strategy), sig.symbol, decision_epoch)
+        sealed_at, model_digest, _ = _lookup_sealed_forecast(self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch)
+        decision_outcome = "PAPER_FILLED" if fill else result
+
         with _connect(self.path) as db, db:
             db.execute(
                 "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
@@ -524,9 +618,12 @@ class VerifiedPaper:
                     sig.setup,
                     sig.bar_close_ts,
                     now,
-                    "PAPER_FILLED" if fill else result,
+                    decision_outcome,
                 ),
             )
+            entry_order_id = None
+            entry_fill_id = None
+            chain_status = "DECISION_NOT_FUNDED"
             if fill:
                 qty, price, fee, _, stamp = fill
                 db.execute("UPDATE paper_account SET cash=cash-? WHERE id=1", (qty * price + fee,))
@@ -545,7 +642,35 @@ class VerifiedPaper:
                         price,
                     ),
                 )
-                self._trade(db, engine, sig.symbol, sig.setup, "BUY", sig.opportunity_id, fill)
+                entry_fill_id = self._trade(db, engine, sig.symbol, sig.setup, "BUY", sig.opportunity_id, fill)
+                entry_order_id = f"paper-buy:{pred_id}:{entry_fill_id}"
+                chain_status = "ENTRY_FILLED"
+            db.execute(
+                """
+                INSERT OR REPLACE INTO paper_execution_chain(
+                    opportunity, prediction_id, decision_id, engine_id, strategy, symbol, setup,
+                    decision_at, sealed_forecast_at, model_digest, decision_result,
+                    entry_order_id, entry_fill_id, exit_order_ids_json, exit_fill_ids_json,
+                    chain_status, closed_at, learning_id
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'[]','[]',?,NULL,NULL)
+                """,
+                (
+                    sig.opportunity_id,
+                    pred_id,
+                    pred_id,
+                    engine,
+                    str(strategy),
+                    sig.symbol,
+                    sig.setup,
+                    decision_epoch,
+                    sealed_at,
+                    model_digest,
+                    decision_outcome,
+                    entry_order_id,
+                    entry_fill_id,
+                    chain_status,
+                ),
+            )
 
     async def exits(self, intervals):
         async with self.lock:
@@ -630,22 +755,55 @@ class VerifiedPaper:
         fill, _ = await self._try_fill(symbol, "SELL", qty, mark, filters)
         if not fill:
             return
-        sold, px, fee, _, _ = fill
+        sold, px, fee, _, exit_filled = fill
         entry_fee = p["remaining_entry_fee"] * sold / p["quantity"]
         net = sold * (px - price) - fee - entry_fee
         left = max(0, p["quantity"] - sold)
+        is_dust_rem = False
         with _connect(self.path) as db, db:
-            self._trade(db, engine, symbol, setup, "SELL", p["opportunity"], fill, reason=reason, pnl=net)
+            sell_fill_id = self._trade(db, engine, symbol, setup, "SELL", p["opportunity"], fill, reason=reason, pnl=net)
             db.execute("UPDATE paper_account SET cash=cash+? WHERE id=1", (sold * px - fee,))
             if left <= filters.step_size * 1e-8:
                 db.execute("DELETE FROM paper_positions WHERE opportunity=?", (p["opportunity"],))
+                fully_closed = True
             else:
+                is_dust_rem = not _valid_amount(_floor(left, filters.step_size), mark, filters)
                 db.execute(
                     "UPDATE paper_positions SET quantity=?,remaining_entry_fee=?,dust=? WHERE opportunity=?",
                     (
                         left,
                         max(0, p["remaining_entry_fee"] - entry_fee),
-                        int(not _valid_amount(_floor(left, filters.step_size), mark, filters)),
+                        int(is_dust_rem),
+                        p["opportunity"],
+                    ),
+                )
+                fully_closed = bool(is_dust_rem and left <= filters.step_size * 1.01)
+            chain = db.execute(
+                "SELECT prediction_id, exit_order_ids_json, exit_fill_ids_json FROM paper_execution_chain WHERE opportunity=?",
+                (p["opportunity"],),
+            ).fetchone()
+            if chain is not None:
+                pred_id = str(chain["prediction_id"])
+                exit_orders = json.loads(chain["exit_order_ids_json"] or "[]")
+                exit_fills = json.loads(chain["exit_fill_ids_json"] or "[]")
+                exit_orders.append(f"paper-sell:{pred_id}:{sell_fill_id}")
+                exit_fills.append(sell_fill_id)
+                db.execute(
+                    """
+                    UPDATE paper_execution_chain
+                    SET exit_order_ids_json=?, exit_fill_ids_json=?, chain_status=?,
+                        closed_at=CASE WHEN ? THEN ? ELSE closed_at END,
+                        learning_id=CASE WHEN ? THEN ? ELSE learning_id END
+                    WHERE opportunity=?
+                    """,
+                    (
+                        json.dumps(exit_orders),
+                        json.dumps(exit_fills),
+                        "ROUND_TRIP_CLOSED" if fully_closed else "EXIT_PARTIAL",
+                        int(fully_closed),
+                        exit_filled,
+                        int(fully_closed),
+                        f"paper-learn:{pred_id}:{p['opportunity']}",
                         p["opportunity"],
                     ),
                 )
@@ -658,6 +816,7 @@ def status(market_path):
     with _connect(path, read_only=True) as db:
         account, equity = VerifiedPaper._equity(db)
         priority_exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='paper_entry_priority'").fetchone()
+        chain_exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='paper_execution_chain'").fetchone()
         counts = {}
         for engine in (DAY, SCALP):
             trades = dict(
@@ -685,6 +844,7 @@ def status(market_path):
                 if priority_exists
                 else 0,
             }
+        chain_summary = dict(db.execute("SELECT chain_status, count(*) FROM paper_execution_chain GROUP BY chain_status").fetchall()) if chain_exists else {}
         from backend.services.paper_policy_comparison import comparison_status
 
         return {
@@ -699,5 +859,6 @@ def status(market_path):
             "last_bar": account["last_bar"],
             "engines": counts,
             "positions": [dict(p) for p in VerifiedPaper._positions(db)],
+            "decision_identity": chain_summary,
             "policy_comparison": comparison_status(path),
         }

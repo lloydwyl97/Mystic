@@ -692,13 +692,17 @@ class AIMarketContextService:
         published = 0
         per_sym_dt: list[tuple[str, float, float]] = []  # symbol, secs, age_pre
 
-        # Pre-extract 1h OHLCV rows for BTC (needed for role correlation/beta)
+        # Pre-extract 1h/4h/1d OHLCV rows for BTC + 4h universe breadth for integrated MTF intelligence
         btc_bundle_raw: dict = {}
         with contextlib.suppress(Exception):
             ccxt_btc = _to_ccxt("BTCUSDT")
             btc_bundle_raw = await async_read_cached_day_active_bundle(ccxt_btc) or {}
         btc_rows_1h: list | None = btc_bundle_raw.get("1h") if btc_bundle_raw else None
         btc_rows_4h: list | None = btc_bundle_raw.get("4h") if btc_bundle_raw else None
+        btc_rows_1d: list | None = btc_bundle_raw.get("1d") if btc_bundle_raw else None
+        broad_24h_change = float(np.mean(_top4_changes)) if _top4_changes else 0.0
+        _u4_scores = [float(mtf_by_sym[s].get("4h", {}).get("ema_align", 0.5)) for s in _top4_usdt if isinstance(mtf_by_sym.get(s), dict) and mtf_by_sym[s].get("4h", {}).get("bars", 0) > 3]
+        universe_breadth_4h = float(np.mean([1.0 if v >= 0.5 else 0.0 for v in _u4_scores])) if _u4_scores else float(top4_breadth)
 
         for symbol in ordered_symbols:
             sym_t0 = time.perf_counter()
@@ -865,8 +869,10 @@ class AIMarketContextService:
                         sym_bundle_raw: dict = {}
                         with contextlib.suppress(Exception):
                             sym_bundle_raw = await async_read_cached_day_active_bundle(_to_ccxt(symbol)) or {}
+                        sym_rows_15m = sym_bundle_raw.get("15m") if sym_bundle_raw else None
                         sym_rows_1h = sym_bundle_raw.get("1h") if sym_bundle_raw else None
                         sym_rows_4h = sym_bundle_raw.get("4h") if sym_bundle_raw else None
+                        sym_rows_1d = sym_bundle_raw.get("1d") if sym_bundle_raw else None
 
                         # Approximate 2h notional volume from last ~120 1m bars
                         vol_2h = 0.0
@@ -875,16 +881,24 @@ class AIMarketContextService:
                             for r in rows_1m[-120:]:
                                 vol_2h += float(r[4]) * float(r[5])
 
+                        flow_combined = max(-1.0, min(1.0, 0.65 * float(microstructure_signed) + 0.35 * float(depth_imb)))
                         role_ctx = await compute_market_role_context(
                             symbol,
                             btc_rows_1h=btc_rows_1h,
                             sym_rows_1h=sym_rows_1h,
                             btc_rows_4h=btc_rows_4h,
                             sym_rows_4h=sym_rows_4h,
+                            sym_rows_15m=sym_rows_15m,
+                            sym_rows_1d=sym_rows_1d,
+                            btc_rows_1d=btc_rows_1d,
                             mtf_data=own_mtf,
-                            market_regime=market_regime,
+                            market_regime=symbol_regime,
                             volume_24h_usd=float(t24.get("volume_24h_usd", 0.0)),
                             volume_2h_usd=vol_2h,
+                            universe_breadth_4h=universe_breadth_4h,
+                            broad_24h_change_pct=broad_24h_change,
+                            order_flow_imbalance=flow_combined,
+                            sentiment_score=float(self._sentiment_value),
                             catalyst_provider=self._catalyst_provider,
                         )
                         cache_role_context(role_ctx)
