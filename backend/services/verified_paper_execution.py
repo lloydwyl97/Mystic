@@ -91,7 +91,8 @@ CREATE TABLE IF NOT EXISTS paper_execution_chain(
     exit_fill_ids_json TEXT NOT NULL DEFAULT '[]',
     chain_status TEXT NOT NULL,
     closed_at REAL,
-    learning_id TEXT
+    learning_id TEXT,
+    entry_context_json TEXT
 );
 """
 
@@ -330,7 +331,17 @@ class VerifiedPaper:
         self._shared_inputs = None
         with _connect(self.path) as db, db:
             db.executescript(SCHEMA)
+            cols = {r[1] for r in db.execute("PRAGMA table_info(paper_execution_chain)")}
+            if "entry_context_json" not in cols:
+                db.execute("ALTER TABLE paper_execution_chain ADD COLUMN entry_context_json TEXT")
             db.execute("INSERT OR IGNORE INTO paper_account VALUES (1,?,?,?,?,NULL,NULL)", (seed, seed, seed, time.time()))
+        if not self.structural and self.market.is_file() and self.market.stat().st_size > 0:
+            try:
+                from backend.services.market_role_outcome_learner import sync_historical_outcomes_to_role_learner
+
+                sync_historical_outcomes_to_role_learner(str(self.market), str(self.path))
+            except Exception:
+                logger.debug("PAPER_ROLE_LEARNER_SYNC_SKIPPED", exc_info=True)
 
     async def _market_input(self, fn, *args, **kwargs):
         if self._shared_inputs is not None:
@@ -645,14 +656,24 @@ class VerifiedPaper:
                 entry_fill_id = self._trade(db, engine, sig.symbol, sig.setup, "BUY", sig.opportunity_id, fill)
                 entry_order_id = f"paper-buy:{pred_id}:{entry_fill_id}"
                 chain_status = "ENTRY_FILLED"
+            entry_ctx_json = None
+            if fill and not self.structural:
+                try:
+                    from backend.services.market_role_intelligence import get_cached_role_context
+
+                    rctx = get_cached_role_context(sig.symbol)
+                    if rctx is not None:
+                        entry_ctx_json = json.dumps(rctx.to_dict(), separators=(",", ":"), default=str)
+                except Exception:
+                    entry_ctx_json = None
             db.execute(
                 """
                 INSERT OR REPLACE INTO paper_execution_chain(
                     opportunity, prediction_id, decision_id, engine_id, strategy, symbol, setup,
                     decision_at, sealed_forecast_at, model_digest, decision_result,
                     entry_order_id, entry_fill_id, exit_order_ids_json, exit_fill_ids_json,
-                    chain_status, closed_at, learning_id
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'[]','[]',?,NULL,NULL)
+                    chain_status, closed_at, learning_id, entry_context_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'[]','[]',?,NULL,NULL,?)
                 """,
                 (
                     sig.opportunity_id,
@@ -669,6 +690,7 @@ class VerifiedPaper:
                     entry_order_id,
                     entry_fill_id,
                     chain_status,
+                    entry_ctx_json,
                 ),
             )
 
@@ -779,9 +801,17 @@ class VerifiedPaper:
                 )
                 fully_closed = bool(is_dust_rem and left <= filters.step_size * 1.01)
             chain = db.execute(
-                "SELECT prediction_id, exit_order_ids_json, exit_fill_ids_json FROM paper_execution_chain WHERE opportunity=?",
+                "SELECT prediction_id, exit_order_ids_json, exit_fill_ids_json, entry_context_json FROM paper_execution_chain WHERE opportunity=?",
                 (p["opportunity"],),
             ).fetchone()
+            tot_pnl_pct = None
+            if fully_closed and not self.structural:
+                legs = list(db.execute("SELECT side, quantity, price, fee, pnl FROM paper_trades WHERE opportunity=? ORDER BY filled, id", (p["opportunity"],)))
+                if len(legs) >= 2 and legs[0]["side"] == "BUY" and legs[0]["quantity"] > 0:
+                    s_qty = sum(float(x["quantity"]) for x in legs[1:] if x["side"] == "SELL")
+                    b_basis = (float(legs[0]["quantity"]) * float(legs[0]["price"]) + float(legs[0]["fee"])) * (s_qty / float(legs[0]["quantity"]))
+                    if b_basis > 0:
+                        tot_pnl_pct = sum(float(x["pnl"] or 0.0) for x in legs[1:] if x["side"] == "SELL") / b_basis
             if chain is not None:
                 pred_id = str(chain["prediction_id"])
                 exit_orders = json.loads(chain["exit_order_ids_json"] or "[]")
@@ -807,6 +837,35 @@ class VerifiedPaper:
                         p["opportunity"],
                     ),
                 )
+        if fully_closed and not self.structural and tot_pnl_pct is not None and self.market.is_file() and self.market.stat().st_size > 0:
+            try:
+                from backend.services.market_role_outcome_learner import (
+                    record_trade_outcome,
+                    sync_historical_outcomes_to_role_learner,
+                )
+
+                ctx_snap = str(chain["entry_context_json"]) if (chain is not None and chain["entry_context_json"]) else None
+                if ctx_snap:
+                    parsed_ctx = json.loads(ctx_snap)
+                    record_trade_outcome(
+                        str(self.market),
+                        trade_id=f"paper-close:{p['opportunity']}",
+                        buy_trade_id=p["opportunity"],
+                        symbol=symbol,
+                        strategy="day" if engine == DAY else "scalp",
+                        realized_pnl_pct=float(tot_pnl_pct),
+                        hold_seconds=max(0, round(float(exit_filled) - float(p["opened"]))),
+                        exit_reason=str(reason),
+                        mfe_pct=None,
+                        mae_pct=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
+                        market_regime=str(parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime") or "unknown"),
+                        context_snapshot_json=ctx_snap,
+                        execution_mode="paper",
+                    )
+                else:
+                    sync_historical_outcomes_to_role_learner(str(self.market), str(self.path))
+            except Exception:
+                logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
 
 
 def status(market_path):

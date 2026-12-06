@@ -586,6 +586,25 @@ def test_integrated_mtf_states_and_mode_separated_normalized_learner() -> None:
     )
     assert get_stats(db_path, "SOLUSDT", "day", execution_mode="broker").sample_count == 1
     assert get_stats(db_path, "SOLUSDT", "day", execution_mode="paper").sample_count == 0
+    record_outcome(
+        db_path,
+        trade_id="paper-1",
+        buy_trade_id="pbuy-1",
+        symbol="SOLUSDT",
+        strategy="day",
+        realized_pnl_pct=-0.008,
+        hold_seconds=600,
+        exit_reason="HORIZON",
+        mfe_pct=0.002,
+        mae_pct=0.009,
+        market_regime="sustained_uptrend",
+        context_snapshot_json=snap,
+        execution_mode="paper",
+    )
+    assert get_stats(db_path, "SOLUSDT", "day", execution_mode="paper").sample_count == 1
+    assert get_stats(db_path, "SOLUSDT", "day", execution_mode="broker").sample_count == 1
+    # Unqualified read must reflect broker (1), not be overwritten by paper
+    assert get_stats(db_path, "SOLUSDT", "day").sample_count == 1
 
 
 # ---------------------------------------------------------------------------

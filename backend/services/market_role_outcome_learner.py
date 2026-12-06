@@ -26,6 +26,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -395,23 +396,31 @@ def _recompute_stats(db_path: str, symbol: str, strategy: str, execution_mode: s
                         """,
                         (execution_mode, symbol, target_strat, feat, nf, round(corr, 6), adj, round(mean_pnl, 6), conf, status, now_iso),
                     )
-                    # Mirror same-mode stats to `market_role_outcome_stats` for existing readers
-                    conn.execute(
-                        """
-                        INSERT INTO market_role_outcome_stats
-                          (symbol, strategy, feature_name, sample_count,
-                           correlation, learned_adjustment, confidence, confidence_status, last_updated)
-                        VALUES (?,?,?,?,?,?,?,?,?)
-                        ON CONFLICT(symbol, strategy, feature_name) DO UPDATE SET
-                          sample_count = excluded.sample_count,
-                          correlation = excluded.correlation,
-                          learned_adjustment = excluded.learned_adjustment,
-                          confidence = excluded.confidence,
-                          confidence_status = excluded.confidence_status,
-                          last_updated = excluded.last_updated
-                        """,
-                        (symbol, target_strat, feat, nf, round(corr, 6), adj, conf, status, now_iso),
+                    # Mirror to `market_role_outcome_stats` without allowing paper stats to overwrite broker stats
+                    has_broker = (
+                        conn.execute(
+                            "SELECT 1 FROM market_role_mode_stats WHERE execution_mode = 'broker' AND symbol = ? AND strategy = ? AND sample_count > 0 LIMIT 1",
+                            (symbol, target_strat),
+                        ).fetchone()
+                        is not None
                     )
+                    if execution_mode == "broker" or not has_broker:
+                        conn.execute(
+                            """
+                            INSERT INTO market_role_outcome_stats
+                              (symbol, strategy, feature_name, sample_count,
+                               correlation, learned_adjustment, confidence, confidence_status, last_updated)
+                            VALUES (?,?,?,?,?,?,?,?,?)
+                            ON CONFLICT(symbol, strategy, feature_name) DO UPDATE SET
+                              sample_count = excluded.sample_count,
+                              correlation = excluded.correlation,
+                              learned_adjustment = excluded.learned_adjustment,
+                              confidence = excluded.confidence,
+                              confidence_status = excluded.confidence_status,
+                              last_updated = excluded.last_updated
+                            """,
+                            (symbol, target_strat, feat, nf, round(corr, 6), adj, conf, status, now_iso),
+                        )
             conn.commit()
     except Exception as exc:
         logger.warning("_recompute_stats %s/%s failed: %s", symbol, strategy, exc)
@@ -514,6 +523,235 @@ def get_learned_adjustment(
         return 0.0
 
 
+def _closed_ohlcv_at(conn: sqlite3.Connection, sym_usdt: str, interval: str, bar_sec: int, as_of_ts: float, limit: int) -> list[list[float]]:
+    base = sym_usdt.upper().replace("USDT", "")
+    variants = (f"{base}-USDT", f"{base}/USDT", f"{base}USDT")
+    probe = conn.execute("SELECT ts FROM feature_ohlcv WHERE symbol IN (?,?,?) AND interval=? LIMIT 1", (*variants, interval)).fetchone()
+    if probe is None:
+        return []
+    sample = probe[0]
+    if isinstance(sample, (int, float)):
+        bound: float | str = float(as_of_ts) * 1000.0 if float(sample) > 1e12 else float(as_of_ts)
+    elif "T" in str(sample)[:13]:
+        bound = datetime.fromtimestamp(float(as_of_ts), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.999999Z")
+    else:
+        bound = datetime.fromtimestamp(float(as_of_ts), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.999999")
+    rows = conn.execute(
+        "SELECT ts, open, high, low, close, volume FROM feature_ohlcv WHERE symbol IN (?,?,?) AND interval=? AND ts<=? ORDER BY ts DESC LIMIT ?",
+        (*variants, interval, bound, int(limit) + 4),
+    ).fetchall()
+    by_ms: dict[int, list[float]] = {}
+    for raw_ts, op, hi, lo, cl, vol in rows:
+        if isinstance(raw_ts, (int, float)):
+            ep = float(raw_ts) / 1000.0 if float(raw_ts) > 1e12 else float(raw_ts)
+        else:
+            s = str(raw_ts).strip().replace("Z", "+00:00")
+            dt = datetime.fromisoformat(s)
+            if dt.tzinfo is None:
+                dt = dt.replace(tzinfo=timezone.utc)
+            ep = dt.timestamp()
+        if ep <= 0.0 or (ep + bar_sec) > float(as_of_ts):
+            continue
+        ms = round(ep * 1000.0)
+        by_ms[ms] = [float(ms), float(op), float(hi), float(lo), float(cl), float(vol or 0.0)]
+    return [by_ms[k] for k in sorted(by_ms)][-limit:]
+
+
+def sync_historical_outcomes_to_role_learner(
+    trading_db_path: str,
+    paper_db_path: str | None = None,
+) -> dict[str, int]:
+    """Idempotently sync verified completed broker & paper outcomes into mode-isolated role stats using strictly causal OHLCV."""
+    import contextlib
+    import math
+
+    from backend.services.market_role_intelligence import (
+        _btc_corr_and_beta,
+        _momentum_score,
+        _return_pct,
+        _volatility_score,
+        _volume_accel,
+        classify_integrated_market_intelligence,
+    )
+    from backend.services.paper_learning_contract import venue_step_size
+
+    if not trading_db_path or not sqlite3:
+        return {"broker_synced": 0, "paper_synced": 0}
+    _ensure_schema(trading_db_path)
+    try:
+        with sqlite3.connect(trading_db_path, timeout=5.0) as conn:
+            existing = {r[0] for r in conn.execute("SELECT trade_id FROM market_role_trade_outcomes")}
+            tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if "feature_ohlcv" not in tables:
+                return {"broker_synced": 0, "paper_synced": 0}
+
+            ohlcv_cache: dict[tuple[str, str, int], list[list[float]]] = {}
+
+            def _series(sym_u: str, iv: str, bsec: int, grid: int, lim: int) -> list[list[float]]:
+                k = (sym_u, iv, grid)
+                if k not in ohlcv_cache:
+                    ohlcv_cache[k] = _closed_ohlcv_at(conn, sym_u, iv, bsec, float(grid), lim)
+                return ohlcv_cache[k]
+
+            def _causal_ctx_json(sym_u: str, entry_ts: float) -> tuple[str | None, str]:
+                grid = int(math.floor(float(entry_ts) / 900.0) * 900)
+                btc_1h = _series("BTCUSDT", "1h", 3600, grid, 80)
+                sym_1h = btc_1h if sym_u == "BTCUSDT" else _series(sym_u, "1h", 3600, grid, 80)
+                if len(sym_1h) < 12 or len(btc_1h) < 12:
+                    return None, "unknown"
+                btc_4h = _series("BTCUSDT", "4h", 14400, grid, 30)
+                sym_4h = btc_4h if sym_u == "BTCUSDT" else _series(sym_u, "4h", 14400, grid, 30)
+                sym_15m = _series(sym_u, "15m", 900, grid, 28)
+                btc_1d = _series("BTCUSDT", "1d", 86400, grid, 25)
+                sym_1d = btc_1d if sym_u == "BTCUSDT" else _series(sym_u, "1d", 86400, grid, 25)
+                is_btc = sym_u == "BTCUSDT"
+                rs_1h = 0.0 if is_btc else ((_return_pct(sym_1h, 1) or 0.0) - (_return_pct(btc_1h, 1) or 0.0))
+                rs_4h = 0.0 if is_btc else ((_return_pct(sym_1h, 4) or 0.0) - (_return_pct(btc_1h, 4) or 0.0))
+                corr, beta = (1.0, 1.0) if is_btc else _btc_corr_and_beta(sym_1h, btc_1h)
+                mom = _momentum_score(sym_1h, sym_4h)
+                vol_sc = _volatility_score(sym_1h)
+                v24 = sum(r[4] * r[5] for r in sym_1h[-24:])
+                v2 = sum(r[4] * r[5] for r in sym_1h[-2:])
+                vac = _volume_accel(v2, v24)
+                above_4h = 0
+                r24s = []
+                for usym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
+                    u1 = _series(usym, "1h", 3600, grid, 30)
+                    if len(u1) >= 5 and u1[-1][4] > u1[-5][4]:
+                        above_4h += 1
+                    if len(u1) >= 25 and u1[-25][4] > 0:
+                        r24s.append(u1[-1][4] / u1[-25][4] - 1.0)
+                intel = classify_integrated_market_intelligence(
+                    is_btc=is_btc,
+                    sym_rows_1h=sym_1h,
+                    btc_rows_1h=btc_1h,
+                    sym_rows_4h=sym_4h,
+                    btc_rows_4h=btc_4h,
+                    sym_rows_15m=sym_15m,
+                    sym_rows_1d=sym_1d,
+                    btc_rows_1d=btc_1d,
+                    rs_short_1h=rs_1h,
+                    rs_medium_4h=rs_4h,
+                    volume_accel=vac,
+                    universe_breadth_4h=above_4h / 4.0,
+                    broad_24h_change_pct=float(np.mean(r24s)) if r24s else None,
+                    order_flow_imbalance=None,
+                    sentiment_score=None,
+                )
+                snap = {
+                    "rs_short_1h": rs_1h,
+                    "rs_medium_4h": rs_4h,
+                    "momentum_score": mom,
+                    "volatility_score": vol_sc,
+                    "volume_accel": vac,
+                    "btc_correlation": corr,
+                    "btc_beta": beta,
+                    "catalyst_score": None,
+                    "live_context_adjustment": None,
+                    **intel,
+                }
+                return json.dumps(snap), str(intel.get("mtf_state") or "unknown")
+
+            broker_synced = 0
+            if {"live_exchange_fills", "strategy_order_intents", "trade_learning_outcomes"} <= tables:
+                b_rows = conn.execute(
+                    """
+                    SELECT b.mystic_trade_id, b.symbol, i.engine_id, i.setup,
+                           MIN(COALESCE(b.event_ts_submitted, b.event_ts_exchange)) AS entry_ts,
+                           MAX(s.event_ts_exchange) AS exit_ts,
+                           SUM(o.net_profit_usd) AS net_usd,
+                           SUM(o.quantity * o.entry_price) AS basis_usd
+                    FROM (SELECT DISTINCT mystic_trade_id, symbol, client_order_id, event_ts_submitted, event_ts_exchange FROM live_exchange_fills WHERE side='BUY') b
+                    JOIN strategy_order_intents i ON i.trade_id = b.mystic_trade_id AND i.side = 'BUY'
+                    JOIN (SELECT DISTINCT mystic_trade_id, exchange_order_id, event_ts_exchange FROM live_exchange_fills WHERE side='SELL' AND exchange_order_id IS NOT NULL) s
+                      ON s.mystic_trade_id = b.mystic_trade_id
+                    JOIN trade_learning_outcomes o
+                      ON o.event_key = 'live-close:' || s.exchange_order_id
+                     AND o.mode = 'live' AND COALESCE(o.manual_sell_flag, 0) = 0 AND COALESCE(o.realized_profit_unknown, 0) = 0
+                    GROUP BY b.mystic_trade_id
+                    """
+                ).fetchall()
+                for b_id, raw_sym, eng_id, _setup, entry_ts, exit_ts, net_usd, basis_usd in b_rows:
+                    tid = f"broker-close:{b_id}"
+                    if tid in existing or not entry_ts or not basis_usd or float(basis_usd) <= 0:
+                        continue
+                    sym_u = _norm_symbol(raw_sym)
+                    ctx_json, reg = _causal_ctx_json(sym_u, float(entry_ts))
+                    if ctx_json is None:
+                        continue
+                    strat = "scalp" if "SCALP" in str(eng_id or "").upper() else "day"
+                    record_trade_outcome(
+                        trading_db_path,
+                        trade_id=tid,
+                        buy_trade_id=str(b_id),
+                        symbol=sym_u,
+                        strategy=strat,
+                        realized_pnl_pct=float(net_usd) / float(basis_usd),
+                        hold_seconds=max(0, round(float(exit_ts or entry_ts) - float(entry_ts))),
+                        exit_reason="BROKER_VERIFIED_CLOSE",
+                        mfe_pct=None,
+                        mae_pct=None,
+                        market_regime=reg,
+                        context_snapshot_json=ctx_json,
+                        execution_mode="broker",
+                    )
+                    existing.add(tid)
+                    broker_synced += 1
+
+            paper_synced = 0
+            if paper_db_path and Path(paper_db_path).is_file():
+                with contextlib.closing(sqlite3.connect(f"file:{paper_db_path}?mode=ro", uri=True, timeout=3.0)) as pconn:
+                    ptables = {r[0] for r in pconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+                    if {"paper_trades", "paper_positions"} <= ptables:
+                        rem_map = {r[0]: (int(r[1] or 0), float(r[2] or 0.0), str(r[3] or "")) for r in pconn.execute("SELECT opportunity, dust, quantity, exit_reason FROM paper_positions")}
+                        by_opp: dict[str, list[tuple]] = {}
+                        for leg in pconn.execute("SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, exit_reason FROM paper_trades ORDER BY filled, id"):
+                            by_opp.setdefault(str(leg[0]), []).append(tuple(leg))
+                        for opp, legs in by_opp.items():
+                            tid = f"paper-close:{opp}"
+                            if tid in existing or len(legs) < 2 or legs[0][1] != "BUY":
+                                continue
+                            rem = rem_map.get(opp)
+                            sym_u = _norm_symbol(legs[0][8])
+                            sold_qty = sum(float(x[2]) for x in legs[1:] if x[1] == "SELL")
+                            if rem is not None:
+                                is_dust, rqty, rexit = rem
+                                if not (is_dust and rexit and rqty <= venue_step_size(sym_u) * 1.01):
+                                    continue
+                            full_basis = float(legs[0][2]) * float(legs[0][3]) + float(legs[0][4])
+                            if full_basis <= 0 or sold_qty <= 0:
+                                continue
+                            basis = full_basis * (sold_qty / float(legs[0][2]))
+                            net = sum(float(x[6] or 0.0) for x in legs[1:] if x[1] == "SELL")
+                            entry_ts = float(legs[0][5])
+                            exit_ts = float(legs[-1][5])
+                            ctx_json, reg = _causal_ctx_json(sym_u, entry_ts)
+                            if ctx_json is None:
+                                continue
+                            strat = "scalp" if "SCALP" in str(legs[0][7] or "").upper() else "day"
+                            record_trade_outcome(
+                                trading_db_path,
+                                trade_id=tid,
+                                buy_trade_id=opp,
+                                symbol=sym_u,
+                                strategy=strat,
+                                realized_pnl_pct=net / basis,
+                                hold_seconds=max(0, round(exit_ts - entry_ts)),
+                                exit_reason=str(legs[-1][9] or "PAPER_VERIFIED_CLOSE"),
+                                mfe_pct=None,
+                                mae_pct=None,
+                                market_regime=reg,
+                                context_snapshot_json=ctx_json,
+                                execution_mode="paper",
+                            )
+                            existing.add(tid)
+                            paper_synced += 1
+            return {"broker_synced": broker_synced, "paper_synced": paper_synced}
+    except Exception as exc:
+        logger.debug("sync_historical_outcomes_to_role_learner skipped: %s", exc)
+        return {"broker_synced": 0, "paper_synced": 0}
+
+
 __all__ = [
     "CONFIDENCE_FULL_SAMPLES",
     "MIN_OUTCOME_SAMPLES",
@@ -521,4 +759,5 @@ __all__ = [
     "get_learned_adjustment",
     "get_learning_stats",
     "record_trade_outcome",
+    "sync_historical_outcomes_to_role_learner",
 ]

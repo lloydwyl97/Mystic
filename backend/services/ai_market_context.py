@@ -40,6 +40,7 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 import numpy as np
@@ -692,14 +693,58 @@ class AIMarketContextService:
         published = 0
         per_sym_dt: list[tuple[str, float, float]] = []  # symbol, secs, age_pre
 
-        # Pre-extract 1h/4h/1d OHLCV rows for BTC + 4h universe breadth for integrated MTF intelligence
+        def _sqlite_ohlcv_fallback(symbol_usdt: str, interval: str, limit: int = 120) -> list | None:
+            """Read-only fallback to local feature_ohlcv when cached REST candles are transiently unavailable."""
+            db_path = str(DATABASE_PATH)
+            if not Path(db_path).is_file():
+                return None
+            base = symbol_usdt.upper().replace("/", "").replace("-", "")
+            if base.endswith("USDT"):
+                base = base[:-4]
+            variants = (f"{base}-USDT", f"{base}/USDT", f"{base}USDT")
+            try:
+                with contextlib.closing(sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)) as conn:
+                    rows = conn.execute(
+                        """
+                        SELECT ts, open, high, low, close, volume
+                        FROM feature_ohlcv
+                        WHERE symbol IN (?,?,?) AND interval = ?
+                        ORDER BY ts DESC LIMIT ?
+                        """,
+                        (*variants, interval, int(limit)),
+                    ).fetchall()
+                if not rows:
+                    return None
+                out = []
+                for raw_ts, op, hi, lo, cl, vol in reversed(rows):
+                    if isinstance(raw_ts, (int, float)):
+                        ms = int(raw_ts if raw_ts > 1e12 else raw_ts * 1000)
+                    else:
+                        s = str(raw_ts).strip().replace("Z", "+00:00")
+                        dt = datetime.fromisoformat(s)
+                        if dt.tzinfo is None:
+                            dt = dt.replace(tzinfo=timezone.utc)
+                        ms = int(dt.timestamp() * 1000)
+                    out.append([ms, float(op), float(hi), float(lo), float(cl), float(vol or 0.0)])
+                return out or None
+            except Exception:
+                return None
+
+        async def _ensure_ohlcv_rows(symbol_usdt: str, interval: str, rows: list | None, min_bars: int, limit: int = 120) -> list | None:
+            if rows and len(rows) >= min_bars:
+                return rows
+            fb = await asyncio.to_thread(_sqlite_ohlcv_fallback, symbol_usdt, interval, limit)
+            if fb and len(fb) > len(rows or ()):
+                return fb
+            return rows
+
         btc_bundle_raw: dict = {}
         with contextlib.suppress(Exception):
             ccxt_btc = _to_ccxt("BTCUSDT")
             btc_bundle_raw = await async_read_cached_day_active_bundle(ccxt_btc) or {}
-        btc_rows_1h: list | None = btc_bundle_raw.get("1h") if btc_bundle_raw else None
-        btc_rows_4h: list | None = btc_bundle_raw.get("4h") if btc_bundle_raw else None
-        btc_rows_1d: list | None = btc_bundle_raw.get("1d") if btc_bundle_raw else None
+        btc_rows_1h: list | None = await _ensure_ohlcv_rows("BTCUSDT", "1h", btc_bundle_raw.get("1h") if btc_bundle_raw else None, 25, 120)
+        btc_rows_4h: list | None = await _ensure_ohlcv_rows("BTCUSDT", "4h", btc_bundle_raw.get("4h") if btc_bundle_raw else None, 10, 60)
+        btc_rows_1d: list | None = await _ensure_ohlcv_rows("BTCUSDT", "1d", btc_bundle_raw.get("1d") if btc_bundle_raw else None, 10, 40)
         broad_24h_change = float(np.mean(_top4_changes)) if _top4_changes else 0.0
         _u4_scores = [float(mtf_by_sym[s].get("4h", {}).get("ema_align", 0.5)) for s in _top4_usdt if isinstance(mtf_by_sym.get(s), dict) and mtf_by_sym[s].get("4h", {}).get("bars", 0) > 3]
         universe_breadth_4h = float(np.mean([1.0 if v >= 0.5 else 0.0 for v in _u4_scores])) if _u4_scores else float(top4_breadth)
@@ -869,10 +914,10 @@ class AIMarketContextService:
                         sym_bundle_raw: dict = {}
                         with contextlib.suppress(Exception):
                             sym_bundle_raw = await async_read_cached_day_active_bundle(_to_ccxt(symbol)) or {}
-                        sym_rows_15m = sym_bundle_raw.get("15m") if sym_bundle_raw else None
-                        sym_rows_1h = sym_bundle_raw.get("1h") if sym_bundle_raw else None
-                        sym_rows_4h = sym_bundle_raw.get("4h") if sym_bundle_raw else None
-                        sym_rows_1d = sym_bundle_raw.get("1d") if sym_bundle_raw else None
+                        sym_rows_15m = await _ensure_ohlcv_rows(symbol, "15m", sym_bundle_raw.get("15m") if sym_bundle_raw else None, 10, 60)
+                        sym_rows_1h = await _ensure_ohlcv_rows(symbol, "1h", sym_bundle_raw.get("1h") if sym_bundle_raw else None, 25, 120)
+                        sym_rows_4h = await _ensure_ohlcv_rows(symbol, "4h", sym_bundle_raw.get("4h") if sym_bundle_raw else None, 10, 60)
+                        sym_rows_1d = await _ensure_ohlcv_rows(symbol, "1d", sym_bundle_raw.get("1d") if sym_bundle_raw else None, 10, 40)
 
                         # Approximate 2h notional volume from last ~120 1m bars
                         vol_2h = 0.0
