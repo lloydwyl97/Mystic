@@ -204,11 +204,19 @@ def resolve_learning_labels(db_path: str) -> None:
         except Exception:
             logger.warning("MARKOUT_RESOLVE_FAILED", exc_info=True)
         try:
-            from backend.services.continuation_backfill import fold_recent_advantages
+            from backend.services.continuation_backfill import fold_recent_advantages, fold_verified_paper_advantages
 
             fold_recent_advantages(db_path)
+            fold_verified_paper_advantages(db_path)
         except Exception:
             logger.warning("CONTINUATION_FOLD_FAILED", exc_info=True)
+        try:
+            from backend.services.scalp_v2.continuation_value import fold_due, fold_verified_paper
+
+            fold_due(db_path, start_build=False)
+            fold_verified_paper(db_path)
+        except Exception:
+            logger.warning("SCALP_VALUE_FOLD_FAILED", exc_info=True)
         try:
             from backend.services.continuation_checkpoint import maybe_checkpoint_live_surface
 

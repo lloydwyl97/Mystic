@@ -763,6 +763,144 @@ def bootstrap(db_path: str) -> bool:
     return True
 
 
+def fold_verified_paper(db_path: str, *, now: float | None = None) -> int:
+    """Fold verified-paper SCALP decisions into the installed value model, once each.
+
+    The label is the later executable net minus the net known at the decision.
+    Entry-claim features stay zero because a verified paper fill does not carry
+    that candidate vector. Shared path terms (net, excursion, giveback, age) update.
+    """
+    from pathlib import Path
+
+    from backend.config.trading_economics import ESTIMATED_ROUNDTRIP_COST
+    from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
+
+    paper = Path(db_path).resolve().with_name("verified_paper_execution.db")
+    if not paper.is_file():
+        return 0
+    moment = float(now if now is not None else time.time())
+    model = load_model(db_path, fresh=True)
+    if model is None:
+        return 0
+    try:
+        source = sqlite3.connect(f"file:{paper}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return 0
+    source.row_factory = sqlite3.Row
+    try:
+        tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"paper_position_state", "paper_position_decisions", "paper_trades"} <= tables:
+            return 0
+        states = list(source.execute("SELECT opportunity, symbol, setup FROM paper_position_state WHERE engine_id='SCALP_V2' AND lifecycle='scalp_managed_v1'"))
+        buys = {str(row["opportunity"]): row for row in source.execute("SELECT opportunity, price, filled FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled")}
+        grouped: dict[str, list] = {}
+        for row in source.execute("SELECT opportunity, evaluated_at, features_json FROM paper_position_decisions ORDER BY evaluated_at"):
+            grouped.setdefault(str(row["opportunity"]), []).append(row)
+    except sqlite3.Error:
+        return 0
+    finally:
+        source.close()
+    pending: list[Label] = []
+    keys: list[tuple] = []
+    for state in states:
+        opportunity = str(state["opportunity"])
+        buy = buys.get(opportunity)
+        decisions = grouped.get(opportunity) or []
+        if buy is None or not decisions:
+            continue
+        try:
+            entry = float(buy["price"])
+            entered = float(buy["filled"])
+        except (TypeError, ValueError):
+            continue
+        if entry <= 0 or entered <= 0:
+            continue
+        bars = ohlcv_bars_1m(db_path, str(state["symbol"]), entered, moment + 120.0)
+        for decision in decisions:
+            try:
+                features = json.loads(decision["features_json"] or "{}")
+                mark = float(features.get("mark") or 0.0)
+                when = float(decision["evaluated_at"])
+            except (TypeError, ValueError):
+                continue
+            if mark <= 0 or when < entered or when > moment:
+                continue
+            gross = (mark - entry) / entry - float(ESTIMATED_ROUNDTRIP_COST)
+            state_now = {
+                "net": gross,
+                "mfe": max(0.0, float(features.get("mfe") or 0.0)),
+                "mae": max(0.0, float(features.get("mae") or 0.0)),
+                "giveback": max(0.0, float(features.get("mfe") or 0.0) - max((mark - entry) / entry, 0.0)),
+                "age_min": max(0.0, when - entered) / 60.0,
+            }
+            encoded = vector(state_now, {}, str(state["symbol"]), str(state["setup"] or ""), "")
+            for horizon in HORIZONS_SEC:
+                target = when + horizon
+                if target > moment:
+                    continue
+                close = None
+                for opened, _op, _hi, _lo, px in bars:
+                    if opened <= target < opened + 60.0 and opened + 60.0 <= moment + 1e-6 and px > 0:
+                        close = float(px)
+                        break
+                if close is None:
+                    continue
+                later = (close - entry) / entry - float(ESTIMATED_ROUNDTRIP_COST)
+                advantage = later - gross
+                if not math.isfinite(advantage):
+                    continue
+                pending.append((horizon, encoded, advantage, target, 1.0))
+                keys.append((opportunity, when, horizon, advantage))
+    if not pending:
+        return 0
+    conn = sqlite3.connect(db_path, timeout=30)
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS continuation_advantage_log (
+                engine_id TEXT NOT NULL, trade_id TEXT NOT NULL, snapshot_time REAL NOT NULL,
+                horizon INTEGER NOT NULL, PRIMARY KEY (engine_id, trade_id, snapshot_time, horizon)
+            )
+            """
+        )
+        have = {str(row[1]) for row in conn.execute("PRAGMA table_info(continuation_advantage_log)")}
+        for name, decl in (("advantage", "REAL"), ("label_time", "REAL")):
+            if name not in have:
+                conn.execute(f"ALTER TABLE continuation_advantage_log ADD COLUMN {name} {decl}")
+        fresh: list[Label] = []
+        for (opportunity, when, horizon, advantage), label in zip(keys, pending, strict=True):
+            cur = conn.execute(
+                """
+                INSERT OR IGNORE INTO continuation_advantage_log (engine_id, trade_id, snapshot_time, horizon, advantage, label_time)
+                VALUES ('SCALP_V2', ?, ?, ?, ?, ?)
+                """,
+                (f"vpaper:{opportunity}", when, horizon, advantage, label[3]),
+            )
+            if cur.rowcount == 1:
+                fresh.append(label)
+        if not fresh:
+            conn.commit()
+            return 0
+        folded = model.fold(fresh, moment)
+        model.meta.update({"verified_paper_folded": folded, "verified_paper_folded_at": moment})
+        conn.execute(
+            """
+            INSERT INTO adaptive_linear_model (engine_id, model, payload, updated_at)
+            VALUES (?, ?, ?, ?)
+            ON CONFLICT(engine_id, model) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
+            """,
+            (SCALP_ENGINE, model_key(), json.dumps(model.to_payload(), separators=(",", ":")), f"{moment:.3f}"),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return 0
+    finally:
+        conn.close()
+    _CACHE.pop(db_path, None)
+    return len(fresh)
+
+
 def fold_due(db_path: str, *, now: float | None = None, start_build: bool = True) -> int:
     """Fold labels whose horizon elapsed since the model's clock.
 

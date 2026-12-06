@@ -309,7 +309,7 @@ def _resolve_causal_mtf_context(
     return {}, 0.0
 
 
-def _closed_paper_roundtrips(paper_path: Path | None, before: float) -> list[dict]:
+def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path: Path | None = None) -> list[dict]:
     """Read-only scan of completed paper round-trips closed strictly before `before`."""
     if paper_path is None or not paper_path.is_file():
         return []
@@ -362,8 +362,26 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float) -> list[dic
                 strat = PAPER_SERIES.get(str(drow[3] or ""))
                 if not strat:
                     continue
+                net_return = net_usd / basis
+                closed_at = last_fill
                 if not counts_for_fixed_horizon(db, opp):
-                    continue
+                    from backend.services.paper_position_management import horizon_mark_return, verified_horizon_seconds
+
+                    if market_path is None:
+                        continue
+                    rebuilt = horizon_mark_return(
+                        str(market_path),
+                        symbol=sym,
+                        entry_time=float(legs[0][5] or 0.0),
+                        entry_price=float(legs[0][3] or 0.0),
+                        quantity=buy_qty,
+                        entry_fee=float(legs[0][4] or 0.0),
+                        horizon_sec=verified_horizon_seconds(str(drow[1] or "")),
+                        before=float(before),
+                    )
+                    if rebuilt is None:
+                        continue
+                    net_return, closed_at = rebuilt
                 out.append(
                     {
                         "opportunity": opp,
@@ -371,8 +389,8 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float) -> list[dic
                         "symbol": sym.upper().replace("/", "").replace("-", "").removesuffix("USDT"),
                         "strategy": strat,
                         "decision_at": float(drow[4] or 0.0),
-                        "closed_at": last_fill,
-                        "net_return": net_usd / basis,
+                        "closed_at": closed_at,
+                        "net_return": net_return,
                     }
                 )
     except (sqlite3.Error, TypeError, ValueError):
@@ -738,7 +756,11 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         except Exception:
             market_mtf_map = {}
 
-    closed_rts = _closed_paper_roundtrips(Path(paper_path) if paper_path is not None else None, float(decision))
+    closed_rts = _closed_paper_roundtrips(
+        Path(paper_path) if paper_path is not None else None,
+        float(decision),
+        Path(market_path) if market_path is not None else None,
+    )
     missing_sigs = [sig for sig in signals if sig.opportunity_id not in sealed_rows]
     inline_models = (
         _inline_causal_paper_models(

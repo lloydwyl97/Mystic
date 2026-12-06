@@ -1626,6 +1626,139 @@ def fold_advantages_once(db_path: str, labels: list[AdvantageLabel]) -> int:
     return folded
 
 
+def fold_verified_paper_advantages(market_db: str, *, now: float | None = None) -> int:
+    """Fold elapsed hold-advantage labels from the verified paper book into the live surface.
+
+    Snapshots are the recorded HOLD/SELL decisions. The label is the later
+    executable net minus the net known at that decision. A horizon that has
+    not closed is omitted. The same decision is folded once.
+    """
+    from pathlib import Path
+
+    paper = Path(market_db).resolve().with_name("verified_paper_execution.db")
+    if not paper.is_file():
+        return 0
+    moment = float(now if now is not None else time.time())
+    try:
+        source = sqlite3.connect(f"file:{paper}?mode=ro", uri=True, timeout=5)
+    except sqlite3.Error:
+        return 0
+    source.row_factory = sqlite3.Row
+    try:
+        tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        if not {"paper_position_state", "paper_position_decisions", "paper_trades"} <= tables:
+            return 0
+        states = list(
+            source.execute(
+                """
+                SELECT opportunity, engine_id, symbol, setup, anchor, atr_15m, opened, lifecycle
+                FROM paper_position_state
+                WHERE lifecycle IN ('day_structure_managed_v1', 'day_verified_managed_v1', 'scalp_managed_v1')
+                """
+            )
+        )
+        buys = {str(row["opportunity"]): row for row in source.execute("SELECT opportunity, price, filled, fee FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled, id")}
+        grouped: dict[str, list[sqlite3.Row]] = {}
+        for row in source.execute("SELECT opportunity, evaluated_at, features_json FROM paper_position_decisions ORDER BY evaluated_at"):
+            grouped.setdefault(str(row["opportunity"]), []).append(row)
+    except sqlite3.Error:
+        return 0
+    finally:
+        source.close()
+    positions: list[Position] = []
+    for state in states:
+        opportunity = str(state["opportunity"])
+        buy = buys.get(opportunity)
+        decisions = grouped.get(opportunity) or []
+        if buy is None or not decisions:
+            continue
+        try:
+            entry = float(buy["price"])
+            entered = float(buy["filled"])
+        except (TypeError, ValueError):
+            continue
+        if entry <= 0 or entered <= 0:
+            continue
+        snapshots: list[Snapshot] = []
+        for decision in decisions:
+            try:
+                features = json.loads(decision["features_json"] or "{}")
+                mark = float(features.get("mark") or 0.0)
+                when = float(decision["evaluated_at"])
+            except (TypeError, ValueError):
+                continue
+            if mark <= 0 or when < entered or when > moment:
+                continue
+            high = float(features.get("high_water") or mark)
+            snapshots.append(
+                Snapshot(
+                    time=when,
+                    net=_net(entry, mark),
+                    mark=mark,
+                    mfe=max(0.0, float(features.get("mfe") or 0.0)),
+                    mae=max(0.0, float(features.get("mae") or 0.0)),
+                    hold_sec=max(0.0, when - entered),
+                    high_water=max(high, mark),
+                )
+            )
+        if not snapshots:
+            continue
+        engine = str(state["engine_id"] or "").upper()
+        if engine != DAY_ENGINE:
+            continue
+        positions.append(
+            Position(
+                engine=engine,
+                trade_id=f"vpaper:{opportunity}",
+                symbol=str(state["symbol"] or ""),
+                setup=str(state["setup"] or ""),
+                regime="",
+                entry_price=entry,
+                entry_time=entered,
+                exit_time=None,
+                exit_price=None,
+                exit_reason="",
+                atr=float(state["atr_15m"] or 0.0),
+                anchor=float(state["anchor"] or 0.0),
+                snapshots=snapshots,
+                closed=False,
+            )
+        )
+    if not positions:
+        return 0
+    span: dict[str, tuple[float, float]] = {}
+    for position in positions:
+        start, end = span.get(position.symbol, (position.entry_time, moment))
+        span[position.symbol] = (min(start, position.entry_time), max(end, moment))
+    bars_cache = {symbol: ohlcv_bars_1m(market_db, symbol, start, end + 120.0) for symbol, (start, end) in span.items()}
+    labels: list[AdvantageLabel] = []
+    for position in positions:
+        found, _skipped = advantage_labels_for(position, bars_cache.get(position.symbol, []), as_of=moment)
+        labels.extend(found)
+    if not labels:
+        return 0
+    earliest = min(item.snapshot_time for item in labels)
+    conn = _connect(market_db)
+    try:
+        from backend.services.continuation_checkpoint import ensure_event_columns
+
+        ensure_event_columns(conn)
+        conn.commit()
+        known = {
+            (row[0], row[1], float(row[2]), int(row[3]))
+            for row in conn.execute(
+                "SELECT engine_id, trade_id, snapshot_time, horizon FROM continuation_advantage_log WHERE snapshot_time>=?",
+                (earliest - 1.0,),
+            )
+        }
+    finally:
+        conn.close()
+    fresh = [item for item in labels if (item.engine, item.trade_id, item.snapshot_time, item.horizon) not in known]
+    if not fresh:
+        return 0
+    return fold_advantages_once(market_db, fresh)
+
+
 def persist_advantage(state_db: str, labels: list[AdvantageLabel]) -> dict[str, int]:
     wrote = {DAY_ENGINE: 0, SCALP_ENGINE: 0}
     for item in labels:

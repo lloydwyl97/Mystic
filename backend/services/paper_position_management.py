@@ -97,10 +97,58 @@ def lifecycle_for(engine_id: str, setup: str) -> str:
 _HORIZON_EXITS = frozenset({"DAY_V2_VERIFIED_HORIZON_EXIT", "SCALP_V2_VERIFIED_HORIZON_EXIT"})
 
 
+def verified_horizon_seconds(engine_id: str) -> int:
+    """Original fixed contract: 60 minutes for DAY, 30 minutes for SCALP."""
+    return 1800 if str(engine_id or "").upper() == "SCALP_V2" else 3600
+
+
+def horizon_mark_return(
+    market_db: str,
+    *,
+    symbol: str,
+    entry_time: float,
+    entry_price: float,
+    quantity: float,
+    entry_fee: float,
+    horizon_sec: int,
+    before: float,
+) -> tuple[float, float] | None:
+    """Fixed-horizon net return from the entry fill and the later 1m close.
+
+    The close is used only after that bar has closed, and only when ``before``
+    is past it. The early exit price is not an input. Returns ``(net_return, label_time)``.
+    """
+    from backend.config.trading_economics import TAKER_FEE
+    from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
+
+    moment = float(entry_time) + int(horizon_sec)
+    if not (entry_price > 0 and quantity > 0 and moment < float(before)):
+        return None
+    try:
+        bars = ohlcv_bars_1m(market_db, symbol, moment - 180.0, moment + 180.0)
+    except (OSError, sqlite3.Error):
+        return None
+    close = None
+    label_time = None
+    for opened, _op, _hi, _lo, px in bars:
+        if opened <= moment < opened + 60.0 and opened + 60.0 <= float(before) + 1e-6 and px > 0:
+            close = float(px)
+            label_time = float(opened + 60.0)
+    if close is None or label_time is None:
+        return None
+    basis = quantity * entry_price + max(0.0, entry_fee)
+    proceeds = quantity * close
+    net = proceeds - proceeds * float(TAKER_FEE) - basis
+    if basis <= 0 or not math.isfinite(net):
+        return None
+    return net / basis, label_time
+
+
 def counts_for_fixed_horizon(conn: sqlite3.Connection, opportunity: str) -> bool:
     """Clock exits of the verified contracts stay in the fixed-horizon learner.
 
-    Structure trades and early managed exits do not.
+    Structure trades and early managed exits do not. Callers that still need
+    the original horizon label reconstruct it from later market marks.
     """
     try:
         exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_position_state'").fetchone()
@@ -299,9 +347,10 @@ def continuation_terminal(
 ) -> float | None:
     """Terminal net of holding, in the same units as unrealized net.
 
-    The continuation surface stores the advantage of holding versus liquidating
-    now. Adding that advantage to the liquidation value is the terminal. A
-    missing surface holds. The last one-minute return is not used as a terminal.
+    DAY reads the installed continuation surface with its installed aggregator.
+    SCALP reads the installed short-horizon value model. Adding that advantage
+    to the liquidation value is the terminal. A missing model holds. The last
+    one-minute return is not used as a terminal.
     """
     try:
         probe = sqlite3.connect(f"file:{market_path}?mode=ro", uri=True, timeout=0)
@@ -316,7 +365,7 @@ def continuation_terminal(
     if ready is None:
         return None
     try:
-        from backend.services.continuation_surface import state_features, surface_advantage
+        from backend.services.continuation_surface import state_features
 
         features = state_features(
             entry=entry,
@@ -328,7 +377,25 @@ def continuation_terminal(
             prev_net=None,
             age_sec=age_sec,
         )
-        advantage = surface_advantage(market_path, engine_id, symbol, setup, "", features, now)
+        engine = str(engine_id or "").upper()
+        if engine == "SCALP_V2":
+            from backend.services.scalp_v2 import continuation_value
+
+            read = continuation_value.value(market_path, symbol, setup, "", features, {})
+            advantage = None if read is None else read.get("advantage")
+        else:
+            from backend.services.continuation_surface import installed_aggregator, surface_advantage
+
+            advantage = surface_advantage(
+                market_path,
+                engine_id,
+                symbol,
+                setup,
+                "",
+                features,
+                now,
+                how=installed_aggregator(market_path, engine),
+            )
     except Exception:
         return None
     if advantage is None:

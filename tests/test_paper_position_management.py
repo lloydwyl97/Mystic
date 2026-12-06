@@ -189,3 +189,191 @@ def test_managed_outcome_is_stored_once_and_excluded_from_fixed_horizon_ids(tmp_
         frozen={"pm_lifecycle": "fixed_horizon_v1"},
     )
     assert "OLD1" not in managed_opportunities(db)
+
+
+def test_thesis_confirmation_does_not_delay_learned_or_runner_exits() -> None:
+    now = 1_800_000_000.0
+    learned = evaluate_day_v2_exit(
+        engine_id="DAY_V2",
+        entry_price=100.0,
+        current_price=99.7,
+        bar_low=99.6,
+        highest_price=101.0,
+        atr_at_entry=2.0,
+        structural_anchor=99.8,
+        target_price=104.0,
+        entry_time=now - 50 * 60,
+        estimated_roundtrip_cost=0.00066,
+        setup="HTF_TREND_PULLBACK",
+        atr_1h_at_entry=1.0,
+        objective_structural=104.0,
+        expected_terminal_net=-0.02,
+        now=now,
+    )
+    assert learned is not None and learned["reason"] == "DAY_V2_LEARNED_CONTINUATION"
+
+
+def test_day_terminal_uses_the_installed_aggregator(tmp_path, monkeypatch) -> None:
+    market = tmp_path / "market.db"
+    conn = sqlite3.connect(market)
+    conn.execute("CREATE TABLE adaptive_linear_model (engine_id TEXT, model TEXT, payload TEXT, updated_at TEXT)")
+    conn.commit()
+    conn.close()
+    seen: dict[str, str] = {}
+
+    def _surface(*_args, **kwargs):
+        seen["how"] = kwargs.get("how", "")
+        return 0.01
+
+    monkeypatch.setattr("backend.services.continuation_surface.surface_advantage", _surface)
+    monkeypatch.setattr("backend.services.continuation_surface.installed_aggregator", lambda *_a, **_k: "tactical")
+    from backend.services.paper_position_management import continuation_terminal
+
+    value = continuation_terminal(
+        str(market),
+        engine_id="DAY_V2",
+        symbol="BTCUSDT",
+        setup="HTF_TREND_PULLBACK",
+        entry=100.0,
+        mark=101.0,
+        unrealized_net=0.001,
+        mfe=0.01,
+        mae=0.0,
+        high_water=101.0,
+        age_sec=120.0,
+        now=1_800_000_000.0,
+    )
+    assert seen["how"] == "tactical"
+    assert value is not None and abs(value - 0.011) < 1e-9
+
+
+def test_scalp_terminal_uses_the_value_model(tmp_path, monkeypatch) -> None:
+    market = tmp_path / "market.db"
+    conn = sqlite3.connect(market)
+    conn.execute("CREATE TABLE adaptive_linear_model (engine_id TEXT, model TEXT, payload TEXT, updated_at TEXT)")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr("backend.services.scalp_v2.continuation_value.value", lambda *_a, **_k: {"advantage": -0.02})
+    from backend.services.paper_position_management import continuation_terminal
+
+    value = continuation_terminal(
+        str(market),
+        engine_id="SCALP_V2",
+        symbol="ETHUSDT",
+        setup=SCALP_VERIFIED_LEAD_LAG_SETUP,
+        entry=100.0,
+        mark=101.0,
+        unrealized_net=0.01,
+        mfe=0.02,
+        mae=0.0,
+        high_water=102.0,
+        age_sec=90.0,
+        now=1_800_000_000.0,
+    )
+    assert value is not None and value < 0.01
+
+
+def _paper_book(path, *, exit_reason: str, exit_price: float, exit_pnl: float) -> None:
+    conn = sqlite3.connect(path)
+    conn.executescript(
+        """
+        CREATE TABLE paper_decisions (opportunity TEXT, engine_id TEXT, symbol TEXT, setup TEXT, decision_at REAL, observed_at REAL, result TEXT);
+        CREATE TABLE paper_trades (
+            id INTEGER PRIMARY KEY, opportunity TEXT, side TEXT, quantity REAL, price REAL,
+            fee REAL, filled REAL, pnl REAL, engine_id TEXT, symbol TEXT, setup TEXT, exit_reason TEXT
+        );
+        CREATE TABLE paper_position_state (opportunity TEXT, lifecycle TEXT, engine_id TEXT, symbol TEXT, setup TEXT, anchor REAL, atr_15m REAL, opened REAL);
+        """
+    )
+    entry = 1_700_000_000.0
+    conn.execute(
+        "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
+        ("OPP", "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, entry, entry, "PAPER_FILLED"),
+    )
+    conn.execute(
+        "INSERT INTO paper_trades (opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup, exit_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("OPP", "BUY", 1.0, 100.0, 0.05, entry, None, "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, None),
+    )
+    conn.execute(
+        "INSERT INTO paper_trades (opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup, exit_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
+        ("OPP", "SELL", 1.0, exit_price, 0.05, entry + 600.0, exit_pnl, "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, exit_reason),
+    )
+    conn.execute(
+        "INSERT INTO paper_position_state VALUES (?,?,?,?,?,?,?,?)",
+        ("OPP", "day_verified_managed_v1", "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, 90.0, 1.0, entry),
+    )
+    conn.commit()
+    conn.close()
+
+
+def _minute_bar(path, opened: float, close: float) -> None:
+    conn = sqlite3.connect(path)
+    conn.execute("CREATE TABLE IF NOT EXISTS feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+    stamp = time.strftime("%Y-%m-%d %H:%M:%S", time.gmtime(opened))
+    conn.execute(
+        "INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)",
+        (stamp, "BTC-USDT", "1m", close, close, close, close, 1.0),
+    )
+    conn.commit()
+    conn.close()
+
+
+def test_early_managed_exit_uses_the_later_horizon_mark(tmp_path) -> None:
+    from backend.services.verified_paper_execution import _closed_paper_roundtrips
+
+    paper = tmp_path / "paper.db"
+    market = tmp_path / "market.db"
+    entry = 1_700_000_000.0
+    _paper_book(paper, exit_reason="DAY_V2_LEARNED_CONTINUATION", exit_price=90.0, exit_pnl=-10.0)
+    horizon = entry + 3600.0
+    _minute_bar(market, horizon, 110.0)
+    rows = _closed_paper_roundtrips(paper, horizon + 120.0, market)
+    assert len(rows) == 1
+    assert rows[0]["net_return"] > 0
+
+
+def test_horizon_exit_keeps_the_realized_round_trip(tmp_path) -> None:
+    from backend.services.verified_paper_execution import _closed_paper_roundtrips
+
+    paper = tmp_path / "paper.db"
+    market = tmp_path / "market.db"
+    entry = 1_700_000_000.0
+    _paper_book(paper, exit_reason="DAY_V2_VERIFIED_HORIZON_EXIT", exit_price=90.0, exit_pnl=-10.0)
+    horizon = entry + 3600.0
+    _minute_bar(market, horizon, 110.0)
+    rows = _closed_paper_roundtrips(paper, horizon + 120.0, market)
+    assert len(rows) == 1
+    assert rows[0]["net_return"] < 0
+
+
+def test_verified_paper_hold_updates_the_surface_once(tmp_path) -> None:
+    from backend.services.continuation_backfill import fold_verified_paper_advantages
+
+    root = tmp_path
+    market = root / "mystic_trading.db"
+    paper = root / "verified_paper_execution.db"
+    entry = 1_700_000_000.0
+    conn = sqlite3.connect(paper)
+    conn.executescript(
+        """
+        CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, opportunity TEXT, side TEXT, price REAL, filled REAL, fee REAL);
+        CREATE TABLE paper_position_state (opportunity TEXT, engine_id TEXT, symbol TEXT, setup TEXT, anchor REAL, atr_15m REAL, opened REAL, lifecycle TEXT);
+        CREATE TABLE paper_position_decisions (opportunity TEXT, evaluated_at REAL, features_json TEXT);
+        """
+    )
+    conn.execute("INSERT INTO paper_trades (opportunity, side, price, filled, fee) VALUES (?,?,?,?,?)", ("OPP", "BUY", 100.0, entry, 0.05))
+    conn.execute(
+        "INSERT INTO paper_position_state VALUES (?,?,?,?,?,?,?,?)",
+        ("OPP", "DAY_V2", "BTCUSDT", "HTF_TREND_PULLBACK", 98.0, 0.0, entry, "day_structure_managed_v1"),
+    )
+    conn.execute(
+        "INSERT INTO paper_position_decisions VALUES (?,?,?)",
+        ("OPP", entry + 60.0, '{"mark":100.0,"high_water":100.0,"mfe":0.0,"mae":0.0}'),
+    )
+    conn.commit()
+    conn.close()
+    _minute_bar(market, entry + 60.0 + 900.0, 101.0)
+    first = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
+    second = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
+    assert first >= 1
+    assert second == 0
