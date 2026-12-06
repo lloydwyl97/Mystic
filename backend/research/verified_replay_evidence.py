@@ -381,7 +381,7 @@ def run_paired_validation(trading_path, ledger_path, state_path, *, force_baseli
                     n = alternative["adaptive_groups"].get("ranked", 0)
                     result["genuine_completed_comparisons"][engine] = n
                     if n:
-                        result["status"] = "COMPARISONS_COMPLETED_SHADOW_ONLY"
+                        result["status"] = "COMPARISONS_COMPLETED_PAPER_EVALUATION"
                         result["modeled_adaptive_net_delta_usd"][engine] = alternative["by_engine"][engine]["realized_pnl"] - baseline["by_engine"][engine]["realized_pnl"]
         else:
             result["reason"] = "NO_USABLE_DEPTH" if not depth_watermark[2] else "NO_RECORDED_CAPITAL_SNAPSHOT"
