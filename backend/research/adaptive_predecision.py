@@ -57,7 +57,6 @@ BROKER = "BROKER_EXECUTION"
 UNFUNDED = "UNFUNDED_COUNTERFACTUAL"
 SIMULATED = "EXECUTABLE_DEPTH_SIMULATION"
 PAPER = PAPER_POSTERIOR
-MIN_ECONOMIC_SAMPLES = 5
 PAPER_ENGINES = ENGINE | BTC_PAPER_ENGINES
 PAPER_FIXED_FORECAST = STRATEGY_FIXED_FORECAST | dict.fromkeys(BTC_PAPER_ENGINES, 0.0)
 COMBINED_SCALES = BASE_SCALES + MTF_CONTEXT_SCALES
@@ -1088,15 +1087,9 @@ def _evaluate_and_persist_economics(
         p_eval["shared_capital_closed_batch_delta_usd"] = round(float(sc_closed_delta), 6) if sc_closed_delta is not None else None
         p_eval["shared_capital_closed_batches"] = sc_closed_batches
 
-        # Economic authority rule: only grant paper ranking override authority when forward paper
-        # has >= MIN_ECONOMIC_SAMPLES closed examples AND positive economic lift after fees/shared-capital!
-        econ_proven = bool(
-            len(p_items) >= MIN_ECONOMIC_SAMPLES
-            and (sc_closed_delta is None or sc_closed_delta > 0.0)
-            and (sc_delta is None or sc_delta > 0.0)
-            and (p_eval["improves_over_base"] or (p_eval["base_mae_bps"] is not None and p_eval["structural_mae_bps"] is not None and p_eval["base_mae_bps"] < p_eval["structural_mae_bps"]))
-        )
-        auth_status = "VALIDATED_ACTIVE" if econ_proven else ("SHADOW_ONLY" if shared_cap_comparison is not None else "UNCONSTRAINED_PAPER")
+        # Structural comparison is preserved strictly for economic performance measurement only.
+        # Paper adaptive intelligence has full active decision authority (no SHADOW_ONLY or waiting gate).
+        auth_status = "ACTIVE_PAPER"
         paper_authority_by_engine[engine_id] = auth_status
         p_eval["authority_status"] = auth_status
         out["paper"][engine_id] = p_eval
@@ -1270,6 +1263,21 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
                 shared_cap_comparison=shared_cap_cmp,
             )
             cohorts = PAPER_ENGINES if paper.is_file() else ENGINE
+            engine_mtf_posts = {}
+            for eng_key in ("DAY_V2", "SCALP_V2"):
+                prior_key = "DAY" if eng_key == "DAY_V2" else "SCALP_LAG"
+                epost = _mtf_learner(prior_key)
+                eng_examples = []
+                for st_k, eng_v in PAPER_ENGINES.items():
+                    if eng_v == eng_key:
+                        for item in paper_mtf_training.get(st_k, []):
+                            if item[2] is not None:
+                                eng_examples.append((item[5], item[0], item[1], item[2], item[3]))
+                eng_examples.sort(key=lambda z: (z[0], z[1]))
+                for _, _opp, bx, mx, nret in eng_examples:
+                    epost.update(tuple(bx) + tuple(mx), nret)
+                engine_mtf_posts[eng_key] = epost
+
             for strategy in cohorts:
                 btc_trial = strategy in BTC_PAPER_ENGINES
                 if btc_trial and "BTC" not in features:
@@ -1302,9 +1310,8 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
                         broker_mtf_post.update(tuple(bx) + tuple(mx), nret)
 
                 eng_id = PAPER_ENGINES[strategy]
-                eng_paper_eval = econ_report["paper"].get(eng_id, {})
-                use_mtf_arm = bool(eng_paper_eval.get("improves_over_base"))
-                eng_auth = paper_auth_by_eng.get(eng_id, "UNCONSTRAINED_PAPER")
+                eng_mtf_post = engine_mtf_posts[eng_id]
+                eng_auth = paper_auth_by_eng.get(eng_id, "ACTIVE_PAPER")
 
                 for symbol, x in ({"BTC": features["BTC"]} if btc_trial else features).items():
                     estimate, model = broker_learner.predict(x)
@@ -1316,21 +1323,35 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
                     sym_mtf = live_mtf_by_sym.get(symbol)
                     mtf_vec = sym_mtf["vector"] if sym_mtf else None
                     paper_mtf_est = None
+                    eng_mtf_est = None
                     bo_mtf_est = None
                     if mtf_vec is not None:
                         paper_mtf_est, _ = paper_mtf_post.predict(tuple(x) + tuple(mtf_vec))
+                        eng_mtf_est, _ = eng_mtf_post.predict(tuple(x) + tuple(mtf_vec))
                         bo_mtf_est, _ = broker_mtf_post.predict(tuple(x) + tuple(mtf_vec))
 
-                    chosen_paper_est = paper_mtf_est if (use_mtf_arm and paper_mtf_est is not None and paper_mtf_post.count > 0) else paper_base_est
+                    if mtf_vec is not None and paper_mtf_post.count > 0 and paper_mtf_est is not None:
+                        chosen_paper_est = paper_mtf_est
+                        active_arm = "mtf_integrated"
+                    elif mtf_vec is not None and eng_mtf_post.count > 0 and eng_mtf_est is not None:
+                        chosen_paper_est = eng_mtf_est if paper_learner.count == 0 else (0.5 * paper_base_est + 0.5 * eng_mtf_est)
+                        active_arm = "mtf_engine_pooled"
+                    elif mtf_vec is not None and paper_mtf_est is not None:
+                        chosen_paper_est = paper_mtf_est if paper_learner.count == 0 else (0.5 * paper_base_est + 0.5 * paper_mtf_est)
+                        active_arm = "mtf_integrated"
+                    else:
+                        chosen_paper_est = paper_base_est
+                        active_arm = "base_ohlcv"
+
                     paper_payload = paper_model | {
                         "estimate": chosen_paper_est,
                         "base_estimate": paper_base_est,
                         "mtf_estimate": paper_mtf_est,
-                        "active_arm": "mtf_integrated" if (use_mtf_arm and paper_mtf_est is not None and paper_mtf_post.count > 0) else "base_ohlcv",
+                        "engine_mtf_estimate": eng_mtf_est,
+                        "active_arm": active_arm,
+                        "economic_authority": eng_auth,
                         "training_ids": [t[0] for t in paper_examples],
                     }
-                    if shared_cap_cmp is not None:
-                        paper_payload["economic_authority"] = eng_auth
 
                     model["prediction_id"] = canonical_prediction_id(strategy, symbol, decision)
                     model["broker_training_ids"] = ids

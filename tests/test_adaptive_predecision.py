@@ -316,3 +316,11 @@ def test_separated_broker_outcome_learning_and_economic_cohort_isolation(tmp_pat
     report3 = pre.issue_predecision(broker, ledger, state, clock=lambda: base_ts + 782)
     assert report3["economic_context_evaluation"]["paper"]["DAY_V2"]["evaluated"] == 1
     assert report3["economic_context_evaluation"]["paper"]["DAY_V2"]["by_mtf_state_bps"]
+    assert report3["economic_context_evaluation"]["paper"]["DAY_V2"]["authority_status"] == "ACTIVE_PAPER"
+    assert report3["economic_context_evaluation"]["paper"]["SCALP_V2"]["authority_status"] == "ACTIVE_PAPER"
+    with closing(sqlite3.connect(state)) as db:
+        auths = {r[0] for r in db.execute("SELECT authority_status FROM economic_context_evaluations WHERE cohort='paper'")}
+        assert auths == {"ACTIVE_PAPER"}
+        latest_day = json.loads(db.execute("SELECT model_json FROM adaptive_predecision WHERE strategy='DAY' AND symbol='ETH' ORDER BY decision_at DESC LIMIT 1").fetchone()[0])
+        assert latest_day[pre.PAPER]["economic_authority"] == "ACTIVE_PAPER"
+        assert latest_day[pre.PAPER]["active_arm"] in {"mtf_integrated", "mtf_engine_pooled"}
