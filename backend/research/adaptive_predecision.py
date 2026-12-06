@@ -759,6 +759,7 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
             symbol = _symbol(raw_symbol)
             if strategy is None or PAPER_ENGINES[strategy] != engine or symbol not in SYMBOLS or (strategy in BTC_PAPER_ENGINES) != (symbol == "BTC"):
                 continue
+            counts = review[strategy]
             if _table(source, "paper_position_state"):
                 lifecycle_row = source.execute("SELECT lifecycle FROM paper_position_state WHERE opportunity=?", (opportunity,)).fetchone()
                 lifecycle = str(lifecycle_row[0] or "") if lifecycle_row else ""
@@ -770,7 +771,6 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
                     if not reasons & {"DAY_V2_VERIFIED_HORIZON_EXIT", "SCALP_V2_VERIFIED_HORIZON_EXIT"}:
                         counts["managed_lifecycle_excluded"] += 1
                         continue
-            counts = review[strategy]
             counts["entries"] += 1
             sealed = _sealed(store, {"strategy": strategy, "symbol": symbol, "decision_time_utc": decision})
             if not sealed or not 0 < sealed[1] < decision <= observed < before:
