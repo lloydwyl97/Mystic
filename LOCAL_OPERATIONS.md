@@ -30,8 +30,7 @@ and `start_mystic.sh` stops any lingering instance.
 
 DAY and SCALP are **separate engines**. Dashboard shows them separately; PnL is not mixed.
 
-Requires: Redis running, `.env` with `EXTERNAL_SUPERVISOR_MODE=true`. This VM runs `TRADING_MODE=paper`,
-`SCALP_LIVE=false`; production (Ocean) runs live — see the Ocean operations rule.
+Requires: Redis running, `.env` with `EXTERNAL_SUPERVISOR_MODE=true`. Both local VM and Ocean production run **PAPER trading exclusively** (`TRADING_MODE=paper`, `MYSTIC_VERIFIED_PAPER_ENABLED=true`, all live Binance.US order flags disabled permanently unless explicitly authorized). Adaptive intelligence (`ACTIVE_PAPER`) actively participates in actual paper-trading decisions across `DAY_V2` and `SCALP_V2` (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT`) with **no shadow modes or automatic shadow fallback mechanisms**; structural comparison (`verified_paper_structural.db`) is preserved for performance measurement only.
 
 Note: `live_data_collector.py`, `start_ai_ml_trading.py`, and `start_agent_orchestrator.py` are retired stubs — OHLCV runs in `start_live_market_data.py`. Process-health reports `live_data_collector` under `optional_processes` as `retired_optional`; it is not required for a healthy core stack.
 

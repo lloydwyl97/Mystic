@@ -65,6 +65,7 @@ class SupervisorState:
     backoff_until: dict[str, float] = field(default_factory=dict)
     lost_at: dict[str, float] = field(default_factory=dict)
     recovery_started: dict[str, float] = field(default_factory=dict)
+    last_restart: dict[str, float] = field(default_factory=dict)
     log_offset: int = 0
 
 
@@ -145,6 +146,10 @@ def note_restart(state: SupervisorState, service: str, now: float) -> None:
     stamps.append(now)
     state.restarts[service] = stamps
     state.recovery_started[service] = now
+    state.last_restart[service] = now
+    if service == "core":
+        state.last_restart["portfolio"] = now
+        state.last_restart["market_data"] = now
     if len(stamps) >= STORM_LIMIT:
         state.backoff_until[service] = now + BACKOFF_SEC
 
@@ -248,12 +253,29 @@ class Supervisor:
 
     def _hung(self, alive: set[str], now: float) -> set[str]:
         hung: set[str] = set()
-        recent = now - self.state.recovery_started.get("portfolio", 0.0) < EXIT_HEARTBEAT_STALE_SEC
+        recent = (
+            now
+            - max(
+                self.state.recovery_started.get("portfolio", 0.0),
+                self.state.last_restart.get("portfolio", 0.0),
+                self.state.last_restart.get("core", 0.0),
+            )
+            < EXIT_HEARTBEAT_STALE_SEC
+        )
         if "portfolio" in alive and not recent:
             age = self.portfolio_heartbeat_age()
             if age is not None and age > EXIT_HEARTBEAT_STALE_SEC:
                 hung.add("portfolio")
-        if "market_data" in alive:
+        recent_md = (
+            now
+            - max(
+                self.state.recovery_started.get("market_data", 0.0),
+                self.state.last_restart.get("market_data", 0.0),
+                self.state.last_restart.get("core", 0.0),
+            )
+            < MARKET_DATA_STALE_SEC
+        )
+        if "market_data" in alive and not recent_md:
             age = self.market_heartbeat_age()
             if age is not None and age > MARKET_DATA_STALE_SEC:
                 hung.add("market_data")

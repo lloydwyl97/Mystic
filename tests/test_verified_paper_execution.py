@@ -355,3 +355,64 @@ async def test_prospective_execution_chain_active_mtf_and_continuous_paper_learn
     assert aud_next["opp-sol-2"]["expected_net"] > 0.0
     assert ord_next[0].symbol == "SOLUSDT"
     assert market.read_bytes() == b""
+
+
+def test_active_paper_role_adjustment_isolates_verified_paper_from_legacy_corrupt_rows(tmp_path):
+    from backend.services.market_role_outcome_learner import get_active_paper_role_adjustment, record_trade_outcome
+
+    paper_db = tmp_path / "verified_paper_execution.db"
+    market_db = tmp_path / "mystic_trading.db"
+
+    # Populate market_db with 20 retired legacy rows including -1.0 (-100%) dust write-offs + 1 synced VerifiedPaper trade
+    for i in range(20):
+        record_trade_outcome(
+            market_db,
+            trade_id=f"mystic_sell_BTC/USDT_{i}",
+            buy_trade_id=f"mystic_buy_BTC/USDT_{i}",
+            symbol="BTCUSDT",
+            strategy="day",
+            realized_pnl_pct=-1.0 if i < 5 else -0.02,
+            hold_seconds=600,
+            exit_reason="STOP_LOSS_EXIT",
+            mfe_pct=None,
+            mae_pct=None,
+            market_regime="unknown",
+            context_snapshot_json='{"mtf_state":"sustained_downtrend"}',
+            execution_mode="paper",
+        )
+    record_trade_outcome(
+        market_db,
+        trade_id="paper-close:opp-synced-1",
+        buy_trade_id="opp-synced-1",
+        symbol="BTCUSDT",
+        strategy="day",
+        realized_pnl_pct=0.015,
+        hold_seconds=3600,
+        exit_reason="DAY_V2_VERIFIED_HORIZON_EXIT",
+        mfe_pct=0.015,
+        mae_pct=-0.002,
+        market_regime="countertrend_rebound",
+        context_snapshot_json='{"mtf_state":"countertrend_rebound"}',
+        execution_mode="paper",
+    )
+    # Populate paper_db with the duplicate synced trade + a brand-new VerifiedPaper winning trade
+    for tid, ret in (("paper-close:opp-synced-1", 0.015), ("paper-close:opp-fresh-2", 0.025)):
+        record_trade_outcome(
+            paper_db,
+            trade_id=tid,
+            buy_trade_id=tid,
+            symbol="BTCUSDT",
+            strategy="day",
+            realized_pnl_pct=ret,
+            hold_seconds=3600,
+            exit_reason="DAY_V2_VERIFIED_HORIZON_EXIT",
+            mfe_pct=ret,
+            mae_pct=-0.002,
+            market_regime="countertrend_rebound",
+            context_snapshot_json='{"mtf_state":"countertrend_rebound"}',
+            execution_mode="paper",
+        )
+
+    adj, samples = get_active_paper_role_adjustment([paper_db, market_db], "BTCUSDT", "day", {"mtf_state": "countertrend_rebound"})
+    assert samples == 2
+    assert adj > 0.0

@@ -540,8 +540,14 @@ def get_active_paper_role_adjustment(
     ctx = live_context if isinstance(live_context, dict) else {}
     live_mtf_state = str(ctx.get("mtf_state") or "").strip()
 
-    best_rows: list[tuple] = []
-    best_is_symbol_specific = False
+    verified_sym_rows: list[tuple] = []
+    verified_fam_rows: list[tuple] = []
+    fallback_sym_rows: list[tuple] = []
+    fallback_fam_rows: list[tuple] = []
+    seen_verified_sym: set[str] = set()
+    seen_verified_fam: set[str] = set()
+    seen_fallback_sym: set[str] = set()
+    seen_fallback_fam: set[str] = set()
     feature_cols = list(_FEATURE_NEUTRALS.keys())
 
     for raw_p in paths:
@@ -563,33 +569,55 @@ def get_active_paper_role_adjustment(
                 continue
             avail_feats = [f if f in cols else "NULL" for f in feature_cols]
             mtf_col = "mtf_state" if "mtf_state" in cols else "NULL"
-            q_sym = f"""
-                SELECT realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}
+            tid_col = "trade_id" if "trade_id" in cols else "CAST(id AS TEXT)"
+            sym_col = "symbol" if "symbol" in cols else "''"
+            q_all = f"""
+                SELECT {tid_col}, {sym_col}, realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}
                 FROM market_role_trade_outcomes
-                WHERE execution_mode = 'paper' AND symbol = ?
+                WHERE execution_mode = 'paper'
+                  AND realized_pnl_pct IS NOT NULL
+                  AND ABS(realized_pnl_pct) < 0.50
                   AND (strategy = ? OR strategy LIKE ? || '@%' OR strategy LIKE ? || '_v2%')
                 ORDER BY id ASC
             """
-            rows = conn.execute(q_sym, (sym, family, family, family)).fetchall()
-            if rows:
-                if not best_is_symbol_specific or len(rows) > len(best_rows):
-                    best_rows = rows
-                    best_is_symbol_specific = True
-            elif not best_is_symbol_specific:
-                q_fam = f"""
-                    SELECT realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}
-                    FROM market_role_trade_outcomes
-                    WHERE execution_mode = 'paper'
-                      AND (strategy = ? OR strategy LIKE ? || '@%' OR strategy LIKE ? || '_v2%')
-                    ORDER BY id ASC
-                """
-                rows = conn.execute(q_fam, (family, family, family)).fetchall()
-                if len(rows) > len(best_rows):
-                    best_rows = rows
+            for row in conn.execute(q_all, (family, family, family)):
+                tid = str(row[0] or "")
+                row_sym = _norm_symbol(str(row[1] or ""))
+                payload = row[2:]
+                dedup_key = tid or f"{p}:{len(fallback_fam_rows)}"
+                is_verified_paper = tid.startswith("paper-close:")
+                if is_verified_paper:
+                    if dedup_key not in seen_verified_fam:
+                        seen_verified_fam.add(dedup_key)
+                        verified_fam_rows.append(payload)
+                    if row_sym == sym and dedup_key not in seen_verified_sym:
+                        seen_verified_sym.add(dedup_key)
+                        verified_sym_rows.append(payload)
+                else:
+                    if dedup_key not in seen_fallback_fam:
+                        seen_fallback_fam.add(dedup_key)
+                        fallback_fam_rows.append(payload)
+                    if row_sym == sym and dedup_key not in seen_fallback_sym:
+                        seen_fallback_sym.add(dedup_key)
+                        fallback_sym_rows.append(payload)
         except sqlite3.Error:
             continue
         finally:
             conn.close()
+
+    if verified_sym_rows or verified_fam_rows:
+        if verified_sym_rows:
+            best_rows = verified_sym_rows
+            best_is_symbol_specific = True
+        else:
+            best_rows = verified_fam_rows
+            best_is_symbol_specific = False
+    elif fallback_sym_rows:
+        best_rows = fallback_sym_rows
+        best_is_symbol_specific = True
+    else:
+        best_rows = fallback_fam_rows
+        best_is_symbol_specific = False
 
     n = len(best_rows)
     if n == 0:

@@ -99,6 +99,9 @@ class PaperPolicyComparison:
                 last_bar = last_bar if last_bar is not None else int(time.time()) // 60 * 60 - 60
                 with target:
                     target.execute("INSERT INTO policy_seed VALUES (1,?,?,?,?)", (time.time(), last_bar, last_fill, json.dumps(_measure(target, last_fill))))
+            else:
+                with _connect(primary.path, read_only=True) as adaptive_ro, target:
+                    _reconcile_existing_episodes(adaptive_ro, target)
         self.baseline = VerifiedPaper(primary.market, cash=1, latency=primary.latency, _baseline_path=path)
         self.baseline.filters = primary.filters
         self.baseline.last_exit_check = primary.last_exit_check.copy()
@@ -138,13 +141,28 @@ class PaperPolicyComparison:
             gaps = 0
             for db, arm in ((adaptive, "adaptive_json"), (structural, "structural_json")):
                 last_bar = db.execute("SELECT last_bar FROM paper_account").fetchone()[0]
-                decisions = _decisions(db, keys)
+                bar_keys = {key for key in keys if not _decided_before(db, key, bar + 60)}
+                decisions = _decisions(db, bar_keys)
                 gaps += int(last_bar != bar)
-                gaps += sum(key not in decisions or decisions[key] in _MISSING_EXECUTION for key in keys)
+                gaps += sum(key not in decisions or decisions[key] in _MISSING_EXECUTION for key in bar_keys)
                 marks.append(json.dumps(_metrics(initial, _measure(db, seed["last_fill"]), json.loads(prior[arm]) if prior else None)))
             with structural:
                 _update_episodes(adaptive, structural, after, bar)
                 structural.execute("INSERT OR IGNORE INTO policy_pairs VALUES (?,?,?,?,?)", (bar, time.time(), gaps, *marks))
+
+
+def _decided_before(db, opportunity, decision_at) -> bool:
+    row = db.execute("SELECT decision_at FROM paper_decisions WHERE opportunity=?", (opportunity,)).fetchone()
+    return bool(row is not None and row[0] is not None and round(float(row[0])) < int(decision_at))
+
+
+def _decisions_at(db, opportunities, decision_at):
+    out = {}
+    for key in opportunities:
+        row = db.execute("SELECT result, decision_at FROM paper_decisions WHERE opportunity=?", (key,)).fetchone()
+        if row is not None and (row[1] is None or round(float(row[1])) == int(decision_at)):
+            out[key] = row[0]
+    return out
 
 
 def _decisions(db, opportunities):
@@ -198,6 +216,45 @@ def _resolved_net(db, funded):
     return total
 
 
+def _evaluate_episode_row(adaptive, structural, engine, decision, candidates):
+    raw_keys = list(dict.fromkeys(json.loads(candidates)))
+    a = _decisions_at(adaptive, raw_keys, decision)
+    b = _decisions_at(structural, raw_keys, decision)
+    undecided = {
+        k
+        for k in raw_keys
+        if adaptive.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (k,)).fetchone() is None
+        or structural.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (k,)).fetchone() is None
+    }
+    eval_keys = [k for k in raw_keys if k in a or k in b or k in undecided]
+    if not eval_keys:
+        structural.execute("DELETE FROM policy_episodes WHERE engine_id=? AND decision_at=?", (engine, decision))
+        return
+    outcome, delta = "execution_evidence_missing", None
+    if len(a) == len(eval_keys) and len(b) == len(eval_keys) and not _MISSING_EXECUTION.intersection(a.values()) and not _MISSING_EXECUTION.intersection(b.values()):
+        a_bought, b_bought = _bought(adaptive, a), _bought(structural, b)
+        if all(qty > 0 for qty in (*a_bought.values(), *b_bought.values())):
+            if a_bought.keys() == b_bought.keys() and all(math.isclose(qty, b_bought[key], rel_tol=1e-8, abs_tol=1e-12) for key, qty in a_bought.items()):
+                outcome = "same_funding"
+            else:
+                net_a, net_b = _resolved_net(adaptive, a_bought), _resolved_net(structural, b_bought)
+                if net_a is None or net_b is None:
+                    outcome = "pending_close"
+                else:
+                    outcome, delta = "closed_changed_batches", net_a - net_b
+    structural.execute(
+        """INSERT INTO policy_episodes VALUES (?,?,?,?,?)
+           ON CONFLICT(engine_id,decision_at) DO UPDATE SET candidates_json=excluded.candidates_json,disposition=excluded.disposition,net_delta=excluded.net_delta""",
+        (engine, decision, json.dumps(eval_keys), outcome, delta),
+    )
+
+
+def _reconcile_existing_episodes(adaptive, structural):
+    rows = list(structural.execute("SELECT engine_id, decision_at, candidates_json FROM policy_episodes ORDER BY decision_at ASC"))
+    for engine, decision, candidates in rows:
+        _evaluate_episode_row(adaptive, structural, engine, decision, candidates)
+
+
 def _update_episodes(adaptive, structural, after_bar, through_bar):
     rows = list(structural.execute("SELECT engine_id,decision_at,candidates_json FROM policy_episodes WHERE disposition='pending_close'"))
     rows.extend(
@@ -208,25 +265,7 @@ def _update_episodes(adaptive, structural, after_bar, through_bar):
         )
     )
     for engine, decision, candidates in rows:
-        keys = set(json.loads(candidates))
-        a, b = _decisions(adaptive, keys), _decisions(structural, keys)
-        outcome, delta = "execution_evidence_missing", None
-        if all(len(d) == len(keys) and not _MISSING_EXECUTION.intersection(d.values()) for d in (a, b)):
-            a, b = _bought(adaptive, a), _bought(structural, b)
-            if all(qty > 0 for qty in (*a.values(), *b.values())):
-                if a.keys() == b.keys() and all(math.isclose(qty, b[key], rel_tol=1e-8, abs_tol=1e-12) for key, qty in a.items()):
-                    outcome = "same_funding"
-                else:
-                    net_a, net_b = _resolved_net(adaptive, a), _resolved_net(structural, b)
-                    if net_a is None or net_b is None:
-                        outcome = "pending_close"
-                    else:
-                        outcome, delta = "closed_changed_batches", net_a - net_b
-        structural.execute(
-            """INSERT INTO policy_episodes VALUES (?,?,?,?,?)
-               ON CONFLICT(engine_id,decision_at) DO UPDATE SET disposition=excluded.disposition,net_delta=excluded.net_delta""",
-            (engine, decision, candidates, outcome, delta),
-        )
+        _evaluate_episode_row(adaptive, structural, engine, decision, candidates)
 
 
 def _metrics(seed, latest, previous):

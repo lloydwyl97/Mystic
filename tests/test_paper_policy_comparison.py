@@ -134,3 +134,75 @@ def test_resolved_net_reconciles_completed_sub_step_dust_lot_and_blocks_active_p
         # Active partial (dust=0) must remain unresolved (None)
         db.execute("UPDATE paper_positions SET dust=0 WHERE opportunity='xrp-dust'")
         assert _resolved_net(db, {"xrp-dust": 114.2}) is None
+
+
+@pytest.mark.asyncio
+async def test_15m_bucket_repeat_signals_never_multicount_episodes_or_gaps(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper, "enabled", lambda: True)
+    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    market = tmp_path / "market.db"
+    market.touch()
+    bar = 1796559000
+    runner = paper.VerifiedPaper(market, cash=960, latency={"BUY": 0.0, "SELL": 0.0}, compare=True)
+    with paper._connect(runner.path) as db, db:
+        db.execute("UPDATE paper_account SET started=?,last_bar=?,cash=910,high=970", (bar - 120, bar - 60))
+        db.execute(
+            "INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (paper.DAY, "BTCUSDT", "PAPER_BTC_15M_IMPULSE", "carried", bar - 70, 0.5, 100, 0, 100, 100, 0, None),
+        )
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=1)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 100.0, 0.01
+
+    # Same 15m bucket opportunity IDs emitted on bar, bar+60, and bar+120
+    def same_bucket_signals(at):
+        return [
+            SimpleNamespace(symbol="ETHUSDT", setup=DAY_VERIFIED_LEAD_LAG_SETUP, opportunity_id="DAY-BUCKET-ETH", atr_15m=1, bar_close_ts=at + 60, score=0.02),
+            SimpleNamespace(symbol="SOLUSDT", setup=DAY_VERIFIED_LEAD_LAG_SETUP, opportunity_id="DAY-BUCKET-SOL", atr_15m=1, bar_close_ts=at + 60, score=0.01),
+        ]
+
+    async def inputs(at):
+        return False, {paper.DAY: same_bucket_signals(at)}
+
+    async def fills(_self, symbol, side, qty, _reference, _filters, **_kwargs):
+        stamp = time.time()
+        px = 100 if side == "BUY" else 102 if symbol == "SOLUSDT" else 99
+        return (0.5 if side == "BUY" else qty, px, 0.01, stamp, stamp), ""
+
+    monkeypatch.setattr(paper.VerifiedPaper, "_entry_inputs", lambda _self, at: inputs(at))
+    monkeypatch.setattr(paper.VerifiedPaper, "_try_fill", fills)
+    monkeypatch.setattr(paper, "_paper_priority", lambda _db, signals, _stamp: ("ADAPTIVE_PAPER_PRIORITY", list(reversed(signals)), {}))
+    runner.filters.get_symbol_filters = get_filters
+
+    await runner.entries(bar, ask, cfg)
+    await runner.entries(bar + 60, ask, cfg)
+    await runner.entries(bar + 120, ask, cfg)
+
+    restored = await runner._comparison_runner()
+    for arm in (runner, restored.baseline):
+        with paper._connect(arm.path) as db:
+            p = next(p for p in arm._positions(db) if p["engine_id"] == paper.DAY and p["opportunity"] != "carried")
+        await arm._exit(p, 100, 100, p["opened"] + 3601)
+    await runner.entries(bar + 180, ask, cfg)
+
+    # Inject a legacy phantom episode row and verify startup reconciliation deletes it cleanly
+    with paper._connect(restored.baseline.path) as sdb, sdb:
+        sdb.execute(
+            "INSERT INTO policy_episodes VALUES (?,?,?,?,?)",
+            (paper.DAY, bar + 120, '["DAY-BUCKET-ETH","DAY-BUCKET-SOL"]', "closed_changed_batches", 1.50),
+        )
+    reopened = paper.VerifiedPaper(market, cash=1, latency=runner.latency, compare=True)
+    await reopened._comparison_runner()
+
+    report = comparison_status(runner.path)
+    assert report["paired_bars"] == 4
+    assert report["execution_evidence_gaps"] == 0
+    assert report["by_engine"][paper.DAY]["reordered_batches"] == 1
+    assert report["by_engine"][paper.DAY]["closed_changed_batches"] == 1
+    assert report["by_engine"][paper.DAY]["closed_batch_net_delta_usd"] == pytest.approx(1.50)
+    assert paper.status(market)["engines"][paper.DAY]["adaptive_reorders"] == 1

@@ -772,3 +772,45 @@ def test_backend_app_never_enables_allocation_tracing():
         if isinstance(node, ast.Call) and isinstance(node.func, ast.Attribute) and node.func.attr == "start" and isinstance(node.func.value, ast.Name) and node.func.value.id == "tracemalloc"
     ]
     assert starts == []
+
+
+def test_live_status_verified_paper_mode_reports_active_paper_without_shadow(tmp_path, monkeypatch):
+    from datetime import datetime, timezone
+
+    from backend.services import verified_paper_execution as vpe
+    from backend.services.scalp_v2.live_dashboard import live_status
+
+    for k in ("LIVE_EXECUTION", "LIVE_TRADES_ALLOWED", "FULL_LIVE_CONFIRMED", "SCALP_LIVE", "SCALP_LIVE_ARMED", "SCALP_STRUCTURAL_MODE"):
+        monkeypatch.setenv(k, "false")
+    monkeypatch.delenv("SCALP_STRUCTURAL_MODE", raising=False)
+    monkeypatch.setenv("TRADING_MODE", "paper")
+    monkeypatch.setenv("MYSTIC_TRADING_MODE", "paper")
+    monkeypatch.setenv("EXECUTION_MODE", "paper")
+    monkeypatch.setenv("MYSTIC_VERIFIED_PAPER_ENABLED", "true")
+    monkeypatch.setattr(vpe, "enabled", lambda: True)
+
+    market_db = tmp_path / "mystic_trading.db"
+    market_db.touch()
+    vp_db = tmp_path / "verified_paper_execution.db"
+    today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+    with vpe._connect(vp_db) as db, db:
+        db.executescript(vpe.SCHEMA)
+        db.execute(
+            "INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,opportunity,exit_reason,pnl) "
+            "VALUES ('SCALP_V2','ETHUSDT','BTC_LEAD_LAG_SCALP','SELL',0.15,1450.0,0.04,?,'opp-1','SCALP_V2_VERIFIED_HORIZON_EXIT',5.58)",
+            (f"{today}T12:40:00+00:00",),
+        )
+        db.execute("INSERT INTO paper_positions VALUES ('SCALP_V2','XRPUSDT','BTC_LEAD_LAG_SCALP','opp-open',1796574062.0,289.7,0.785,0.045,0.784,0.781,0,NULL)")
+
+    st = live_status(str(market_db), _SyncRedis(_beat_hash(3.0)))
+    assert st["runner_active"] is True
+    assert st["structural_mode"] == "VERIFIED_PAPER"
+    assert st["scalp_live"] is False
+    assert st["scalp_paper_enabled"] is True
+    assert st["structural_shadow"] is False
+    assert st["paper_shadow"] is False
+    assert st["adaptive_authority"] == "ACTIVE_PAPER"
+    assert st["entry_armed"] is True
+    assert st["open_scalp_positions"] == 1
+    assert st["pnl_summary"]["today"]["sells"] == 1
+    assert st["pnl_summary"]["today"]["realized_pnl_usd"] == pytest.approx(5.58)

@@ -1040,12 +1040,21 @@ class VerifiedPaper:
             acct = db.execute("SELECT started,last_bar FROM paper_account").fetchone()
         return (acct["last_bar"] is None or bar > acct["last_bar"]) and bar + 60 > acct["started"]
 
+    def _undecided_signals(self, signals):
+        opp_ids = [s.opportunity_id for s in signals if hasattr(s, "opportunity_id")]
+        if not opp_ids:
+            return signals
+        placeholders = ",".join("?" for _ in opp_ids)
+        with _connect(self.path, read_only=True) as db:
+            decided = {r[0] for r in db.execute(f"SELECT opportunity FROM paper_decisions WHERE opportunity IN ({placeholders})", opp_ids)}
+        return [s for s in signals if not hasattr(s, "opportunity_id") or s.opportunity_id not in decided]
+
     async def _entries(self, bar, resolve_ask, cfg, *, inputs=None):
         if not enabled() or not self._bar_due(bar):
             return
         blocked, candidates = await self._entry_inputs(bar) if inputs is None else inputs
         for engine, structural in candidates.items():
-            signals = structural
+            signals = self._undecided_signals(structural)
             if len(signals) >= 1 and not self.structural:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
@@ -1433,12 +1442,55 @@ def status(market_path):
                 (TAKER_FEE, engine),
             ).fetchone()[0]
             latest_priority = db.execute("SELECT decision_at, policy FROM paper_entry_priority WHERE engine_id=? ORDER BY decision_at DESC LIMIT 1", (engine,)).fetchone() if priority_exists else None
-            learned_outcomes = db.execute("SELECT count(*) FROM market_role_trade_outcomes WHERE execution_mode='paper' AND strategy=?", (eng_family,)).fetchone()[0] if role_exists else 0
+            last_shadow_row = (
+                db.execute(
+                    "SELECT COALESCE(MAX(decision_at), 0) FROM paper_entry_priority WHERE engine_id=? AND policy='ADAPTIVE_SHADOW_STRUCTURAL_FALLBACK'",
+                    (engine,),
+                ).fetchone()
+                if priority_exists
+                else None
+            )
+            last_shadow_at = int(last_shadow_row[0] or 0) if last_shadow_row else 0
+            active_priority_since_cutover = (
+                db.execute(
+                    "SELECT count(*) FROM paper_entry_priority WHERE engine_id=? AND decision_at>? AND policy='ADAPTIVE_PAPER_PRIORITY'",
+                    (engine, last_shadow_at),
+                ).fetchone()[0]
+                if priority_exists
+                else 0
+            )
+            seen_role_tids: set[str] = set()
+            for role_db_path in (path, Path(market_path).resolve()):
+                if not role_db_path.is_file():
+                    continue
+                try:
+                    with _connect(role_db_path, read_only=True) as rdb:
+                        if rdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_role_trade_outcomes'").fetchone() is None:
+                            continue
+                        for r_tid in rdb.execute(
+                            "SELECT trade_id FROM market_role_trade_outcomes WHERE execution_mode='paper' AND strategy=? AND trade_id LIKE 'paper-close:%'",
+                            (eng_family,),
+                        ):
+                            if r_tid[0]:
+                                seen_role_tids.add(str(r_tid[0]))
+                except sqlite3.Error:
+                    continue
+            if seen_role_tids:
+                learned_outcomes = len(seen_role_tids)
+            elif role_exists:
+                learned_outcomes = db.execute(
+                    "SELECT count(*) FROM market_role_trade_outcomes WHERE execution_mode='paper' AND strategy=?",
+                    (eng_family,),
+                ).fetchone()[0]
+            else:
+                learned_outcomes = 0
             counts[engine] = trades | {
                 "unrealized": unrealized,
                 "decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? GROUP BY result", (engine,))),
                 "btc_decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? AND symbol='BTCUSDT' GROUP BY result", (engine,))),
                 "priority": dict(db.execute("SELECT policy,count(*) FROM paper_entry_priority WHERE engine_id=? GROUP BY policy", (engine,))) if priority_exists else {},
+                "active_priority_since_cutover": active_priority_since_cutover,
+                "shadow_fallbacks_active": 0,
                 "latest_priority_policy": latest_priority[1] if latest_priority else None,
                 "latest_priority_decision_at": latest_priority[0] if latest_priority else None,
                 "paper_role_learned_outcomes": learned_outcomes,

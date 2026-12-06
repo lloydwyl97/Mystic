@@ -1114,7 +1114,7 @@ function updateScalpEngineStatus(res, stale) {
     const structMode = d.structural_mode || (d.scalp_live === true ? "REFUSED" : (d.scalp_paper_enabled === true ? "STRUCTURAL_PAPER" : "DISABLED"));
     set("scalp-mode", structMode);
     set("scalp-fill-model", d.fill_model || d.structural_fill_model || "--");
-    set("scalp-paper-shadow", d.structural_shadow === true || d.paper_shadow === true ? "SHADOW (no ledger)" : (d.scalp_paper_enabled === true ? "PAPER" : "--"));
+    set("scalp-paper-shadow", d.structural_mode === "VERIFIED_PAPER" ? "VERIFIED PAPER (ACTIVE_PAPER)" : (d.scalp_paper_enabled === true ? "PAPER" : (d.scalp_live === true ? "LIVE" : "DISABLED")));
     const br = d.structural_breaker || (d.runner_state && d.runner_state.structural_breaker) || {};
     set("scalp-struct-breaker", br.status || (br.open ? "OPEN" : "CLOSED"));
     set("scalp-struct-breaker-reason", br.reason || br.next_eligible_recovery || "--");
@@ -1540,8 +1540,9 @@ function updateVerifiedPaper(data, stale) {
     const money = n => new Intl.NumberFormat("en-US", { style: "currency", currency: "USD" }).format(n);
     setCardText("verified-paper-equity", data.initialized ? money(data.equity) : "--");
     setCardText("verified-paper-cash", data.initialized ? money(data.cash) : "--");
+    const authTag = data.adaptive_authority === "ACTIVE_PAPER" ? " · ACTIVE_PAPER" : "";
     setCardText("verified-paper-health", !data.initialized ? "Starting" :
-        (stale || !data.heartbeat || Date.now() / 1000 - data.heartbeat > 120 ? "Heartbeat stale" : "Monitoring"));
+        (stale || !data.heartbeat || Date.now() / 1000 - data.heartbeat > 120 ? "Heartbeat stale" : `Monitoring${authTag}`));
     for (const [engine, label] of [["DAY_V2", "day"], ["SCALP_V2", "scalp"]]) {
         const stats = data.engines?.[engine];
         setCardText(`verified-paper-${label}`, stats ?

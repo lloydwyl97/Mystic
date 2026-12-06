@@ -2,6 +2,13 @@
 
 Single source of truth for what is **active**, **supported**, and **honest** in this repo.
 
+## Permanent Adaptive Paper Trading Directive
+
+- **Paper trading exclusively; real-money trading permanently disabled** (`TRADING_MODE=paper`, `MYSTIC_TRADING_MODE=paper`, `EXECUTION_MODE=paper`, `LIVE_EXECUTION=false`, `LIVE_TRADES_ALLOWED=false`, `FULL_LIVE_CONFIRMED=false`, `SCALP_LIVE=false`, `SCALP_LIVE_ARMED=false`) unless explicitly authorized by the operator.
+- **No shadow modes**: Never introduce shadow modes, `SHADOW_ONLY` authority, automatic shadow fallback mechanisms, or equivalent restrictions under different names.
+- **Active adaptive authority (`ACTIVE_PAPER`)**: Integrated multi-timeframe context and adaptive outcome learning actively influence actual paper-trading candidate ranking and selection across `DAY_V2` and `SCALP_V2` for `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, and `XRPUSDT`.
+- **Structural baseline for measurement only**: `PaperPolicyComparison` (`verified_paper_structural.db`) runs strictly for performance measurement and attribution alongside active adaptive paper execution.
+
 ## Startup (supported)
 
 | Command | Purpose |

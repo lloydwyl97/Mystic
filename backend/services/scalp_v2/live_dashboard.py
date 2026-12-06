@@ -113,17 +113,60 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
     today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
     by_sym_pnl: dict[str, dict[str, Any]] = {}
     total_fees_usd = 0.0
-    with closing(_connect_ro(db_path)) as conn:
-        pnl_today = _realized(conn, "AND date(timestamp) = ?", (today,))
-        pnl_all = _realized(conn)
-        lots = open_lots(conn)
-        cycle = latest_cycle(conn)
-        try:
-            for r_s in conn.execute(f"SELECT REPLACE(symbol, '/', '') AS sym, COUNT(*), COALESCE(SUM(pnl), 0), COALESCE(SUM(fees_paid), 0) {_CLOSED_SELLS} GROUP BY sym"):
+    from backend.services.verified_paper_execution import enabled as _vp_enabled
+    from backend.services.verified_paper_execution import ledger_path as _vp_ledger_path
+
+    vp_active = bool(not live_armed and _vp_enabled())
+    vp_path = _vp_ledger_path(db_path) if vp_active else None
+    if vp_active and vp_path is not None and vp_path.is_file():
+        with closing(_connect_ro(str(vp_path))) as vp_conn:
+            r_td = vp_conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(pnl), 0), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) "
+                "FROM paper_trades WHERE engine_id = 'SCALP_V2' AND side = 'SELL' AND substr(timestamp, 1, 10) = ?",
+                (today,),
+            ).fetchone()
+            pnl_today = {"sells": int(r_td[0] or 0), "realized_pnl_usd": round(float(r_td[1] or 0.0), 6), "wins": int(r_td[2] or 0), "losses": int(r_td[3] or 0)}
+            r_all = vp_conn.execute(
+                "SELECT COUNT(*), COALESCE(SUM(pnl), 0), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) "
+                "FROM paper_trades WHERE engine_id = 'SCALP_V2' AND side = 'SELL'",
+            ).fetchone()
+            pnl_all = {"sells": int(r_all[0] or 0), "realized_pnl_usd": round(float(r_all[1] or 0.0), 6), "wins": int(r_all[2] or 0), "losses": int(r_all[3] or 0)}
+            lots = [
+                dict(r)
+                for r in vp_conn.execute(
+                    "SELECT symbol, engine_id, quantity, entry_price, opened AS entry_time, opportunity AS scalp_opportunity_id "
+                    "FROM paper_positions WHERE engine_id = 'SCALP_V2' AND COALESCE(dust, 0) = 0 AND quantity > 0"
+                )
+            ]
+            total_fees_usd = float(vp_conn.execute("SELECT COALESCE(SUM(fee), 0) FROM paper_trades WHERE engine_id = 'SCALP_V2'").fetchone()[0] or 0.0)
+            for r_s in vp_conn.execute("SELECT symbol, COUNT(*), COALESCE(SUM(pnl), 0) FROM paper_trades WHERE engine_id = 'SCALP_V2' AND side = 'SELL' GROUP BY symbol"):
                 by_sym_pnl[str(r_s[0] or "")] = {"sells": int(r_s[1] or 0), "net": round(float(r_s[2] or 0.0), 4)}
-                total_fees_usd += float(r_s[3] or 0.0)
-        except sqlite3.OperationalError:
-            pass
+            max_dec = vp_conn.execute("SELECT MAX(decision_at) FROM paper_decisions WHERE engine_id = 'SCALP_V2'").fetchone()[0]
+            if max_dec is not None:
+                vp_decs = [
+                    {
+                        "symbol": str(r[0]),
+                        "result": "FILLED" if str(r[1]) == "PAPER_FILLED" else f"REJECTED:{r[1]}",
+                        "reason": None if str(r[1]) == "PAPER_FILLED" else str(r[1]),
+                    }
+                    for r in vp_conn.execute("SELECT symbol, result FROM paper_decisions WHERE engine_id = 'SCALP_V2' AND decision_at = ?", (max_dec,))
+                ]
+                cycle = {"cycle_ts": float(max_dec), "decisions": vp_decs}
+            else:
+                cycle = {"cycle_ts": None, "decisions": []}
+        mode = "VERIFIED_PAPER"
+    else:
+        with closing(_connect_ro(db_path)) as conn:
+            pnl_today = _realized(conn, "AND date(timestamp) = ?", (today,))
+            pnl_all = _realized(conn)
+            lots = open_lots(conn)
+            cycle = latest_cycle(conn)
+            try:
+                for r_s in conn.execute(f"SELECT REPLACE(symbol, '/', '') AS sym, COUNT(*), COALESCE(SUM(pnl), 0), COALESCE(SUM(fees_paid), 0) {_CLOSED_SELLS} GROUP BY sym"):
+                    by_sym_pnl[str(r_s[0] or "")] = {"sells": int(r_s[1] or 0), "net": round(float(r_s[2] or 0.0), 4)}
+                    total_fees_usd += float(r_s[3] or 0.0)
+            except sqlite3.OperationalError:
+                pass
 
     now_ts = time.time()
     symbols_diag: dict[str, dict[str, Any]] = {}
@@ -169,9 +212,10 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
             "tape": tape_info,
         }
 
+    entry_capable = bool(live_armed or vp_active)
     if not active:
         op_mode, blocked = "runner_dead", ("SCALP_V2_LOOP_HEARTBEAT_STALE" if age is not None else "SCALP_V2_LOOP_NEVER_BEAT")
-    elif not live_armed:
+    elif not entry_capable:
         op_mode, blocked = "entry_disarmed", f"STRUCTURAL_MODE_{mode}"
     elif halt_reason:
         op_mode, blocked = "breaker_halt", halt_reason
@@ -184,12 +228,16 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
         "runner_active": active,
         "engine": "scalp",
         "engine_id": ENGINE_ID,
-        "source": "scalp_v2_live",
+        "source": "scalp_v2_verified_paper" if vp_active else "scalp_v2_live",
         "loop_heartbeat_age_sec": round(age, 1) if age is not None else None,
         "loop_heartbeat_threshold_sec": threshold,
         "structural_mode": mode,
         "scalp_live": live_armed,
-        "entry_armed": bool(live_armed and not halt_reason),
+        "scalp_paper_enabled": vp_active,
+        "structural_shadow": False,
+        "paper_shadow": False,
+        "adaptive_authority": "ACTIVE_PAPER" if vp_active else ("LIVE" if live_armed else "DISABLED"),
+        "entry_armed": bool(active and entry_capable and not halt_reason),
         "open_scalp_positions": len(lots),
         "max_open_positions": SCALP_MAX_OPEN_POSITIONS,
         "pnl_summary": {"engine": "scalp", "today": pnl_today, "all_time": pnl_all, "open_positions": len(lots)},
@@ -206,7 +254,7 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
             "reason": halt_reason or None,
             "recovery_until": str(beat_hash.get("halt_until") or "") or None,
         },
-        "fill_model": "LIVE_EXECUTABLE_BOOK",
+        "fill_model": "SIMULATED_PROTECTED_IOC" if vp_active else "LIVE_EXECUTABLE_BOOK",
         "fee_model_verified": True,
         "symbols": symbols_diag,
         "tape": tape_diag,

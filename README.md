@@ -53,7 +53,7 @@ systemctl --user status mystic-uvicorn.service
 | `.env.example` | Template |
 | `deploy/core_only_local.env` | Local paper profile layered on `.env` |
 
-Paper mode defaults: `PAPER_TRADING=true`, `LIVE_TRADES_ALLOWED=false`, top-4 DAY symbols (BTC/ETH/SOL/XRP).
+Paper mode defaults: `TRADING_MODE=paper`, `PAPER_TRADING=true`, `MYSTIC_VERIFIED_PAPER_ENABLED=true`, `LIVE_EXECUTION=false`, `LIVE_TRADES_ALLOWED=false`, `FULL_LIVE_CONFIRMED=false`, `SCALP_LIVE=false`, `SCALP_LIVE_ARMED=false`, top-4 symbols (`BTCUSDT`, `ETHUSDT`, `SOLUSDT`, `XRPUSDT`) across `DAY_V2` and `SCALP_V2`. Real-money trading remains disabled permanently unless explicitly authorized, and adaptive intelligence (`ACTIVE_PAPER`) participates directly in paper-trading decisions with no shadow modes or automatic shadow fallbacks (see `AGENTS.md`).
 
 ## Database and models
 

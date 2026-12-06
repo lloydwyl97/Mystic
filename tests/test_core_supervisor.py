@@ -387,3 +387,34 @@ def test_watchdog_defers_while_the_fast_supervisor_is_restarting(tmp_path: Path)
     assert out.returncode == 0
     assert not (tmp_path / "started").exists()
     assert "WATCHDOG_DEFER_FAST_SUPERVISOR" in (tmp_path / "watchdog.log").read_text()
+
+
+def test_market_data_restart_grace_prevents_restart_storm(tmp_path: Path):
+    now = {"t": 1000.0}
+    restarts: list[tuple[float, str]] = []
+    events: list[str] = []
+    hb_age = {"v": 250.0}
+
+    sup = Supervisor(
+        repo=tmp_path,
+        alive=lambda: set(ALL),
+        redis_ok=lambda: True,
+        db_ok=lambda: True,
+        deploy_locked=lambda: False,
+        lifecycle_busy=lambda: False,
+        start=lambda mode: restarts.append((now["t"], mode)) or 0,
+        log=events.append,
+        portfolio_log=tmp_path / "mystic_portfolio.log",
+        busy_path=tmp_path / "busy",
+        market_heartbeat_age=lambda: hb_age["v"],
+        clock=lambda: now["t"],
+    )
+    # First tick detects stale market_data and restarts it once
+    sup.tick()
+    assert restarts == [(1000.0, "live_md")]
+    # Subsequent polls during startup grace (before first fresh heartbeat lands) must NOT trigger a restart storm
+    for dt in (2.0, 7.0, 15.0):
+        now["t"] = 1000.0 + dt
+        sup.tick()
+    assert len(restarts) == 1
+    assert not any("restart_storm" in e for e in events)
