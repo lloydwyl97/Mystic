@@ -149,8 +149,9 @@ def test_ratchet_tightens_after_objective():
 def test_ratchet_levels_do_not_sell_and_a_worse_terminal_does():
     hi = 102.5
     stop = hi - RUNNER_TRAIL_ATR_1H * ATR1H
-    assert _exit(highest_price=hi, current_price=stop - 0.01) is None
-    sold = _exit(highest_price=hi, current_price=101.0, expected_terminal_net=-0.01)
+    stopped = _exit(highest_price=hi, current_price=stop - 0.01)
+    assert stopped is not None and stopped["reason"] == "DAY_V2_WINNER_PROTECTION"
+    sold = _exit(highest_price=hi, current_price=stop + 0.05, expected_terminal_net=-0.01)
     assert sold["reason"] == "DAY_V2_LEARNED_CONTINUATION"
 
 
@@ -179,8 +180,8 @@ def test_catastrophic_stop_still_fires_outside_the_anchor():
     assert _exit(bar_low=inside, current_price=99.0) is None
 
 
-def test_price_under_the_anchor_holds_until_the_learned_terminal_or_catastrophe():
-    assert _exit(current_price=98.4, bar_low=98.9) is None
+def test_price_under_the_anchor_sells_after_confirmation():
+    assert _exit(current_price=98.4, bar_low=98.9)["reason"] == "DAY_V2_STRUCTURAL_INVALIDATION"
     sold = _exit(current_price=98.4, bar_low=98.9, expected_terminal_net=-0.05)
     assert sold["reason"] == "DAY_V2_LEARNED_CONTINUATION"
 
@@ -194,11 +195,12 @@ def test_time_stop_waits_a_day_trader_hold():
     assert early is None
 
 
-def test_clock_cannot_sell_a_structurally_valid_day_trade():
+def test_structure_ceiling_sells_at_three_hundred_minutes():
     late = time.time() - (DAY_V2_MAX_HOLD_MINUTES + 5) * 60
-    assert _exit(current_price=99.9, entry_time=late) is None
-    assert _exit(current_price=100.3, entry_time=late) is None
-    assert _exit(current_price=99.9, bar_low=99.5, highest_price=100.2, entry_time=time.time() - 900 * 60, structural_anchor=98.5) is None
+    assert _exit(current_price=99.9, entry_time=late, structural_anchor=0.0)["reason"] == "DAY_V2_TIME_EXPIRATION"
+    assert _exit(current_price=100.3, entry_time=late, structural_anchor=0.0)["reason"] == "DAY_V2_TIME_EXPIRATION"
+    early = _exit(current_price=100.3, entry_time=time.time() - 90 * 60, structural_anchor=0.0)
+    assert early is None
 
 
 # --- universe / slots ---------------------------------------------------------
@@ -321,7 +323,7 @@ def test_quiet_15m_atr_cannot_front_run_the_structural_anchor():
         atr_1h_at_entry=0.009586,
         entry_time=time.time() - 60 * 60,
     )
-    assert quiet is None
+    assert quiet["reason"] == "DAY_V2_STRUCTURAL_INVALIDATION"
     hard = _exit(
         entry_price=1.505,
         current_price=1.4900,

@@ -150,7 +150,8 @@ def test_day_hold_time_is_not_a_sell():
         estimated_roundtrip_cost=0.00066,
         expected_terminal_net=0.01,
     )
-    assert decision is None
+    assert decision is not None
+    assert decision["reason"] == "DAY_V2_TIME_EXPIRATION"
 
 
 @pytest.mark.asyncio

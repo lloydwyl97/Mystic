@@ -238,7 +238,8 @@ def test_winner_floor_does_not_substitute_break_even():
     # Pre-runner position: 1h ATR = 2.5 x 1.2 = 3.0. At MFE 3.1 the wide trail
     # is 103.1 - 4.5 = 98.6, below break-even. That must not sell.
     assert _exit(highest=103.1, current=100.05) is None
-    assert _exit(highest=105.0, current=102.0) is None
+    armed = _exit(highest=105.0, current=102.0)
+    assert armed is not None and armed["reason"] == "DAY_V2_WINNER_PROTECTION"
 
 
 def test_winner_floor_holds_above_break_even():
@@ -249,10 +250,10 @@ def test_small_mfe_is_not_sold_by_a_scalp_trail():
     assert _exit(highest=100.9, current=100.05) is None
 
 
-def test_wide_trail_on_big_winner_does_not_sell():
-    # A runner stop is state. It does not sell unless continuation is worse.
+def test_wide_trail_on_big_winner_sells_when_price_trades_through_it():
     assert _exit(highest=110.0, current=108.0) is None
-    assert _exit(highest=110.0, current=107.5) is None
+    sold = _exit(highest=110.0, current=107.5)
+    assert sold is not None and sold["reason"] == "DAY_V2_WINNER_PROTECTION"
 
 
 def test_below_mfe_gate_floor_does_not_apply():

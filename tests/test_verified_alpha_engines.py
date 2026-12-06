@@ -162,7 +162,7 @@ def test_scalp_verified_capitulation_and_lead_lag(tmp_path: Path) -> None:
     assert "XRPUSDT" not in by_sym
 
 
-def test_day_verified_exit_bypasses_continuation_and_honors_horizon_and_catastrophic() -> None:
+def test_day_verified_exit_sells_a_worse_terminal_and_honors_horizon_and_catastrophic() -> None:
     entry_ts = 1_760_000_000.0
     # Hold at 30m even when learned continuation surface says sell (-0.01)
     dec_hold = evaluate_day_v2_exit(
@@ -180,7 +180,24 @@ def test_day_verified_exit_bypasses_continuation_and_honors_horizon_and_catastro
         setup=DAY_VERIFIED_LEAD_LAG_SETUP,
         expected_terminal_net=-0.0100,
     )
-    assert dec_hold is None
+    assert dec_hold is not None
+    assert dec_hold["reason"] == "DAY_V2_LEARNED_CONTINUATION"
+    held = evaluate_day_v2_exit(
+        engine_id="DAY_V2",
+        entry_price=100.0,
+        current_price=100.4,
+        bar_low=99.5,
+        structural_anchor=97.5,
+        target_price=101.5,
+        atr_at_entry=1.0,
+        highest_price=100.6,
+        entry_time=entry_ts,
+        estimated_roundtrip_cost=0.00066,
+        now=entry_ts + 30 * 60,
+        setup=DAY_VERIFIED_LEAD_LAG_SETUP,
+        expected_terminal_net=0.0200,
+    )
+    assert held is None
 
     # Exit at 60m horizon
     dec_horizon = evaluate_day_v2_exit(
@@ -224,7 +241,7 @@ def test_day_verified_exit_bypasses_continuation_and_honors_horizon_and_catastro
     assert dec_cat["reason"] == "DAY_V2_CATASTROPHIC_PROTECTION"
 
 
-def test_scalp_verified_exit_bypasses_continuation_and_honors_horizon_and_catastrophic() -> None:
+def test_scalp_verified_exit_sells_a_worse_terminal_before_the_horizon() -> None:
     pos = SimpleNamespace(
         engine_id="SCALP_V2",
         symbol="ETH/USDT",
@@ -241,7 +258,17 @@ def test_scalp_verified_exit_bypasses_continuation_and_honors_horizon_and_catast
         net_pnl_pct=0.0043,
         expected_terminal_net=-0.0100,
     )
-    assert res_hold["action"] == "hold"
+    assert res_hold["action"] == "sell"
+    assert res_hold["reason"] == "SCALP_V2_LEARNED_CONTINUATION"
+    still_open = evaluate_scalp_v2_exit(
+        position=pos,
+        current_price=2010.0,
+        bar_low=1980.0,
+        hold_minutes=15.0,
+        net_pnl_pct=0.0043,
+        expected_terminal_net=0.0200,
+    )
+    assert still_open["action"] == "hold"
 
     # Exit at 30m horizon
     res_time = evaluate_scalp_v2_exit(

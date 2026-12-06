@@ -223,12 +223,12 @@ def test_label_stays_unavailable_until_exit_and_restart_keeps_state(tmp_path, mo
         "SELECT label_available_at, (SELECT giveback FROM policy_episode_checks ORDER BY checked_at DESC LIMIT 1), COUNT(*) FROM policy_episodes, policy_episode_checks"
     ).fetchone()
     state_rows = conn.execute("SELECT COUNT(*) FROM exact_policy_learner_state").fetchone()[0]
-    assert label is None and giveback > 0 and checks == 2 and state_rows == 1
+    assert label == 1_000_070.0 and giveback > 0 and checks == 2 and state_rows == 1
     conn.close()
     advance_exact_episodes(db, now=1_000_100.0)
     conn = sqlite3.connect(db)
-    assert conn.execute("SELECT COUNT(*) FROM policy_episode_checks").fetchone()[0] == 3
-    assert conn.execute("SELECT label_available_at FROM policy_episodes").fetchone()[0] is None
+    assert conn.execute("SELECT COUNT(*) FROM policy_episode_checks").fetchone()[0] == 2
+    assert conn.execute("SELECT label_available_at FROM policy_episodes").fetchone()[0] == 1_000_070.0
 
 
 def test_resolved_counterfactual_trains_once_and_does_not_touch_live_posterior(tmp_path, monkeypatch):

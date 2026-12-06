@@ -287,7 +287,7 @@ def test_day_v2_preview_matches_live_runner_and_has_no_time_or_tp():
     above = evaluate_day_v2_exit(engine_id="DAY_V2", current_price=stop + 0.01, bar_low=99.5, entry_time=now - 4 * 3600, **_DAY_POS)
     at = evaluate_day_v2_exit(engine_id="DAY_V2", current_price=stop, bar_low=99.5, entry_time=now - 4 * 3600, **_DAY_POS)
     assert above is None
-    assert at is None
+    assert at is not None and at["reason"] == "DAY_V2_WINNER_PROTECTION"
 
 
 def test_day_v2_preview_catastrophic_level_matches_executor():
@@ -305,7 +305,7 @@ def test_day_v2_preview_catastrophic_level_matches_executor():
 def test_day_v2_policy_has_no_time_stop():
     policy = day_v2_exit_policy()
     assert "TIME_STOP_EXIT" not in json.dumps(policy)
-    assert policy["time_exit_sell_path_active"] is False
+    assert policy["time_exit_sell_path_active"] is True
     assert policy["code_path"].endswith("evaluate_day_v2_exit")
 
 

@@ -196,6 +196,16 @@ def evaluate_scalp_v2_exit(
                         "reason": SCALP_V2_EXIT_CATASTROPHIC,
                         "detail": f"verified_adverse={_adv_v * 100:.2f}% >= {SCALP_VERIFIED_CATASTROPHIC_PCT * 100:.2f}%",
                     }
+            # Giveback and stall stay off unless their existing switches are set.
+            # They are not part of this short-horizon continuation exit.
+            from backend.services.adaptive_learning import learned_hold_or_exit
+
+            if learned_hold_or_exit(expected_terminal_net=expected_terminal_net, unrealized_net=net_pnl_pct) == "exit":
+                return {
+                    "action": "sell",
+                    "reason": "SCALP_V2_LEARNED_CONTINUATION",
+                    "detail": f"net_pnl={net_pnl_pct:.6f} terminal={float(expected_terminal_net):.6f}",
+                }
             if hold_minutes >= SCALP_VERIFIED_MAX_HOLD_MIN:
                 logger.info(
                     "SCALP_V2_VERIFIED_HORIZON_EXIT symbol=%s setup=%s hold=%.1fmin net_pnl=%.4f%%",

@@ -331,6 +331,8 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float) -> list[dic
             fills: dict[str, list[tuple]] = {}
             for leg in db.execute("SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup FROM paper_trades ORDER BY filled, id"):
                 fills.setdefault(str(leg[0]), []).append(tuple(leg))
+            from backend.services.paper_position_management import counts_for_fixed_horizon
+
             q_dec = "SELECT opportunity, engine_id, symbol, setup, decision_at, observed_at FROM paper_decisions WHERE result='PAPER_FILLED' AND decision_at<? ORDER BY decision_at, opportunity"
             for drow in db.execute(q_dec, (before,)):
                 opp = str(drow[0])
@@ -359,6 +361,8 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float) -> list[dic
                 net_usd = sum(float(x[6] or 0.0) for x in legs[1:] if x[1] == "SELL")
                 strat = PAPER_SERIES.get(str(drow[3] or ""))
                 if not strat:
+                    continue
+                if not counts_for_fixed_horizon(db, opp):
                     continue
                 out.append(
                     {
@@ -851,6 +855,9 @@ class VerifiedPaper:
         self._shared_inputs = None
         with _connect(self.path) as db, db:
             db.executescript(SCHEMA)
+            from backend.services.paper_position_management import ensure_position_tables
+
+            ensure_position_tables(db)
             cols = {r[1] for r in db.execute("PRAGMA table_info(paper_execution_chain)")}
             if "entry_context_json" not in cols:
                 db.execute("ALTER TABLE paper_execution_chain ADD COLUMN entry_context_json TEXT")
@@ -1033,6 +1040,14 @@ class VerifiedPaper:
             if engine in btc:
                 signals.append(btc[engine])
             candidates[engine] = signals
+        if DAY in candidates:
+            from backend.services.paper_position_management import structure_day_signals
+
+            present = {getattr(sig, "opportunity_id", None) for sig in candidates[DAY]}
+            for extra in structure_day_signals(str(self.market), int(bar)):
+                if extra.opportunity_id not in present:
+                    candidates[DAY].append(extra)
+                    present.add(extra.opportunity_id)
         return blocked, candidates
 
     def _bar_due(self, bar):
@@ -1209,6 +1224,20 @@ class VerifiedPaper:
                 entry_fill_id = self._trade(db, engine, sig.symbol, sig.setup, "BUY", sig.opportunity_id, fill)
                 entry_order_id = f"paper-buy:{pred_id}:{entry_fill_id}"
                 chain_status = "ENTRY_FILLED"
+                if not self.structural:
+                    from backend.services.paper_position_management import stamp_position
+
+                    stamp_position(
+                        db,
+                        opportunity=sig.opportunity_id,
+                        engine_id=engine,
+                        symbol=sig.symbol,
+                        setup=sig.setup,
+                        entry_price=price,
+                        opened=stamp,
+                        atr_15m=float(getattr(sig, "atr_15m", 0.0) or 0.0),
+                        frozen=getattr(sig, "frozen_features", None) if isinstance(getattr(sig, "frozen_features", None), dict) else None,
+                    )
             db.execute(
                 """
                 INSERT OR REPLACE INTO paper_execution_chain(
@@ -1279,34 +1308,96 @@ class VerifiedPaper:
             self.last_heartbeat = now
 
     async def _exit(self, p, mark, low, now):
+        from backend.services.paper_position_management import (
+            MANAGED_LIFECYCLES,
+            continuation_terminal,
+            load_state,
+            record_decision,
+            update_excursion,
+        )
+
         engine, symbol, setup, price = p["engine_id"], p["symbol"], p["setup"], p["entry_price"]
         exit_setup = BTC_PAPER_EXIT_SETUP.get(setup, setup)
+        cost = 2 * TAKER_FEE
+        with _connect(self.path) as db, db:
+            state = update_excursion(db, p["opportunity"], mark, price, cost)
+        managed = bool(state and state.get("lifecycle") in MANAGED_LIFECYCLES)
+        highest = float(state["high_water"]) if managed else price
+        atr = float(state["atr_15m"] or 0.0) if managed else 0.0
+        atr_1h = float(state["atr_1h"] or 0.0) if managed else 0.0
+        anchor = float(state["anchor"] or 0.0) if managed else 0.0
+        objective = float(state["objective"] or 0.0) if managed else 0.0
+        unrealized = (mark / price - 1.0 - cost) if price > 0 else 0.0
+        terminal = None
+        if managed:
+            terminal = continuation_terminal(
+                str(self.market),
+                engine_id=engine,
+                symbol=symbol,
+                setup=exit_setup,
+                entry=price,
+                mark=mark,
+                unrealized_net=unrealized,
+                mfe=float(state["mfe"] or 0.0),
+                mae=float(state["mae"] or 0.0),
+                high_water=highest,
+                age_sec=max(0.0, now - float(p["opened"] or now)),
+                now=now,
+            )
+            with _connect(self.path) as db, db:
+                db.execute("UPDATE paper_position_state SET continuation_net=? WHERE opportunity=?", (terminal, p["opportunity"]))
         if engine == DAY:
             outcome = evaluate_day_v2_exit(
                 engine_id=engine,
                 entry_price=price,
                 current_price=mark,
                 bar_low=low,
-                highest_price=price,
-                atr_at_entry=0,
-                structural_anchor=0,
-                target_price=0,
+                highest_price=highest,
+                atr_at_entry=atr,
+                structural_anchor=anchor,
+                target_price=objective,
                 entry_time=p["opened"],
-                estimated_roundtrip_cost=2 * TAKER_FEE,
+                estimated_roundtrip_cost=cost,
                 setup=exit_setup,
+                atr_1h_at_entry=atr_1h,
+                objective_structural=objective,
+                expected_terminal_net=terminal,
                 now=now,
             )
         else:
-            pos = SimpleNamespace(engine_id=engine, entry_price=price, entry_thesis=exit_setup)
+            pos = SimpleNamespace(engine_id=engine, entry_price=price, entry_thesis=exit_setup, highest_price=highest)
             outcome = evaluate_scalp_v2_exit(
                 position=pos,
                 current_price=mark,
-                net_pnl_pct=mark / price - 1 - 2 * TAKER_FEE,
+                net_pnl_pct=unrealized,
                 hold_minutes=(now - p["opened"]) / 60,
                 bar_low=low,
                 symbol=symbol,
+                expected_terminal_net=terminal if managed else None,
             )
         reason = p["exit_reason"] or ((outcome or {}).get("reason") if (outcome or {}).get("action") == "sell" else None)
+        if managed and not self.structural:
+            with _connect(self.path) as db, db:
+                record_decision(
+                    db,
+                    opportunity=p["opportunity"],
+                    now=now,
+                    action="sell" if reason else "hold",
+                    reason=str(reason or (outcome or {}).get("reason") or "HOLD"),
+                    unrealized_net=unrealized,
+                    continuation_net=terminal,
+                    lifecycle=str(state["lifecycle"]),
+                    features={
+                        "mark": mark,
+                        "high_water": highest,
+                        "low_water": float(state["low_water"] or mark),
+                        "anchor": anchor,
+                        "objective": objective,
+                        "mfe": float(state["mfe"] or 0.0),
+                        "mae": float(state["mae"] or 0.0),
+                        "feature_ts": float(state["feature_ts"] or 0.0),
+                    },
+                )
         if not reason:
             return
         filters = await self._market_input(self.filters.get_symbol_filters, symbol)
@@ -1325,6 +1416,9 @@ class VerifiedPaper:
         net = sold * (px - price) - fee - entry_fee
         left = max(0, p["quantity"] - sold)
         is_dust_rem = False
+        fully_closed = False
+        tot_pnl_pct = None
+        ctx_snap = None
         with _connect(self.path) as db, db:
             sell_fill_id = self._trade(db, engine, symbol, setup, "SELL", p["opportunity"], fill, reason=reason, pnl=net)
             db.execute("UPDATE paper_account SET cash=cash+? WHERE id=1", (sold * px - fee,))
@@ -1347,7 +1441,6 @@ class VerifiedPaper:
                 "SELECT prediction_id, exit_order_ids_json, exit_fill_ids_json, entry_context_json FROM paper_execution_chain WHERE opportunity=?",
                 (p["opportunity"],),
             ).fetchone()
-            tot_pnl_pct = None
             if fully_closed and not self.structural:
                 legs = list(db.execute("SELECT side, quantity, price, fee, pnl FROM paper_trades WHERE opportunity=? ORDER BY filled, id", (p["opportunity"],)))
                 if len(legs) >= 2 and legs[0]["side"] == "BUY" and legs[0]["quantity"] > 0:
@@ -1380,29 +1473,44 @@ class VerifiedPaper:
                         p["opportunity"],
                     ),
                 )
-        if fully_closed and not self.structural and tot_pnl_pct is not None:
-            try:
-                ctx_snap = str(chain["entry_context_json"]) if (chain is not None and chain["entry_context_json"]) else None
-                if ctx_snap:
-                    from backend.services.market_role_outcome_learner import record_trade_outcome
+            if chain is not None and chain["entry_context_json"]:
+                ctx_snap = str(chain["entry_context_json"])
+        if fully_closed and not self.structural and managed and tot_pnl_pct is not None:
+            from backend.services.paper_position_management import record_managed_outcome
 
-                    parsed_ctx = json.loads(ctx_snap)
-                    # Record strictly to `self.path` so `VerifiedPaper` never writes to `self.market`
-                    record_trade_outcome(
-                        str(self.path),
-                        trade_id=f"paper-close:{p['opportunity']}",
-                        buy_trade_id=p["opportunity"],
-                        symbol=symbol,
-                        strategy="day" if engine == DAY else "scalp",
-                        realized_pnl_pct=float(tot_pnl_pct),
-                        hold_seconds=max(0, round(float(exit_filled) - float(p["opened"]))),
-                        exit_reason=str(reason),
-                        mfe_pct=None,
-                        mae_pct=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
-                        market_regime=str(parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime") or "unknown"),
-                        context_snapshot_json=ctx_snap,
-                        execution_mode="paper",
-                    )
+            with _connect(self.path) as db, db:
+                record_managed_outcome(
+                    db,
+                    opportunity=p["opportunity"],
+                    engine_id=engine,
+                    symbol=symbol,
+                    setup=setup,
+                    lifecycle=str(state["lifecycle"]),
+                    realized_net=float(tot_pnl_pct),
+                    hold_seconds=max(0.0, float(exit_filled) - float(p["opened"] or exit_filled)),
+                    exit_reason=str(reason),
+                    now=now,
+                )
+        if fully_closed and not self.structural and tot_pnl_pct is not None and ctx_snap:
+            try:
+                from backend.services.market_role_outcome_learner import record_trade_outcome
+
+                parsed_ctx = json.loads(ctx_snap)
+                record_trade_outcome(
+                    str(self.path),
+                    trade_id=f"paper-close:{p['opportunity']}",
+                    buy_trade_id=p["opportunity"],
+                    symbol=symbol,
+                    strategy="day" if engine == DAY else "scalp",
+                    realized_pnl_pct=float(tot_pnl_pct),
+                    hold_seconds=max(0, round(float(exit_filled) - float(p["opened"]))),
+                    exit_reason=str(reason),
+                    mfe_pct=None,
+                    mae_pct=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
+                    market_regime=str(parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime") or "unknown"),
+                    context_snapshot_json=ctx_snap,
+                    execution_mode="paper",
+                )
             except Exception:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
 

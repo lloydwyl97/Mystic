@@ -7,13 +7,15 @@ This is NOT shadow-only. It routes to real order execution. Do not add
 assert_no_live_authority() calls here.
 
 Exit priority:
-  1. CATASTROPHIC_PROTECTION — adverse move beyond max(3x 15m ATR,
-     distance from entry to the structural anchor plus one 15m ATR).
-  2. LEARNED_CONTINUATION — the learned terminal net of this state is worse
-     than the net available now. Structural anchor, objective and the runner
-     are position features. They do not sell by themselves.
-
-Elapsed hold is telemetry only. It is not a sell authority.
+    1. CATASTROPHIC_PROTECTION — verified setups use their fixed percent;
+       structure setups use max(3x 15m ATR, anchor distance plus one ATR).
+    2. WINNER_PROTECTION — an armed runner_stop sells when price trades through it.
+    3. LEARNED_CONTINUATION — a finite terminal net worse than liquidation sells.
+       A missing terminal holds.
+    4. STRUCTURAL_INVALIDATION — after the existing closed-bar confirmation,
+       price below the entry anchor sells.
+    5. Maximum hold — 60 minutes for verified lead-lag, 300 minutes for
+       structure setups. There is no minimum hold.
 """
 
 from __future__ import annotations
@@ -114,7 +116,11 @@ def day_v2_exit_policy() -> dict:
         "automated_sells_triggered_by": "day_v2_live_exit_contract",
         "exit_paths": [
             "DAY_V2_CATASTROPHIC_PROTECTION",
+            "DAY_V2_WINNER_PROTECTION",
             "DAY_V2_LEARNED_CONTINUATION",
+            "DAY_V2_STRUCTURAL_INVALIDATION",
+            "DAY_V2_TIME_EXPIRATION",
+            "DAY_V2_VERIFIED_HORIZON_EXIT",
         ],
         "catastrophic_basis": (f"low <= entry - max({DAY_V2_CATASTROPHIC_ATR_MULTIPLIER}x 15m ATR, entry-to-anchor + {DAY_V2_CATASTROPHIC_ANCHOR_BUFFER_ATR}x 15m ATR)"),
         "structural_invalidation_bars_required": DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED,
@@ -123,7 +129,8 @@ def day_v2_exit_policy() -> dict:
         "runner_tight_trail_atr_1h": RUNNER_TIGHT_TRAIL_ATR_1H,
         "runner_requires_trail_above_breakeven_after_cost": True,
         "hold_time_is_exit_authority": False,
-        "time_exit_sell_path_active": False,
+        "time_exit_sell_path_active": True,
+        "structure_max_hold_minutes": DAY_V2_MAX_HOLD_MINUTES,
         "fixed_take_profit_active": False,
         "stop_tp_fields_drive_engine_exits": False,
         "code_path": "monitor_all_positions -> _check_exit_conditions -> evaluate_day_v2_exit",
@@ -210,6 +217,83 @@ def preview_day_v2_exit(
     }
 
 
+def _managed_day_sell(
+    *,
+    entry_price: float,
+    current_price: float,
+    bar_low: float,
+    highest_price: float,
+    atr_at_entry: float,
+    structural_anchor: float,
+    target_price: float,
+    estimated_roundtrip_cost: float,
+    setup: str,
+    atr_1h_at_entry: float,
+    objective_structural: float,
+    objective_atr_mult: float,
+    structural_emphasis: float,
+    runner_activation_mult: float,
+    runner_trail_mult: float,
+    runner_tighten_mult: float,
+    expected_terminal_net: float | None,
+    hold_minutes: float,
+    include_structure_clock: bool,
+) -> dict | None:
+    """Armed trail, learned continuation, thesis break, and the 300-minute ceiling.
+
+    The 300-minute clock applies only to structure setups. Verified lead-lag
+    keeps its own 60-minute ceiling in the caller. A missing terminal holds.
+    """
+    _atr_1h, _objective, runner = _runner_state(
+        entry_price=entry_price,
+        highest_price=highest_price,
+        atr_at_entry=atr_at_entry,
+        target_price=target_price,
+        estimated_roundtrip_cost=estimated_roundtrip_cost,
+        setup=setup,
+        atr_1h_at_entry=atr_1h_at_entry,
+        objective_structural=objective_structural,
+        objective_atr_mult=objective_atr_mult,
+        structural_emphasis=structural_emphasis,
+        runner_activation_mult=runner_activation_mult,
+        runner_trail_mult=runner_trail_mult,
+        runner_tighten_mult=runner_tighten_mult,
+    )
+    if runner.get("activated") and current_price <= float(runner.get("stop") or 0.0):
+        return {
+            "action": "sell",
+            "reason": "DAY_V2_WINNER_PROTECTION",
+            "exit_price_estimate": float(runner["stop"]),
+            "detail": f"price={current_price:.6f} <= runner_stop={float(runner['stop']):.6f}",
+        }
+    unrealized_net = (current_price - entry_price) / entry_price - float(estimated_roundtrip_cost or 0.0)
+    from backend.services.adaptive_learning import learned_hold_or_exit
+
+    if learned_hold_or_exit(expected_terminal_net=expected_terminal_net, unrealized_net=unrealized_net) == "exit":
+        return {
+            "action": "sell",
+            "reason": "DAY_V2_LEARNED_CONTINUATION",
+            "exit_price_estimate": current_price,
+            "detail": f"unrealized={unrealized_net:.6f} terminal={float(expected_terminal_net):.6f}",
+        }
+    bars_held = int(hold_minutes / 15.0)
+    if structural_anchor > 0 and current_price < structural_anchor and bars_held >= DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED:
+        return {
+            "action": "sell",
+            "reason": "DAY_V2_STRUCTURAL_INVALIDATION",
+            "exit_price_estimate": current_price,
+            "detail": f"price={current_price:.6f} < anchor={structural_anchor:.6f} bars={bars_held}",
+        }
+    if include_structure_clock and hold_minutes >= DAY_V2_MAX_HOLD_MINUTES:
+        return {
+            "action": "sell",
+            "reason": "DAY_V2_TIME_EXPIRATION",
+            "exit_price_estimate": current_price,
+            "detail": f"hold={hold_minutes:.1f}min >= {DAY_V2_MAX_HOLD_MINUTES:.0f}min structure ceiling",
+        }
+    return None
+
+
 def evaluate_day_v2_exit(
     *,
     engine_id: str,
@@ -293,6 +377,29 @@ def evaluate_day_v2_exit(
                 "exit_price_estimate": exit_px,
                 "detail": f"verified_adverse={adverse_move * 100:.2f}% >= {DAY_LEAD_LAG_CATASTROPHIC_PCT * 100:.2f}%",
             }
+        managed = _managed_day_sell(
+            entry_price=entry_price,
+            current_price=current_price,
+            bar_low=bar_low,
+            highest_price=highest_price,
+            atr_at_entry=atr_at_entry,
+            structural_anchor=structural_anchor,
+            target_price=target_price,
+            estimated_roundtrip_cost=estimated_roundtrip_cost,
+            setup=setup,
+            atr_1h_at_entry=atr_1h_at_entry,
+            objective_structural=objective_structural,
+            objective_atr_mult=objective_atr_mult,
+            structural_emphasis=structural_emphasis,
+            runner_activation_mult=runner_activation_mult,
+            runner_trail_mult=runner_trail_mult,
+            runner_tighten_mult=runner_tighten_mult,
+            expected_terminal_net=expected_terminal_net,
+            hold_minutes=hold_minutes,
+            include_structure_clock=False,
+        )
+        if managed is not None:
+            return managed
         if hold_minutes >= DAY_LEAD_LAG_MAX_HOLD_MIN:
             logger.info(
                 "DAY_V2_VERIFIED_HORIZON_EXIT setup=%s hold=%.1fmin price=%.6f",
@@ -329,30 +436,24 @@ def evaluate_day_v2_exit(
                 "detail": (f"adverse={adverse_move * 100:.2f}% >= {catastro_pct * 100:.2f}% (outside anchor or {DAY_V2_CATASTROPHIC_ATR_MULTIPLIER}x ATR)"),
             }
 
-    unrealized_net = (current_price - entry_price) / entry_price - float(estimated_roundtrip_cost or 0.0)
-    from backend.services.adaptive_learning import learned_hold_or_exit
-
-    if learned_hold_or_exit(expected_terminal_net=expected_terminal_net, unrealized_net=unrealized_net) == "exit":
-        logger.info(
-            "DAY_V2_LEARNED_CONTINUATION price=%.6f unrealized=%.5f terminal=%.5f",
-            current_price,
-            unrealized_net,
-            float(expected_terminal_net or 0.0),
-        )
-        return {
-            "action": "sell",
-            "reason": "DAY_V2_LEARNED_CONTINUATION",
-            "exit_price_estimate": current_price,
-            "detail": f"unrealized={unrealized_net:.6f} terminal={float(expected_terminal_net):.6f}",
-        }
-
-    if hold_minutes >= DAY_V2_MAX_HOLD_MINUTES:
-        logger.debug(
-            "DAY_V2_HOLD_TELEMETRY hold=%.1fmin ceiling=%.0fmin price=%.6f anchor=%.6f",
-            hold_minutes,
-            DAY_V2_MAX_HOLD_MINUTES,
-            current_price,
-            structural_anchor,
-        )
-
-    return None  # no exit condition met
+    return _managed_day_sell(
+        entry_price=entry_price,
+        current_price=current_price,
+        bar_low=bar_low,
+        highest_price=highest_price,
+        atr_at_entry=atr_at_entry,
+        structural_anchor=structural_anchor,
+        target_price=target_price,
+        estimated_roundtrip_cost=estimated_roundtrip_cost,
+        setup=setup,
+        atr_1h_at_entry=atr_1h_at_entry,
+        objective_structural=objective_structural,
+        objective_atr_mult=objective_atr_mult,
+        structural_emphasis=structural_emphasis,
+        runner_activation_mult=runner_activation_mult,
+        runner_trail_mult=runner_trail_mult,
+        runner_tighten_mult=runner_tighten_mult,
+        expected_terminal_net=expected_terminal_net,
+        hold_minutes=hold_minutes,
+        include_structure_clock=True,
+    )

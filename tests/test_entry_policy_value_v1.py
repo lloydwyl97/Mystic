@@ -160,7 +160,8 @@ def test_open_position_continuation_still_uses_the_continuation_terminal(tmp_pat
     assert decision["terminal"] == pytest.approx(al.day_decision(db, *KEY, now=T0)["continuation_terminal_net"])
     assert decision["terminal"] < decision["net"]
     assert decision["action"] == "exit"
-    exit_source = inspect.getsource(__import__("backend.services.day_v2.live_exit_evaluator", fromlist=["evaluate_day_v2_exit"]).evaluate_day_v2_exit)
+    exit_mod = __import__("backend.services.day_v2.live_exit_evaluator", fromlist=["evaluate_day_v2_exit"])
+    exit_source = inspect.getsource(exit_mod)
     assert "learned_hold_or_exit" in exit_source
     assert "entry_expected_policy_net" not in exit_source
 

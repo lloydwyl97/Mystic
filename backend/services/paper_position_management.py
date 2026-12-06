@@ -1,0 +1,445 @@
+"""Position state, structure entries, and separated managed-trade learning.
+
+Fixed-horizon verified lots that are already open stay on that contract.
+Every newly opened paper position is stamped with a managed lifecycle.
+Managed outcomes are stored beside the fixed-horizon ridge and are not
+written into its training ids.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+from datetime import datetime, timezone
+from typing import Any
+
+from backend.services.day_v2.live_signal import ENABLED_SETUPS, evaluate_all_entry_signals
+from backend.services.verified_alpha_signals import (
+    DAY_VERIFIED_SETUPS,
+    SCALP_VERIFIED_SETUPS,
+    VerifiedAlphaSignal,
+    _estimate_atr_15m,
+    _load_closed_1m_bars,
+    _parse_ts_epoch,
+)
+
+LIFECYCLE_FIXED = "fixed_horizon_v1"
+LIFECYCLE_DAY_VERIFIED = "day_verified_managed_v1"
+LIFECYCLE_DAY_STRUCTURE = "day_structure_managed_v1"
+LIFECYCLE_SCALP = "scalp_managed_v1"
+MANAGED_LIFECYCLES = frozenset({LIFECYCLE_DAY_VERIFIED, LIFECYCLE_DAY_STRUCTURE, LIFECYCLE_SCALP})
+STRUCTURE_SETUPS = ENABLED_SETUPS
+
+STATE_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_position_state (
+    opportunity TEXT PRIMARY KEY,
+    engine_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    lifecycle TEXT NOT NULL,
+    thesis TEXT,
+    anchor REAL,
+    objective REAL,
+    feature_ts REAL,
+    atr_15m REAL,
+    atr_1h REAL,
+    high_water REAL,
+    low_water REAL,
+    mfe REAL,
+    mae REAL,
+    unrealized_net REAL,
+    continuation_net REAL,
+    opened REAL
+);
+CREATE TABLE IF NOT EXISTS paper_position_decisions (
+    opportunity TEXT NOT NULL,
+    bucket INTEGER NOT NULL,
+    action TEXT NOT NULL,
+    reason TEXT NOT NULL,
+    evaluated_at REAL NOT NULL,
+    unrealized_net REAL,
+    continuation_net REAL,
+    lifecycle TEXT NOT NULL,
+    features_json TEXT,
+    PRIMARY KEY (opportunity, bucket, action, reason)
+);
+CREATE TABLE IF NOT EXISTS paper_managed_outcomes (
+    opportunity TEXT PRIMARY KEY,
+    engine_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    lifecycle TEXT NOT NULL,
+    realized_net REAL,
+    hold_seconds REAL,
+    exit_reason TEXT,
+    recorded_at REAL NOT NULL
+);
+"""
+
+
+def ensure_position_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(STATE_SCHEMA)
+
+
+def lifecycle_for(engine_id: str, setup: str) -> str:
+    """Lifecycle stamped on a position opened after this deployment."""
+    name = str(setup or "").strip().upper()
+    if name in STRUCTURE_SETUPS:
+        return LIFECYCLE_DAY_STRUCTURE
+    if str(engine_id) == "SCALP_V2" or name in SCALP_VERIFIED_SETUPS:
+        return LIFECYCLE_SCALP
+    if name in DAY_VERIFIED_SETUPS or str(engine_id) == "DAY_V2":
+        return LIFECYCLE_DAY_VERIFIED
+    return LIFECYCLE_FIXED
+
+
+_HORIZON_EXITS = frozenset({"DAY_V2_VERIFIED_HORIZON_EXIT", "SCALP_V2_VERIFIED_HORIZON_EXIT"})
+
+
+def counts_for_fixed_horizon(conn: sqlite3.Connection, opportunity: str) -> bool:
+    """Clock exits of the verified contracts stay in the fixed-horizon learner.
+
+    Structure trades and early managed exits do not.
+    """
+    try:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_position_state'").fetchone()
+        if exists is None:
+            return True
+        row = conn.execute("SELECT lifecycle FROM paper_position_state WHERE opportunity=?", (opportunity,)).fetchone()
+    except sqlite3.Error:
+        return True
+    if row is None or "managed" not in str(row[0] or ""):
+        return True
+    if str(row[0]) == LIFECYCLE_DAY_STRUCTURE:
+        return False
+    try:
+        reasons = {str(item[0] or "") for item in conn.execute("SELECT exit_reason FROM paper_trades WHERE opportunity=? AND side='SELL'", (opportunity,))}
+    except sqlite3.Error:
+        return False
+    return bool(reasons & _HORIZON_EXITS)
+
+
+def managed_opportunities(conn: sqlite3.Connection) -> set[str]:
+    try:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_position_state'").fetchone()
+        if exists is None:
+            return set()
+        rows = conn.execute(
+            "SELECT opportunity FROM paper_position_state WHERE lifecycle IN (?,?,?)",
+            tuple(MANAGED_LIFECYCLES),
+        ).fetchall()
+    except sqlite3.Error:
+        return set()
+    return {str(row[0]) for row in rows}
+
+
+def stamp_position(
+    conn: sqlite3.Connection,
+    *,
+    opportunity: str,
+    engine_id: str,
+    symbol: str,
+    setup: str,
+    entry_price: float,
+    opened: float,
+    atr_15m: float,
+    frozen: dict[str, Any] | None,
+) -> None:
+    ensure_position_tables(conn)
+    fields = frozen or {}
+    lifecycle = str(fields.get("pm_lifecycle") or lifecycle_for(engine_id, setup))
+    anchor = _num(fields.get("pm_anchor"))
+    objective = _num(fields.get("pm_objective"))
+    atr = _num(fields.get("pm_atr")) or float(atr_15m or 0.0)
+    atr_1h = _num(fields.get("pm_atr_1h"))
+    if atr_1h <= 0 and atr > 0:
+        atr_1h = atr * 2.5
+    if anchor <= 0 and entry_price > 0 and atr > 0:
+        anchor = entry_price - 1.5 * atr
+    if objective <= 0 and entry_price > 0 and atr_1h > 0:
+        objective = entry_price + 2.0 * atr_1h
+    thesis = str(fields.get("pm_thesis") or setup)
+    feature_ts = _num(fields.get("pm_feature_ts")) or float(opened)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO paper_position_state (
+            opportunity, engine_id, symbol, setup, lifecycle, thesis, anchor, objective,
+            feature_ts, atr_15m, atr_1h, high_water, low_water, mfe, mae, unrealized_net,
+            continuation_net, opened
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,0,0,0,NULL,?)
+        """,
+        (
+            opportunity,
+            engine_id,
+            symbol,
+            setup,
+            lifecycle,
+            thesis,
+            anchor,
+            objective,
+            feature_ts,
+            atr,
+            atr_1h,
+            entry_price,
+            entry_price,
+            opened,
+        ),
+    )
+
+
+def load_state(conn: sqlite3.Connection, opportunity: str) -> dict[str, Any] | None:
+    try:
+        ensure_position_tables(conn)
+        conn.row_factory = sqlite3.Row
+        row = conn.execute("SELECT * FROM paper_position_state WHERE opportunity=?", (opportunity,)).fetchone()
+    except sqlite3.Error:
+        return None
+    return dict(row) if row else None
+
+
+def update_excursion(conn: sqlite3.Connection, opportunity: str, mark: float, entry_price: float, cost: float) -> dict[str, Any] | None:
+    state = load_state(conn, opportunity)
+    if state is None or mark <= 0 or entry_price <= 0:
+        return state
+    high = max(float(state["high_water"] or entry_price), mark)
+    low = min(float(state["low_water"] or entry_price), mark)
+    gross = (mark - entry_price) / entry_price
+    mfe = max(float(state["mfe"] or 0.0), high / entry_price - 1.0, 0.0)
+    mae = max(float(state["mae"] or 0.0), 1.0 - low / entry_price, 0.0)
+    unrealized = gross - cost
+    conn.execute(
+        """
+        UPDATE paper_position_state
+        SET high_water=?, low_water=?, mfe=?, mae=?, unrealized_net=?
+        WHERE opportunity=?
+        """,
+        (high, low, mfe, mae, unrealized, opportunity),
+    )
+    state.update(high_water=high, low_water=low, mfe=mfe, mae=mae, unrealized_net=unrealized)
+    return state
+
+
+def record_decision(
+    conn: sqlite3.Connection,
+    *,
+    opportunity: str,
+    now: float,
+    action: str,
+    reason: str,
+    unrealized_net: float,
+    continuation_net: float | None,
+    lifecycle: str,
+    features: dict[str, Any],
+) -> None:
+    ensure_position_tables(conn)
+    bucket = int(float(now) // 60)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO paper_position_decisions (
+            opportunity, bucket, action, reason, evaluated_at, unrealized_net,
+            continuation_net, lifecycle, features_json
+        ) VALUES (?,?,?,?,?,?,?,?,?)
+        """,
+        (
+            opportunity,
+            bucket,
+            action,
+            reason,
+            now,
+            unrealized_net,
+            continuation_net,
+            lifecycle,
+            json.dumps(features, separators=(",", ":"), default=str),
+        ),
+    )
+
+
+def record_managed_outcome(
+    conn: sqlite3.Connection,
+    *,
+    opportunity: str,
+    engine_id: str,
+    symbol: str,
+    setup: str,
+    lifecycle: str,
+    realized_net: float,
+    hold_seconds: float,
+    exit_reason: str,
+    now: float,
+) -> None:
+    if lifecycle not in MANAGED_LIFECYCLES:
+        return
+    ensure_position_tables(conn)
+    conn.execute(
+        """
+        INSERT OR IGNORE INTO paper_managed_outcomes (
+            opportunity, engine_id, symbol, setup, lifecycle, realized_net,
+            hold_seconds, exit_reason, recorded_at
+        ) VALUES (?,?,?,?,?,?,?,?,?)
+        """,
+        (opportunity, engine_id, symbol, setup, lifecycle, realized_net, hold_seconds, exit_reason, now),
+    )
+
+
+def continuation_terminal(
+    market_path: str,
+    *,
+    engine_id: str,
+    symbol: str,
+    setup: str,
+    entry: float,
+    mark: float,
+    unrealized_net: float,
+    mfe: float,
+    mae: float,
+    high_water: float,
+    age_sec: float,
+    now: float,
+) -> float | None:
+    """Terminal net of holding, in the same units as unrealized net.
+
+    The continuation surface stores the advantage of holding versus liquidating
+    now. Adding that advantage to the liquidation value is the terminal. A
+    missing surface holds. The last one-minute return is not used as a terminal.
+    """
+    try:
+        probe = sqlite3.connect(f"file:{market_path}?mode=ro", uri=True, timeout=0)
+    except sqlite3.Error:
+        return None
+    try:
+        ready = probe.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='adaptive_linear_model'").fetchone()
+    except sqlite3.Error:
+        return None
+    finally:
+        probe.close()
+    if ready is None:
+        return None
+    try:
+        from backend.services.continuation_surface import state_features, surface_advantage
+
+        features = state_features(
+            entry=entry,
+            mark=mark,
+            net=unrealized_net,
+            mfe=mfe,
+            mae=mae,
+            high_water=high_water,
+            prev_net=None,
+            age_sec=age_sec,
+        )
+        advantage = surface_advantage(market_path, engine_id, symbol, setup, "", features, now)
+    except Exception:
+        return None
+    if advantage is None:
+        return None
+    try:
+        value = float(advantage)
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return float(unrealized_net) + value
+
+
+def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
+    """Supported 15-minute structure setups, aligned to the current paper minute.
+
+    REVERSAL_BREAKOUT is not in ENABLED_SETUPS and is not emitted.
+    """
+    import time
+
+    moment = float(now_ts if now_ts is not None else time.time())
+    out: list[VerifiedAlphaSignal] = []
+    for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
+        bars_15 = _interval_bars(market_path, symbol, "15m", 900, moment, 80)
+        bars_1h = _interval_bars(market_path, symbol, "1h", 3600, moment, 40)
+        bars_4h = _interval_bars(market_path, symbol, "4h", 14400, moment, 30)
+        if len(bars_15) < 32:
+            continue
+        last_open = float(bars_15[-1].get("ts_epoch") or 0.0)
+        if last_open <= 0 or (moment - (last_open + 900.0)) > 1200.0:
+            continue
+        for hit in evaluate_all_entry_signals(symbol, bars_15, bars_1h, bars_4h):
+            if hit.setup not in STRUCTURE_SETUPS:
+                continue
+            one_min = _load_closed_1m_bars(market_path, symbol, limit=20, as_of=moment)
+            out.append(
+                VerifiedAlphaSignal(
+                    engine_id="DAY_V2",
+                    symbol=symbol,
+                    setup=hit.setup,
+                    score=float(hit.move_potential or 0.0),
+                    bar_open_ts=int(minute_bar_open),
+                    bar_close_ts=int(minute_bar_open) + 60,
+                    close_price=float(bars_15[-1]["close"]),
+                    atr_15m=float(hit.atr or _estimate_atr_15m(one_min)),
+                    detail=f"structure={hit.setup} regime={hit.regime} anchor={hit.structural_anchor:.6f}",
+                    opportunity_id=hit.opportunity_id,
+                    frozen_features={
+                        "pm_lifecycle": LIFECYCLE_DAY_STRUCTURE,
+                        "pm_anchor": float(hit.structural_anchor),
+                        "pm_objective": float(hit.objective_structural or hit.target_price or 0.0),
+                        "pm_atr": float(hit.atr),
+                        "pm_atr_1h": float(hit.atr_1h or 0.0),
+                        "pm_feature_ts": float(hit.signal_bar_ts),
+                        "pm_thesis": f"{hit.setup}:{hit.regime}",
+                    },
+                )
+            )
+    return out
+
+
+def _interval_bars(db_path: str, symbol: str, interval: str, bar_sec: int, as_of: float, limit: int) -> list[dict[str, float]]:
+    base = symbol.replace("USDT", "")
+    variants = (f"{base}-USDT", f"{base}/USDT", symbol)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return []
+    try:
+        probe = conn.execute(
+            "SELECT ts FROM feature_ohlcv WHERE symbol IN (?,?,?) AND interval=? ORDER BY ts DESC LIMIT 1",
+            (*variants, interval),
+        ).fetchone()
+        if probe is None:
+            return []
+        sample = probe[0]
+        sample_text = str(sample).strip()
+        numeric = isinstance(sample, (int, float)) or sample_text.replace(".", "", 1).isdigit()
+        if numeric:
+            bound: float | str = float(as_of) * 1000.0 if float(sample) > 1e12 else float(as_of)
+        else:
+            bound = datetime.fromtimestamp(as_of, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.999999")
+        rows = conn.execute(
+            """
+            SELECT ts, open, high, low, close, volume FROM feature_ohlcv
+            WHERE symbol IN (?,?,?) AND interval=? AND ts<=?
+            ORDER BY ts DESC LIMIT ?
+            """,
+            (*variants, interval, bound, int(limit) + 4),
+        ).fetchall()
+    except (sqlite3.Error, TypeError, ValueError):
+        return []
+    finally:
+        conn.close()
+    by_ts: dict[int, dict[str, float]] = {}
+    for raw_ts, op, hi, lo, cl, vol in rows:
+        opened = _parse_ts_epoch(raw_ts)
+        if opened <= 0 or opened + bar_sec > as_of:
+            continue
+        try:
+            bar = {"open": float(op), "high": float(hi), "low": float(lo), "close": float(cl), "volume": float(vol or 0.0), "ts_epoch": opened}
+        except (TypeError, ValueError):
+            continue
+        if bar["close"] > 0:
+            by_ts[round(opened)] = bar
+    return [by_ts[key] for key in sorted(by_ts)][-limit:]
+
+
+def _num(value: Any) -> float:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return 0.0
+    return out if math.isfinite(out) else 0.0
