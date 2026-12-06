@@ -606,6 +606,34 @@ def test_integrated_mtf_states_and_mode_separated_normalized_learner() -> None:
     # Unqualified read must reflect broker (1), not be overwritten by paper
     assert get_stats(db_path, "SOLUSDT", "day").sample_count == 1
 
+    # 5. Causal historical sync from feature_ohlcv keeps broker and paper strictly separated
+    from datetime import datetime, timezone
+
+    from backend.services.market_role_outcome_learner import sync_historical_outcomes_to_role_learner
+
+    base_ts = 1796260800
+    with sqlite3.connect(db_path) as conn:
+        conn.executescript("""
+            CREATE TABLE feature_ohlcv(symbol, interval, ts, open, high, low, close, volume);
+            CREATE TABLE live_exchange_fills(mystic_trade_id, symbol, client_order_id, exchange_order_id, side, event_ts_submitted, event_ts_exchange);
+            CREATE TABLE strategy_order_intents(trade_id, side, engine_id, setup);
+            CREATE TABLE trade_learning_outcomes(event_key, mode, manual_sell_flag, realized_profit_unknown, net_profit_usd REAL, quantity REAL, entry_price REAL);
+        """)
+        for sym_h, px0 in (("BTC-USDT", 90000.0), ("ETH-USDT", 3000.0), ("SOL-USDT", 180.0), ("XRP-USDT", 2.0)):
+            for h in range(30):
+                th = base_ts - (30 - h) * 3600
+                ts_s = datetime.fromtimestamp(th, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+                px = px0 * (1.0 + 0.001 * h)
+                conn.execute("INSERT INTO feature_ohlcv VALUES (?,?,?, ?,?,?,?, ?)", (sym_h, "1h", ts_s, px, px * 1.003, px * 0.997, px, 200.0))
+        conn.execute("INSERT INTO live_exchange_fills VALUES ('b-eth-1','ETH/USDT','c1','ex1','BUY',?,?)", (base_ts + 10, base_ts + 11))
+        conn.execute("INSERT INTO strategy_order_intents VALUES ('b-eth-1','BUY','DAY_V2','BTC_LEAD_LAG_CATCHUP')")
+        conn.execute("INSERT INTO live_exchange_fills VALUES ('b-eth-1','ETH/USDT',NULL,'exs1','SELL',?,?)", (base_ts + 300, base_ts + 301))
+        conn.execute("INSERT INTO trade_learning_outcomes VALUES ('live-close:exs1','live',0,0, 1.50, 0.1, 3000.0)")
+        conn.commit()
+    res = sync_historical_outcomes_to_role_learner(db_path)
+    assert res["broker_synced"] == 1
+    assert get_stats(db_path, "ETHUSDT", "day", execution_mode="broker").sample_count == 1
+
 
 # ---------------------------------------------------------------------------
 # Run directly

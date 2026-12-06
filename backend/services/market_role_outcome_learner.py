@@ -566,11 +566,13 @@ def sync_historical_outcomes_to_role_learner(
     import math
 
     from backend.services.market_role_intelligence import (
-        _btc_corr_and_beta,
-        _momentum_score,
-        _return_pct,
+        _align_candles,
+        _beta,
+        _pearson_correlation,
+        _returns,
+        _slope_diff_pct,
         _volatility_score,
-        _volume_accel,
+        _volume_acceleration,
         classify_integrated_market_intelligence,
     )
     from backend.services.paper_learning_contract import venue_step_size
@@ -605,14 +607,25 @@ def sync_historical_outcomes_to_role_learner(
                 btc_1d = _series("BTCUSDT", "1d", 86400, grid, 25)
                 sym_1d = btc_1d if sym_u == "BTCUSDT" else _series(sym_u, "1d", 86400, grid, 25)
                 is_btc = sym_u == "BTCUSDT"
-                rs_1h = 0.0 if is_btc else ((_return_pct(sym_1h, 1) or 0.0) - (_return_pct(btc_1h, 1) or 0.0))
-                rs_4h = 0.0 if is_btc else ((_return_pct(sym_1h, 4) or 0.0) - (_return_pct(btc_1h, 4) or 0.0))
-                corr, beta = (1.0, 1.0) if is_btc else _btc_corr_and_beta(sym_1h, btc_1h)
-                mom = _momentum_score(sym_1h, sym_4h)
+                rs_1h = 0.0 if is_btc else (_slope_diff_pct(sym_1h, btc_1h, lookback=1) or 0.0)
+                rs_4h = 0.0 if is_btc else ((_slope_diff_pct(sym_4h, btc_4h, lookback=1) if sym_4h and btc_4h else None) or (_slope_diff_pct(sym_1h, btc_1h, lookback=4) or 0.0))
+                if is_btc:
+                    corr, beta = 1.0, 1.0
+                else:
+                    s_al, b_al = _align_candles(sym_1h, btc_1h)
+                    na = min(len(s_al), len(b_al), 48)
+                    if na >= 10:
+                        sr = _returns(np.array([float(r[4]) for r in s_al[-na:]], dtype=np.float64))
+                        br = _returns(np.array([float(r[4]) for r in b_al[-na:]], dtype=np.float64))
+                        nr = min(len(sr), len(br))
+                        corr = _pearson_correlation(sr[-nr:], br[-nr:]) if nr >= 10 else None
+                        beta = _beta(sr[-nr:], br[-nr:]) if nr >= 10 else None
+                    else:
+                        corr, beta = None, None
                 vol_sc = _volatility_score(sym_1h)
                 v24 = sum(r[4] * r[5] for r in sym_1h[-24:])
                 v2 = sum(r[4] * r[5] for r in sym_1h[-2:])
-                vac = _volume_accel(v2, v24)
+                vac = _volume_acceleration(v2, (v24 / 12.0) if v24 > 0 else 0.0)
                 above_4h = 0
                 r24s = []
                 for usym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
@@ -641,7 +654,7 @@ def sync_historical_outcomes_to_role_learner(
                 snap = {
                     "rs_short_1h": rs_1h,
                     "rs_medium_4h": rs_4h,
-                    "momentum_score": mom,
+                    "momentum_score": None,
                     "volatility_score": vol_sc,
                     "volume_accel": vac,
                     "btc_correlation": corr,

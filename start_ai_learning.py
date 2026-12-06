@@ -142,6 +142,25 @@ async def _multi_target_ml_retrain_loop() -> None:
         await asyncio.sleep(_MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC)
 
 
+async def _market_role_outcome_sync_loop() -> None:
+    """Continuously sync completed broker & paper outcomes into mode-separated MTF role statistics."""
+    from pathlib import Path
+
+    while True:
+        try:
+            from backend.database_schema import DATABASE_PATH
+            from backend.services.market_role_outcome_learner import sync_historical_outcomes_to_role_learner
+
+            db_path = str(DATABASE_PATH)
+            paper_db = str(Path(db_path).resolve().with_name("verified_paper_execution.db"))
+            res = await asyncio.to_thread(sync_historical_outcomes_to_role_learner, db_path, paper_db)
+            if res.get("broker_synced", 0) or res.get("paper_synced", 0):
+                logger.info("MARKET_ROLE_OUTCOME_SYNC broker_synced=%d paper_synced=%d", res["broker_synced"], res["paper_synced"])
+        except Exception as exc:
+            logger.debug("MARKET_ROLE_OUTCOME_SYNC_SKIPPED %s", exc)
+        await asyncio.sleep(_SCALP_INGEST_INTERVAL_SEC)
+
+
 async def main() -> None:
     from backend.utils.process_singleton import AI_LEARNING_PIDFILE, ProcessAlreadyRunning, acquire_process_singleton
 
@@ -165,6 +184,7 @@ async def main() -> None:
         asyncio.ensure_future(_scalp_shadow_resolve_loop())
         asyncio.ensure_future(_calibration_tracking_loop())
         asyncio.ensure_future(_multi_target_ml_retrain_loop())
+        asyncio.ensure_future(_market_role_outcome_sync_loop())
         while True:
             await asyncio.sleep(60)
     except KeyboardInterrupt:

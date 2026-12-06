@@ -335,13 +335,6 @@ class VerifiedPaper:
             if "entry_context_json" not in cols:
                 db.execute("ALTER TABLE paper_execution_chain ADD COLUMN entry_context_json TEXT")
             db.execute("INSERT OR IGNORE INTO paper_account VALUES (1,?,?,?,?,NULL,NULL)", (seed, seed, seed, time.time()))
-        if not self.structural and self.market.is_file() and self.market.stat().st_size > 0:
-            try:
-                from backend.services.market_role_outcome_learner import sync_historical_outcomes_to_role_learner
-
-                sync_historical_outcomes_to_role_learner(str(self.market), str(self.path))
-            except Exception:
-                logger.debug("PAPER_ROLE_LEARNER_SYNC_SKIPPED", exc_info=True)
 
     async def _market_input(self, fn, *args, **kwargs):
         if self._shared_inputs is not None:
@@ -837,18 +830,16 @@ class VerifiedPaper:
                         p["opportunity"],
                     ),
                 )
-        if fully_closed and not self.structural and tot_pnl_pct is not None and self.market.is_file() and self.market.stat().st_size > 0:
+        if fully_closed and not self.structural and tot_pnl_pct is not None:
             try:
-                from backend.services.market_role_outcome_learner import (
-                    record_trade_outcome,
-                    sync_historical_outcomes_to_role_learner,
-                )
-
                 ctx_snap = str(chain["entry_context_json"]) if (chain is not None and chain["entry_context_json"]) else None
                 if ctx_snap:
+                    from backend.services.market_role_outcome_learner import record_trade_outcome
+
                     parsed_ctx = json.loads(ctx_snap)
+                    # Record strictly to `self.path` so `VerifiedPaper` never writes to `self.market`
                     record_trade_outcome(
-                        str(self.market),
+                        str(self.path),
                         trade_id=f"paper-close:{p['opportunity']}",
                         buy_trade_id=p["opportunity"],
                         symbol=symbol,
@@ -862,8 +853,6 @@ class VerifiedPaper:
                         context_snapshot_json=ctx_snap,
                         execution_mode="paper",
                     )
-                else:
-                    sync_historical_outcomes_to_role_learner(str(self.market), str(self.path))
             except Exception:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
 
