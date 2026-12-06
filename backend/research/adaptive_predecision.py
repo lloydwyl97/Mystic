@@ -721,7 +721,45 @@ def _simulation_training(store, ledger, before, spool_dir, outcomes):
     return data
 
 
-def _paper_evidence(store, paper, before, *, mtf_lookup=None):
+def _fixed_horizon_seconds(strategy: str) -> int:
+    """Original verified contract. DAY is 60 minutes. SCALP is 30 minutes."""
+    return 1800 if str(strategy).startswith("SCALP") else 3600
+
+
+def _horizon_mark_net(market_db, symbol: str, entry_time: float, entry_price: float, quantity: float, entry_fee: float, horizon_sec: int, before: float) -> tuple[float, float] | None:
+    """Net return of holding the entry fill to the fixed horizon, from a closed 1m bar.
+
+    The early exit price is not used. The bar must already be closed before ``before``.
+    """
+    from backend.config.trading_economics import TAKER_FEE
+
+    moment = float(entry_time) + int(horizon_sec)
+    if not (market_db and entry_price > 0 and quantity > 0 and moment < float(before)):
+        return None
+    path = Path(market_db)
+    if not path.is_file():
+        return None
+    with closing(_read_only(path)) as db:
+        if not _table(db, "feature_ohlcv"):
+            return None
+        bars = _load_closed_interval_series(db, symbol, "1m", 60, as_of_epoch=min(float(before), moment + 60.0), limit=3)
+    close = None
+    label_time = None
+    for opened, _op, _hi, _lo, px, _vol in bars:
+        if opened <= moment < opened + 60.0 and px > 0:
+            close = float(px)
+            label_time = float(opened + 60.0)
+    if close is None or label_time is None:
+        return None
+    basis = quantity * entry_price + max(0.0, float(entry_fee))
+    proceeds = quantity * close
+    net = proceeds - proceeds * float(TAKER_FEE) - basis
+    if basis <= 0 or not math.isfinite(net):
+        return None
+    return net, label_time
+
+
+def _paper_evidence(store, paper, before, *, mtf_lookup=None, market_path=None):
     """Reconcile the forward executor by immutable opportunity, including completed sub-step dust lots."""
     training = defaultdict(list)
     mtf_training = defaultdict(list)
@@ -760,6 +798,7 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
             if strategy is None or PAPER_ENGINES[strategy] != engine or symbol not in SYMBOLS or (strategy in BTC_PAPER_ENGINES) != (symbol == "BTC"):
                 continue
             counts = review[strategy]
+            horizon_mark = False
             if _table(source, "paper_position_state"):
                 lifecycle_row = source.execute("SELECT lifecycle FROM paper_position_state WHERE opportunity=?", (opportunity,)).fetchone()
                 lifecycle = str(lifecycle_row[0] or "") if lifecycle_row else ""
@@ -769,8 +808,7 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
                         continue
                     reasons = {str(item[0] or "") for item in source.execute("SELECT exit_reason FROM paper_trades WHERE opportunity=? AND side='SELL'", (opportunity,))}
                     if not reasons & {"DAY_V2_VERIFIED_HORIZON_EXIT", "SCALP_V2_VERIFIED_HORIZON_EXIT"}:
-                        counts["managed_lifecycle_excluded"] += 1
-                        continue
+                        horizon_mark = True
             counts["entries"] += 1
             sealed = _sealed(store, {"strategy": strategy, "symbol": symbol, "decision_time_utc": decision})
             if not sealed or not 0 < sealed[1] < decision <= observed < before:
@@ -815,6 +853,23 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
             if basis <= 0 or any(not isinstance(leg[6], (int, float)) or not math.isfinite(leg[6]) for leg in legs[1:]) or not math.isclose(net, sum(leg[6] for leg in legs[1:]), abs_tol=tol):
                 counts["unreconciled_fills"] += 1
                 continue
+            label_time = legs[-1][5]
+            if horizon_mark:
+                rebuilt = _horizon_mark_net(
+                    market_path,
+                    symbol,
+                    float(legs[0][5]),
+                    float(legs[0][2]),
+                    float(legs[0][1]),
+                    float(legs[0][3]),
+                    _fixed_horizon_seconds(strategy),
+                    before,
+                )
+                if rebuilt is None:
+                    counts["fixed_horizon_pending"] += 1
+                    continue
+                net, label_time = rebuilt
+                counts["fixed_horizon_reconstructed"] += 1
             vector = json.loads(sealed[0])
             if len(vector) != len(BASE) or not np.isfinite(vector).all():
                 counts["no_causal_forecast"] += 1
@@ -829,7 +884,7 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
                 if fallback_mtf is not None:
                     mtf_vec = fallback_mtf["vector"]
                     mtf_state = fallback_mtf["mtf_state"]
-            mtf_training[strategy].append((opportunity, vector, mtf_vec, net / basis, net, legs[-1][5], mtf_state))
+            mtf_training[strategy].append((opportunity, vector, mtf_vec, net / basis, net, label_time, mtf_state))
             counts["learned_examples"] += 1
             if dust_ok:
                 counts["dust_reconciled_examples"] += 1
@@ -842,7 +897,7 @@ def _paper_evidence(store, paper, before, *, mtf_lookup=None):
                     "prediction_id": canonical_prediction_id(strategy, symbol, int(decision)),
                     "decision_at": decision,
                     "sealed_at": sealed[1],
-                    "closed_at": legs[-1][5],
+                    "closed_at": label_time,
                     "net_usd": net,
                     "observed_net": net / basis,
                     "cost_basis": basis,
@@ -1248,7 +1303,7 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
                         _mtf_cache[grid] = _causal_mtf_snapshot(mtf_db, float(grid))
                     return _mtf_cache[grid]
 
-                paper_training, paper_mtf_training, paper_report = _paper_evidence(store, paper, started, mtf_lookup=_mtf_at)
+                paper_training, paper_mtf_training, paper_report = _paper_evidence(store, paper, started, mtf_lookup=_mtf_at, market_path=trading)
                 cf_for_econ = {
                     st: [
                         (
