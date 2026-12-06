@@ -523,6 +523,25 @@ def get_learned_adjustment(
         return 0.0
 
 
+def _to_epoch(raw: Any) -> float:
+    if raw is None:
+        return 0.0
+    if isinstance(raw, (int, float)):
+        return float(raw) / 1000.0 if float(raw) > 1e12 else float(raw)
+    s = str(raw).strip()
+    if not s:
+        return 0.0
+    try:
+        v = float(s)
+        return v / 1000.0 if v > 1e12 else v
+    except ValueError:
+        s = s.replace("Z", "+00:00")
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+
+
 def _closed_ohlcv_at(conn: sqlite3.Connection, sym_usdt: str, interval: str, bar_sec: int, as_of_ts: float, limit: int) -> list[list[float]]:
     base = sym_usdt.upper().replace("USDT", "")
     variants = (f"{base}-USDT", f"{base}/USDT", f"{base}USDT")
@@ -686,10 +705,12 @@ def sync_historical_outcomes_to_role_learner(
                 ).fetchall()
                 for b_id, raw_sym, eng_id, _setup, entry_ts, exit_ts, net_usd, basis_usd in b_rows:
                     tid = f"broker-close:{b_id}"
-                    if tid in existing or not entry_ts or not basis_usd or float(basis_usd) <= 0:
+                    ent_ep = _to_epoch(entry_ts)
+                    ext_ep = _to_epoch(exit_ts) or ent_ep
+                    if tid in existing or ent_ep <= 0 or not basis_usd or float(basis_usd) <= 0:
                         continue
                     sym_u = _norm_symbol(raw_sym)
-                    ctx_json, reg = _causal_ctx_json(sym_u, float(entry_ts))
+                    ctx_json, reg = _causal_ctx_json(sym_u, ent_ep)
                     if ctx_json is None:
                         continue
                     strat = "scalp" if "SCALP" in str(eng_id or "").upper() else "day"
@@ -700,7 +721,7 @@ def sync_historical_outcomes_to_role_learner(
                         symbol=sym_u,
                         strategy=strat,
                         realized_pnl_pct=float(net_usd) / float(basis_usd),
-                        hold_seconds=max(0, round(float(exit_ts or entry_ts) - float(entry_ts))),
+                        hold_seconds=max(0, round(ext_ep - ent_ep)),
                         exit_reason="BROKER_VERIFIED_CLOSE",
                         mfe_pct=None,
                         mae_pct=None,
@@ -736,8 +757,10 @@ def sync_historical_outcomes_to_role_learner(
                                 continue
                             basis = full_basis * (sold_qty / float(legs[0][2]))
                             net = sum(float(x[6] or 0.0) for x in legs[1:] if x[1] == "SELL")
-                            entry_ts = float(legs[0][5])
-                            exit_ts = float(legs[-1][5])
+                            entry_ts = _to_epoch(legs[0][5])
+                            exit_ts = _to_epoch(legs[-1][5]) or entry_ts
+                            if entry_ts <= 0:
+                                continue
                             ctx_json, reg = _causal_ctx_json(sym_u, entry_ts)
                             if ctx_json is None:
                                 continue
