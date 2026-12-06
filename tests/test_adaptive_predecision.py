@@ -281,9 +281,38 @@ def test_separated_broker_outcome_learning_and_economic_cohort_isolation(tmp_pat
     # Restart persistence check
     report2 = pre.issue_predecision(broker, ledger, state, clock=lambda: base_ts + 722)
     assert report2["broker_outcome_learning"]["total_incorporated"] == 1
-    with closing(sqlite3.connect(state)) as db:
+    with closing(sqlite3.connect(state)) as db, db:
         cohorts = {r[0] for r in db.execute("SELECT DISTINCT cohort FROM economic_context_evaluations")}
         assert cohorts == {"broker", "paper", "counterfactual"}
         row = json.loads(db.execute("SELECT model_json FROM adaptive_predecision WHERE strategy='DAY' AND symbol='ETH' ORDER BY decision_at DESC LIMIT 1").fetchone()[0])
         assert row["BROKER_OUTCOME_LEARNING"]["training_ids"] == ["dec3-buy-1"]
         assert "mtf_context" in row
+        # Insert a legacy pre-MTF sealed forecast + closed paper trade and verify causal MTF recovery populates paper econ evaluation
+        legacy_dec = base_ts + 420
+        p_init = json.dumps({pre.PAPER: {"n": 0, "training_ids": [], "estimate": 0.0}})
+        for ldec in (legacy_dec, legacy_dec + 60):
+            db.execute(
+                "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (pre.SPEC, "DAY", "ETH", ldec, ldec - 60, ldec - 20, ldec - 10, json.dumps([0.0] * len(pre.BASE)), 0.0, p_init, "[]", "d0"),
+            )
+    paper_db = broker.with_name("verified_paper_execution.db")
+    with closing(sqlite3.connect(paper_db)) as pdb, pdb:
+        pdb.executescript("""
+            CREATE TABLE paper_positions(opportunity PRIMARY KEY, dust INT, quantity REAL, exit_reason TEXT);
+            CREATE TABLE paper_decisions(opportunity PRIMARY KEY, engine_id, symbol, setup, decision_at REAL, observed_at REAL, result);
+            CREATE TABLE paper_trades(
+                id INTEGER PRIMARY KEY, side, quantity REAL, price REAL, fee REAL,
+                submitted REAL, filled REAL, pnl REAL, engine_id, symbol, setup, mode, opportunity
+            );
+        """)
+        t_sql = (
+            "INSERT INTO paper_trades(side,quantity,price,fee,submitted,filled,pnl,engine_id,symbol,setup,mode,opportunity) VALUES (?,?,?,?,?,?,?,'DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','paper',?)"
+        )
+        for idx, ldec in enumerate((legacy_dec, legacy_dec + 60), start=1):
+            opp = f"p-opp-{idx}"
+            pdb.execute("INSERT INTO paper_decisions VALUES (?,'DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP',?,?, 'PAPER_FILLED')", (opp, ldec, ldec + 1))
+            pdb.execute(t_sql, ("BUY", 1.0, 100.0, 0.02, ldec + 1, ldec + 2, None, opp))
+            pdb.execute(t_sql, ("SELL", 1.0, 101.0, 0.02, ldec + 30, ldec + 31, 0.96, opp))
+    report3 = pre.issue_predecision(broker, ledger, state, clock=lambda: base_ts + 782)
+    assert report3["economic_context_evaluation"]["paper"]["DAY_V2"]["evaluated"] == 1
+    assert report3["economic_context_evaluation"]["paper"]["DAY_V2"]["by_mtf_state_bps"]

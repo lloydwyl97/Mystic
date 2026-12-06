@@ -722,7 +722,7 @@ def _simulation_training(store, ledger, before, spool_dir, outcomes):
     return data
 
 
-def _paper_evidence(store, paper, before):
+def _paper_evidence(store, paper, before, *, mtf_lookup=None):
     """Reconcile the forward executor by immutable opportunity, including completed sub-step dust lots."""
     training = defaultdict(list)
     mtf_training = defaultdict(list)
@@ -813,7 +813,13 @@ def _paper_evidence(store, paper, before):
             sealed_models = json.loads(sealed[3])
             mtf_ctx = sealed_models.get("mtf_context")
             mtf_vec = mtf_ctx.get("vector") if isinstance(mtf_ctx, dict) else None
-            mtf_training[strategy].append((opportunity, vector, mtf_vec, net / basis, net, legs[-1][5]))
+            mtf_state = mtf_ctx.get("mtf_state") if isinstance(mtf_ctx, dict) else None
+            if mtf_vec is None and mtf_lookup is not None:
+                fallback_mtf = mtf_lookup(float(decision)).get(symbol)
+                if fallback_mtf is not None:
+                    mtf_vec = fallback_mtf["vector"]
+                    mtf_state = fallback_mtf["mtf_state"]
+            mtf_training[strategy].append((opportunity, vector, mtf_vec, net / basis, net, legs[-1][5], mtf_state))
             counts["learned_examples"] += 1
             if dust_ok:
                 counts["dust_reconciled_examples"] += 1
@@ -1059,11 +1065,17 @@ def _evaluate_and_persist_economics(
 
         # 2. Paper cohort (forward paper executions + shared-capital structural comparison)
         p_items = []
+        p_state_pnl: dict[str, list[float]] = defaultdict(list)
         for st in eng_strats:
-            for opp, bx, mx, nret, _nusd, closed_at in paper_mtf_by_strat.get(st, []):
+            for item in paper_mtf_by_strat.get(st, []):
+                opp, bx, mx, nret, _nusd, closed_at = item[:6]
+                mstate = item[6] if len(item) > 6 else None
                 p_items.append((closed_at, st, bx, mx, nret, opp))
+                if mstate:
+                    p_state_pnl[mstate].append(nret)
         p_items.sort(key=lambda z: (z[0], z[5]))
         p_eval = _sequential_context_eval([(st, bx, mx, nret, opp) for _, st, bx, mx, nret, opp in p_items])
+        p_eval["by_mtf_state_bps"] = {k: {"n": len(v), "mean_net_bps": round(float(np.mean(v) * 1e4), 2)} for k, v in sorted(p_state_pnl.items())}
         sc_delta = None
         sc_closed_delta = None
         sc_closed_batches = 0
@@ -1091,11 +1103,17 @@ def _evaluate_and_persist_economics(
 
         # 3. Counterfactual cohort (strictly non-executable)
         c_items = []
+        c_state_pnl: dict[str, list[float]] = defaultdict(list)
         for st in eng_strats:
-            for pid, bx, mx, nret, ts in counterfactual_by_strat.get(st, []):
+            for item in counterfactual_by_strat.get(st, []):
+                pid, bx, mx, nret, ts = item[:5]
+                mstate = item[5] if len(item) > 5 else None
                 c_items.append((ts, st, bx, mx, nret, pid))
+                if mstate:
+                    c_state_pnl[mstate].append(nret)
         c_items.sort(key=lambda z: (z[0], z[5]))
         c_eval = _sequential_context_eval([(st, bx, mx, nret, pid) for _, st, bx, mx, nret, pid in c_items])
+        c_eval["by_mtf_state_bps"] = {k: {"n": len(v), "mean_net_bps": round(float(np.mean(v) * 1e4), 2)} for k, v in sorted(c_state_pnl.items())}
         c_eval["authority_status"] = "DIAGNOSTIC_ONLY"
         out["counterfactual"][engine_id] = c_eval
 
@@ -1139,6 +1157,51 @@ def _evaluate_and_persist_economics(
     return out, paper_authority_by_engine
 
 
+def _ledger_broker_forecast_evaluation(store, ledger, before):
+    """Evaluate research_predictions broker-reconciled forecasts strictly stratified by timing provenance."""
+    if not Path(ledger).is_file():
+        return {}
+    attrs = _attributions(store, before)
+    buckets: dict[str, dict[str, list[dict]]] = defaultdict(lambda: defaultdict(list))
+    with closing(_read_only(ledger)) as source:
+        for r in source.execute("SELECT * FROM research_predictions WHERE authority='DIAGNOSTIC_ONLY'"):
+            pid, strategy = r["prediction_id"], r["strategy"]
+            if strategy not in ENGINE or not 0 < _parse_epoch(r["submitted_at_utc"]) < before:
+                continue
+            status, outcome = attrs.get(pid, (None, None))
+            if status != "BROKER_RECONCILED" or not outcome or not 0 < outcome["ready"] < before or outcome["cost_basis"] <= 0:
+                continue
+            obs = float(outcome["net_usd"]) / float(outcome["cost_basis"])
+            p_net = r["predicted_net"]
+            f_net = r["fixed_forecast"] if r["fixed_forecast"] is not None else STRATEGY_FIXED_FORECAST[strategy]
+            e_net = r["adaptive_ewma_net"]
+            if p_net is None or not math.isfinite(float(p_net)):
+                continue
+            timing_cls = str(r["forecast_timing_class"] or "UNCLASSIFIED")
+            buckets[timing_cls][strategy].append(
+                {
+                    "obs": obs,
+                    "net_usd": float(outcome["net_usd"]),
+                    "pred": float(p_net),
+                    "fixed": float(f_net),
+                    "ewma": float(e_net) if e_net is not None and math.isfinite(float(e_net)) else None,
+                }
+            )
+    out = {}
+    for tcls, by_st in sorted(buckets.items()):
+        out[tcls] = {}
+        for st, items in sorted(by_st.items()):
+            ewmas = [abs(x["ewma"] - x["obs"]) for x in items if x["ewma"] is not None]
+            out[tcls][st] = {
+                "resolved": len(items),
+                "broker_net_usd": round(float(sum(x["net_usd"] for x in items)), 6),
+                "frozen_model_mae_bps": round(float(np.mean([abs(x["pred"] - x["obs"]) for x in items]) * 1e4), 2),
+                "ewma_mae_bps": round(float(np.mean(ewmas) * 1e4), 2) if ewmas else None,
+                "structural_mae_bps": round(float(np.mean([abs(x["fixed"] - x["obs"]) for x in items]) * 1e4), 2),
+            }
+    return out
+
+
 def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None, paper_path=None):
     """Freeze visible bars for the next decision; a second transaction seals the commit."""
     target = _check_path(trading, ledger, state)
@@ -1172,10 +1235,32 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
         issued = []
         with store:
             broker_outcomes_by_strat, broker_learning_summary = _sync_broker_outcome_learning(store, trading, spool_dir, started)
-            paper_training, paper_mtf_training, paper_report = _paper_evidence(store, paper, started)
+            with closing(_read_only(trading)) as mtf_db:
+                _mtf_cache: dict[int, dict[str, dict[str, object]]] = {}
+
+                def _mtf_at(ts_epoch: float) -> dict[str, dict[str, object]]:
+                    grid = int(math.floor(float(ts_epoch) / 900.0) * 900)
+                    if grid not in _mtf_cache:
+                        _mtf_cache[grid] = _causal_mtf_snapshot(mtf_db, float(grid))
+                    return _mtf_cache[grid]
+
+                paper_training, paper_mtf_training, paper_report = _paper_evidence(store, paper, started, mtf_lookup=_mtf_at)
+                cf_for_econ = {
+                    st: [
+                        (
+                            pid,
+                            x,
+                            (m["vector"] if (m := _mtf_at(float(dt)).get(sym)) is not None else None),
+                            net,
+                            dt,
+                            (m["mtf_state"] if m is not None else None),
+                        )
+                        for pid, x, net, sym, dt in items
+                    ]
+                    for st, items in proxies_raw.items()
+                }
             resolved = _resolution_report(store, ledger, started, simulated_outcomes, spec_filter=(SPEC,))
-            legacy_resolved = _resolution_report(store, ledger, started, simulated_outcomes, spec_filter=(LEGACY_SPEC,))
-            cf_for_econ = {st: [(pid, x, None, net, dt) for pid, x, net, _sym, dt in items] for st, items in proxies_raw.items()}
+            legacy_resolved = _ledger_broker_forecast_evaluation(store, ledger, started)
             econ_report, paper_auth_by_eng = _evaluate_and_persist_economics(
                 store,
                 observed_at=started,
@@ -1207,7 +1292,8 @@ def issue_predecision(trading, ledger, state, *, clock=time.time, spool_dir=None
                 for learner, examples in ((broker_learner, train), (shadow_learner, proxy), (depth_learner, depth), (paper_learner, paper_examples)):
                     for _, x, net in examples:
                         learner.update(x, net)
-                for _opp, bx, mx, nret, _nusd, _cts in paper_mtf_examples:
+                for item in paper_mtf_examples:
+                    bx, mx, nret = item[1], item[2], item[3]
                     if mx is not None:
                         paper_mtf_post.update(tuple(bx) + tuple(mx), nret)
                 for _bid, bx, mx, nret, _nusd, _sub, _rdy, _mst in broker_full:
