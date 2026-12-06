@@ -91,18 +91,18 @@ async def test_forward_dual_engine_fills_exit_restart_and_no_live_writes(tmp_pat
     assert market.read_bytes() == original
 
 
-def test_paper_priority_only_uses_exact_sealed_paper_scores_and_survives_restart(tmp_path, monkeypatch):
+def test_paper_priority_uses_causal_scores_without_structural_fallback_and_survives_restart(tmp_path, monkeypatch):
     learning = tmp_path / "learning.db"
     monkeypatch.setenv("MYSTIC_PAPER_LEARNING_DB", str(learning))
     decision = 1796000100
 
     def candidate(symbol, id_, setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP):
-        return SimpleNamespace(symbol=f"{symbol}USDT", opportunity_id=id_, setup=setup)
+        return SimpleNamespace(symbol=f"{symbol}USDT", opportunity_id=id_, setup=setup, score=0.0)
 
     eth, sol, btc = candidate("ETH", "eth"), candidate("SOL", "sol"), candidate("BTC", "btc", signals.DAY_PAPER_BTC_SETUP)
     with closing(sqlite3.connect(learning)) as db, db:
         db.executescript(FORECAST_SCHEMA)
-        for symbol, estimate, sealed in (("ETH", -0.02, decision - 1), ("SOL", -0.01, decision), ("BTC", 0.3, decision - 1)):
+        for symbol, estimate, sealed in (("ETH", -0.02, decision - 1), ("SOL", -0.01, decision), ("BTC", -0.05, decision - 1)):
             strategy = "DAY_BTC_IMPULSE" if symbol == "BTC" else "DAY"
             paper_model = {"n": int(symbol != "BTC"), "training_ids": [] if symbol == "BTC" else ["trained"], "estimate": estimate, "predictive_sd": 0.05}
             model = json.dumps({paper.PAPER_POSTERIOR: paper_model})
@@ -110,9 +110,16 @@ def test_paper_priority_only_uses_exact_sealed_paper_scores_and_survives_restart
                 "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
                 (paper.FORECAST_SPEC, strategy, symbol, decision, decision - 60, decision - 20, sealed, "[]", -estimate, model, "[]", "digest"),
             )
+    # Late SOL row (`observed_committed_at == decision`) is strictly rejected for causality and replaced by inline causal prior (0.0),
+    # while cold-start BTC (`n == 0`, sealed `< decision`) is scored immediately without any waiting-period exclusion or structural fallback.
     policy, order, audit = paper._paper_priority(learning, [eth, sol, btc], decision)
-    assert policy == "STRUCTURAL_INCOMPLETE_FORECASTS"
-    assert order == [eth, sol, btc] and set(audit) == {"eth"}
+    assert policy == "ADAPTIVE_PAPER_PRIORITY"
+    assert audit["sol"]["forecast_source"] == "inline_causal_posterior"
+    assert audit["eth"]["forecast_source"] == "sealed_adaptive_predecision"
+    assert audit["btc"]["forecast_source"] == "sealed_adaptive_predecision"
+    assert all(v["economic_authority"] == "ACTIVE_PAPER" for v in audit.values())
+    assert order == [sol, eth, btc]
+
     with closing(sqlite3.connect(learning)) as db, db:
         db.execute("UPDATE adaptive_predecision SET observed_committed_at=? WHERE symbol='SOL'", (decision - 1,))
     market = tmp_path / "market.db"
@@ -123,7 +130,10 @@ def test_paper_priority_only_uses_exact_sealed_paper_scores_and_survives_restart
     with closing(sqlite3.connect(learning)) as db, db:
         db.execute("DELETE FROM adaptive_predecision")
     assert paper.VerifiedPaper(market, cash=1, latency={})._decision_order(paper.DAY, decision, [eth, sol, btc]) == [sol, eth, btc]
-    assert paper.status(market)["engines"][paper.DAY]["adaptive_reorders"] == 1
+    snap = paper.status(market)
+    assert snap["adaptive_authority"] == "ACTIVE_PAPER"
+    assert snap["shadow_mode"] is False
+    assert snap["engines"][paper.DAY]["adaptive_reorders"] == 1
 
 
 @pytest.mark.asyncio
@@ -263,38 +273,40 @@ def test_floor_eliminates_multi_level_float_ulp_dust_without_rounding_up():
 
 
 @pytest.mark.asyncio
-async def test_prospective_execution_chain_and_shadow_economic_authority(tmp_path, paper_mode, monkeypatch):
+async def test_prospective_execution_chain_active_mtf_and_continuous_paper_learning(tmp_path, paper_mode, monkeypatch):
     from backend.services.paper_learning_contract import canonical_prediction_id
 
     learning = tmp_path / "learning.db"
     monkeypatch.setenv("MYSTIC_PAPER_LEARNING_DB", str(learning))
     decision = 1796000400
-    eth = SimpleNamespace(symbol="ETHUSDT", opportunity_id="opp-eth", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=decision)
-    sol = SimpleNamespace(symbol="SOLUSDT", opportunity_id="opp-sol", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=decision)
+    eth = SimpleNamespace(symbol="ETHUSDT", opportunity_id="opp-eth", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=decision, score=0.01)
+    sol = SimpleNamespace(symbol="SOLUSDT", opportunity_id="opp-sol", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=decision, score=0.005)
 
+    # Even if legacy rows carry SHADOW_ONLY, active paper authority overrides immediately with zero shadow fallback
     with closing(sqlite3.connect(learning)) as db, db:
         db.executescript(FORECAST_SCHEMA)
-        for sym, est in (("ETH", -0.02), ("SOL", 0.03)):
-            pm = {"n": 2, "training_ids": ["a", "b"], "estimate": est, "predictive_sd": 0.04, "economic_authority": "SHADOW_ONLY"}
+        for sym, est, mstate in (("ETH", -0.02, "sustained_downtrend"), ("SOL", 0.03, "genuine_recovery")):
+            pm = {
+                "n": 2,
+                "training_ids": ["a", "b"],
+                "estimate": est,
+                "mtf_estimate": est + 0.005,
+                "predictive_sd": 0.04,
+                "economic_authority": "SHADOW_ONLY",
+            }
+            mctx = {"vector": [0.01 if sym == "SOL" else -0.01, 0.01, 0.01, 0.3 if sym == "SOL" else -0.3, 0.4, -0.1, 0.2, 0.1], "mtf_state": mstate}
             db.execute(
                 "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-                (paper.FORECAST_SPEC, "DAY", sym, decision, decision - 60, decision - 20, decision - 5, "[]", est, json.dumps({paper.PAPER_POSTERIOR: pm}), "[]", "dig-shadow"),
+                (paper.FORECAST_SPEC, "DAY", sym, decision, decision - 60, decision - 20, decision - 5, "[]", est, json.dumps({paper.PAPER_POSTERIOR: pm, "mtf_context": mctx}), "[]", "dig-active"),
             )
     policy, ordered, audit = paper._paper_priority(learning, [eth, sol], decision)
-    assert policy == "ADAPTIVE_SHADOW_STRUCTURAL_FALLBACK"
-    assert ordered == [eth, sol]  # Unvalidated model must not override structural order
+    assert policy == "ADAPTIVE_PAPER_PRIORITY"
+    assert ordered == [sol, eth]
+    assert all(v["economic_authority"] == "ACTIVE_PAPER" for v in audit.values())
+    assert audit["opp-sol"]["mtf_state"] == "genuine_recovery"
     assert audit["opp-eth"]["prediction_id"] == canonical_prediction_id("DAY", "ETHUSDT", decision)
 
-    # Once economic authority is validated, adaptive ranking activates cleanly
-    with closing(sqlite3.connect(learning)) as db, db:
-        for sym, est in (("ETH", -0.02), ("SOL", 0.03)):
-            pm = {"n": 6, "training_ids": [str(i) for i in range(6)], "estimate": est, "predictive_sd": 0.03, "economic_authority": "VALIDATED_ACTIVE"}
-            db.execute("UPDATE adaptive_predecision SET model_json=? WHERE symbol=?", (json.dumps({paper.PAPER_POSTERIOR: pm}), sym))
-    policy2, ordered2, _ = paper._paper_priority(learning, [eth, sol], decision)
-    assert policy2 == "ADAPTIVE_PAPER_PRIORITY"
-    assert ordered2 == [sol, eth]
-
-    # Verify full prospective prediction -> decision -> order -> fill -> exit -> learning chain
+    # Verify full prospective prediction -> decision -> order -> fill -> exit -> immediate continuous learning chain
     market = tmp_path / "market.db"
     market.touch()
     runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0, "SELL": 0.0})
@@ -311,18 +323,35 @@ async def test_prospective_execution_chain_and_shadow_economic_authority(tmp_pat
         return 100.0, 0.01
 
     async def fill_fn(symbol, side, qty, *_a, **_k):
-        ts = float(decision + (2 if side == "BUY" else 3700))
-        return (1.0, 100.0 if side == "BUY" else 101.0, 0.01, ts, ts), ""
+        ts = float(decision + (2 if side == "BUY" else 50))
+        return (1.0, 100.0 if side == "BUY" else 102.0, 0.01, ts, ts), ""
 
     monkeypatch.setattr(runner, "_try_fill", fill_fn)
-    await runner._candidate(paper.DAY, eth, ask, cfg, False)
+    await runner._candidate(paper.DAY, sol, ask, cfg, False)
     with closing(sqlite3.connect(runner.path)) as db:
-        row = db.execute("SELECT prediction_id, decision_id, entry_order_id, entry_fill_id, chain_status, model_digest FROM paper_execution_chain WHERE opportunity='opp-eth'").fetchone()
-    expected_pid = canonical_prediction_id("DAY", "ETHUSDT", decision)
-    assert row == (expected_pid, expected_pid, f"paper-buy:{expected_pid}:1", 1, "ENTRY_FILLED", "dig-shadow")
+        row = db.execute(
+            "SELECT prediction_id, decision_id, entry_order_id, entry_fill_id, chain_status, model_digest, entry_context_json FROM paper_execution_chain WHERE opportunity='opp-sol'"
+        ).fetchone()
+    expected_pid = canonical_prediction_id("DAY", "SOLUSDT", decision)
+    assert row[:6] == (expected_pid, expected_pid, f"paper-buy:{expected_pid}:1", 1, "ENTRY_FILLED", "dig-active")
+    assert row[6] is not None and json.loads(row[6])["mtf_state"] == "genuine_recovery"
 
     pos = paper.status(market)["positions"][0]
-    await runner._exit(pos, 101.0, 100.0, decision + 3700)
+    await runner._exit(pos, 102.0, 100.0, decision + 3700)
     with closing(sqlite3.connect(runner.path)) as db:
-        closed = db.execute("SELECT chain_status, exit_fill_ids_json, learning_id FROM paper_execution_chain WHERE opportunity='opp-eth'").fetchone()
-    assert closed == ("ROUND_TRIP_CLOSED", "[2]", f"paper-learn:{expected_pid}:opp-eth")
+        closed = db.execute("SELECT chain_status, exit_fill_ids_json, learning_id FROM paper_execution_chain WHERE opportunity='opp-sol'").fetchone()
+        role_cnt = db.execute("SELECT count(*) FROM market_role_trade_outcomes WHERE execution_mode='paper' AND symbol='SOLUSDT'").fetchone()[0]
+    assert closed == ("ROUND_TRIP_CLOSED", "[2]", f"paper-learn:{expected_pid}:opp-sol")
+    assert role_cnt == 1
+
+    # Next bar after exit (`decision + 3800 > decision + 3700`) immediately learns from the closed trade even without any external cron update!
+    next_dec = decision + 3800
+    sol_next = SimpleNamespace(symbol="SOLUSDT", opportunity_id="opp-sol-2", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=next_dec, score=0.01)
+    eth_next = SimpleNamespace(symbol="ETHUSDT", opportunity_id="opp-eth-2", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, atr_15m=1.0, bar_close_ts=next_dec, score=0.02)
+    pol_next, ord_next, aud_next = paper._paper_priority(tmp_path / "no_cron_yet.db", [eth_next, sol_next], next_dec, market_path=market, paper_path=runner.path)
+    assert pol_next == "ADAPTIVE_PAPER_PRIORITY"
+    assert aud_next["opp-sol-2"]["n"] == 1
+    assert aud_next["opp-sol-2"]["role_learned_samples"] == 1
+    assert aud_next["opp-sol-2"]["expected_net"] > 0.0
+    assert ord_next[0].symbol == "SOLUSDT"
+    assert market.read_bytes() == b""

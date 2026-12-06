@@ -523,6 +523,130 @@ def get_learned_adjustment(
         return 0.0
 
 
+def get_active_paper_role_adjustment(
+    db_paths: str | Path | list[str | Path] | tuple[str | Path, ...],
+    symbol: str,
+    strategy: str,
+    live_context: dict[str, Any] | None = None,
+) -> tuple[float, int]:
+    """Read-only continuous paper outcome adjustment with smooth Bayesian shrinkage from n >= 1.
+
+    Never writes to any database (`?mode=ro`), enforces `execution_mode='paper'`, and applies
+    zero arbitrary sample-count waiting periods while bounding total impact to ±0.005 (±50 bps).
+    """
+    paths = [db_paths] if isinstance(db_paths, (str, Path)) else list(db_paths or [])
+    sym = _norm_symbol(symbol)
+    family = _canonical_family(strategy)
+    ctx = live_context if isinstance(live_context, dict) else {}
+    live_mtf_state = str(ctx.get("mtf_state") or "").strip()
+
+    best_rows: list[tuple] = []
+    best_is_symbol_specific = False
+    feature_cols = list(_FEATURE_NEUTRALS.keys())
+
+    for raw_p in paths:
+        if not raw_p:
+            continue
+        p = Path(raw_p)
+        if not p.is_file():
+            continue
+        try:
+            conn = sqlite3.connect(f"{p.resolve().as_uri()}?mode=ro", uri=True, timeout=1.0)
+        except sqlite3.Error:
+            continue
+        try:
+            tbl = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='market_role_trade_outcomes'").fetchone()
+            if tbl is None:
+                continue
+            cols = {r[1] for r in conn.execute("PRAGMA table_info(market_role_trade_outcomes)")}
+            if "execution_mode" not in cols:
+                continue
+            avail_feats = [f if f in cols else "NULL" for f in feature_cols]
+            mtf_col = "mtf_state" if "mtf_state" in cols else "NULL"
+            q_sym = f"""
+                SELECT realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}
+                FROM market_role_trade_outcomes
+                WHERE execution_mode = 'paper' AND symbol = ?
+                  AND (strategy = ? OR strategy LIKE ? || '@%' OR strategy LIKE ? || '_v2%')
+                ORDER BY id ASC
+            """
+            rows = conn.execute(q_sym, (sym, family, family, family)).fetchall()
+            if rows:
+                if not best_is_symbol_specific or len(rows) > len(best_rows):
+                    best_rows = rows
+                    best_is_symbol_specific = True
+            elif not best_is_symbol_specific:
+                q_fam = f"""
+                    SELECT realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}
+                    FROM market_role_trade_outcomes
+                    WHERE execution_mode = 'paper'
+                      AND (strategy = ? OR strategy LIKE ? || '@%' OR strategy LIKE ? || '_v2%')
+                    ORDER BY id ASC
+                """
+                rows = conn.execute(q_fam, (family, family, family)).fetchall()
+                if len(rows) > len(best_rows):
+                    best_rows = rows
+        except sqlite3.Error:
+            continue
+        finally:
+            conn.close()
+
+    n = len(best_rows)
+    if n == 0:
+        return 0.0, 0
+
+    pnls = [float(r[0]) for r in best_rows if r[0] is not None and math.isfinite(float(r[0]))]
+    if not pnls:
+        return 0.0, 0
+
+    pool_weight = 1.0 if best_is_symbol_specific else 0.30
+    shrink = pool_weight * (len(pnls) / (len(pnls) + (4.0 if best_is_symbol_specific else 6.0)))
+    mean_term = shrink * max(-0.015, min(0.015, float(np.mean(pnls)))) * 0.20
+
+    state_term = 0.0
+    if live_mtf_state:
+        st_pnls = [float(r[0]) for r in best_rows if r[0] is not None and str(r[1] or "") == live_mtf_state and math.isfinite(float(r[0]))]
+        if st_pnls:
+            st_shrink = pool_weight * (len(st_pnls) / (len(st_pnls) + 3.0))
+            state_term = st_shrink * max(-0.02, min(0.02, float(np.mean(st_pnls)))) * 0.20
+
+    feat_term = 0.0
+    if ctx and len(pnls) >= 2:
+        f_contribs: list[float] = []
+        for idx, feat in enumerate(feature_cols, start=2):
+            live_v = ctx.get("live_context_adjustment" if feat == "live_ranking_delta" else feat)
+            if live_v is None and feat == "live_ranking_delta":
+                live_v = ctx.get("live_ranking_delta")
+            if live_v is None:
+                continue
+            try:
+                lv = float(live_v)
+            except (TypeError, ValueError):
+                continue
+            if not math.isfinite(lv):
+                continue
+            neutral = _FEATURE_NEUTRALS.get(feat, 0.0)
+            pairs = [(float(r[idx]) - neutral, float(r[0])) for r in best_rows if r[idx] is not None and r[0] is not None]
+            if len(pairs) < 2:
+                continue
+            xs = np.array([p[0] for p in pairs], dtype=np.float64)
+            ys = np.array([p[1] for p in pairs], dtype=np.float64)
+            sx, sy = float(np.std(xs)), float(np.std(ys))
+            if sx < 1e-10 or sy < 1e-10:
+                continue
+            corr = float(np.corrcoef(xs, ys)[0, 1])
+            if not math.isfinite(corr):
+                continue
+            z_live = max(-2.0, min(2.0, (lv - neutral) / max(sx, 1e-4)))
+            f_shrink = len(pairs) / (len(pairs) + 5.0)
+            f_contribs.append(f_shrink * corr * z_live * 0.0008)
+        if f_contribs:
+            feat_term = float(np.sum(f_contribs))
+
+    total = max(-0.005, min(0.005, mean_term + state_term + feat_term))
+    return round(total, 6), len(pnls)
+
+
 def _to_epoch(raw: Any) -> float:
     if raw is None:
         return 0.0
@@ -792,6 +916,7 @@ __all__ = [
     "CONFIDENCE_FULL_SAMPLES",
     "MIN_OUTCOME_SAMPLES",
     "LearningStats",
+    "get_active_paper_role_adjustment",
     "get_learned_adjustment",
     "get_learning_stats",
     "record_trade_outcome",

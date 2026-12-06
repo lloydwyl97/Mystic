@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import json
 import logging
 import math
@@ -26,9 +27,11 @@ from backend.services.execution_adapter import PaperExecutionAdapter
 from backend.services.paper_learning_contract import (
     BTC_PAPER_EXIT_SETUP,
     FORECAST_SPEC,
+    MTF_CONTEXT_SCALES,
     PAPER_POSTERIOR,
     PAPER_SERIES,
     canonical_prediction_id,
+    venue_step_size,
 )
 from backend.services.protected_limit_execution import FRESHNESS_FRESH, _fetch_order_book, assess_book_freshness, run_protected_preflight
 from backend.services.scalp_v2.executable_edge import edge_at_order_boundary, tape_ask_floor
@@ -240,74 +243,591 @@ def _lookup_sealed_forecast(path: Path, strategy: str | None, symbol: str, decis
         return None, None, None
 
 
-def _paper_priority(path, signals, decision):
-    """Use only the exact, pre-decision paper forecasts; never veto a signal.
+def _causal_mtf_dict_from_vec(sym_mtf: dict | None) -> tuple[dict, float]:
+    if not isinstance(sym_mtf, dict):
+        return {}, 0.0
+    vec = sym_mtf.get("vector")
+    rs1 = float(vec[0]) if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.0
+    rs4 = float(vec[1]) if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.0
+    rs24 = float(vec[2]) if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.0
+    htf = float(sym_mtf.get("htf_trend_score") or (vec[3] if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.0))
+    eff4 = float(sym_mtf.get("trend_efficiency_4h") or (vec[4] if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.0))
+    bsell = float(sym_mtf.get("broad_selling_pressure") if sym_mtf.get("broad_selling_pressure") is not None else ((vec[5] + 0.5) if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.35))
+    wick = float(vec[6]) if isinstance(vec, (list, tuple)) and len(vec) >= 8 else 0.0
+    raw_delta = (
+        max(-0.015, min(0.015, rs1 * 1.5))
+        + max(-0.012, min(0.012, rs4 * 0.9))
+        + max(-0.012, min(0.012, htf * 0.015))
+        + max(-0.008, min(0.008, eff4 * 0.010))
+        + max(-0.006, min(0.006, wick * 0.010))
+        - max(0.0, bsell - 0.45) * 0.015
+    )
+    live_delta = round(max(-0.06, min(0.06, raw_delta)), 4)
+    ctx = {
+        "mtf_state": sym_mtf.get("mtf_state") or "consolidation",
+        "relative_state": sym_mtf.get("relative_state") or "inline",
+        "continuation_state": sym_mtf.get("continuation_state") or "neutral",
+        "rs_short_1h": rs1,
+        "rs_medium_4h": rs4,
+        "rs_long_24h": rs24,
+        "htf_trend_score": htf,
+        "broad_selling_pressure": bsell,
+        "trend_efficiency_4h": eff4,
+        "live_context_adjustment": live_delta,
+    }
+    return ctx, round(max(-0.009, min(0.009, live_delta * 0.15)), 6)
 
-    Unvalidated adaptive models (`economic_authority == 'SHADOW_ONLY'`) record full
-    pre-decision forecasts for continuous economic evaluation while preserving
-    structural order until net shared-capital economic lift is proven positive.
-    """
-    audit = {}
-    if not path.is_file():
-        return "STRUCTURAL_NO_FORECAST", signals, audit
+
+def _resolve_causal_mtf_context(
+    symbol: str,
+    decision: int,
+    *,
+    sealed_mtf: dict | None = None,
+    market_mtf_map: dict[str, dict] | None = None,
+) -> tuple[dict, float]:
+    """Return `(context_dict, mtf_expected_net_adj)` strictly causal at `decision` (`t <= decision`)."""
     try:
-        with closing(sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
-            for sig in signals:
-                strategy = PAPER_SERIES.get(sig.setup)
-                symbol = sig.symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
-                row = db.execute(
-                    """
-                    SELECT observed_committed_at,model_json,model_digest FROM adaptive_predecision
-                    WHERE specification=? AND strategy=? AND symbol=? AND decision_at=?
-                      AND features_closed_at=decision_at-60 AND calculated_at>=features_closed_at
-                      AND calculated_at<=observed_committed_at AND observed_committed_at<decision_at
-                    """,
-                    (FORECAST_SPEC, strategy, symbol, decision),
-                ).fetchone()
-                if row is None or not row[2]:
+        from backend.services.market_role_intelligence import fetch_role_context_dict_from_redis, get_cached_role_context
+
+        rctx = fetch_role_context_dict_from_redis(symbol)
+        if rctx is None:
+            cached = get_cached_role_context(symbol)
+            if cached is not None:
+                rctx = cached.to_dict()
+        if isinstance(rctx, dict):
+            comp_at = float(rctx.get("computed_at") or 0.0)
+            if 0.0 < comp_at <= float(decision) and (float(decision) - comp_at) <= 300.0:
+                live_delta = float(rctx.get("live_context_adjustment") or 0.0)
+                return rctx, round(max(-0.009, min(0.009, live_delta * 0.15)), 6)
+    except Exception:
+        pass
+    if isinstance(sealed_mtf, dict) and sealed_mtf:
+        return _causal_mtf_dict_from_vec(sealed_mtf)
+    base = symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
+    if isinstance(market_mtf_map, dict) and base in market_mtf_map:
+        return _causal_mtf_dict_from_vec(market_mtf_map[base])
+    return {}, 0.0
+
+
+def _closed_paper_roundtrips(paper_path: Path | None, before: float) -> list[dict]:
+    """Read-only scan of completed paper round-trips closed strictly before `before`."""
+    if paper_path is None or not paper_path.is_file():
+        return []
+    out: list[dict] = []
+    try:
+        with _connect(paper_path.resolve(), read_only=True) as db:
+            tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+            if not {"paper_trades", "paper_decisions"} <= tables:
+                return []
+            pos_map = {}
+            if "paper_positions" in tables:
+                pcols = {r[1] for r in db.execute("PRAGMA table_info(paper_positions)")}
+                if {"opportunity", "dust", "quantity", "exit_reason"} <= pcols:
+                    for pr in db.execute("SELECT opportunity, dust, quantity, exit_reason FROM paper_positions"):
+                        pos_map[str(pr[0])] = (int(pr[1] or 0), float(pr[2] or 0.0), str(pr[3] or ""))
+                elif "opportunity" in pcols:
+                    for pr in db.execute("SELECT opportunity FROM paper_positions"):
+                        pos_map[str(pr[0])] = (0, 1.0, "")
+            fills: dict[str, list[tuple]] = {}
+            for leg in db.execute("SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup FROM paper_trades ORDER BY filled, id"):
+                fills.setdefault(str(leg[0]), []).append(tuple(leg))
+            q_dec = "SELECT opportunity, engine_id, symbol, setup, decision_at, observed_at FROM paper_decisions WHERE result='PAPER_FILLED' AND decision_at<? ORDER BY decision_at, opportunity"
+            for drow in db.execute(q_dec, (before,)):
+                opp = str(drow[0])
+                legs = fills.get(opp) or []
+                if len(legs) < 2 or legs[0][1] != "BUY":
                     continue
-                try:
-                    full_model = json.loads(row[1])
-                    model = full_model[PAPER_POSTERIOR]
-                    n, weight_ids = model["n"], model["training_ids"]
-                    estimate, uncertainty = float(model["estimate"]), float(model["predictive_sd"])
-                    if not isinstance(n, int) or not isinstance(weight_ids, list) or not (n == len(weight_ids) and n > 0):
-                        continue
-                    if not (math.isfinite(estimate) and math.isfinite(uncertainty) and uncertainty > 0):
-                        continue
-                except (KeyError, TypeError, ValueError, OverflowError):
+                last_fill = float(legs[-1][5] or 0.0)
+                if not (0.0 < last_fill < float(before)):
                     continue
-                pred_id = canonical_prediction_id(str(strategy), sig.symbol, int(decision))
-                entry_audit = {
-                    "prediction_id": pred_id,
-                    "expected_net": estimate,
-                    "predictive_sd": uncertainty,
-                    "n": n,
-                    "sealed_at": row[0],
-                    "model_digest": row[2],
-                }
-                if "economic_authority" in model:
-                    entry_audit["economic_authority"] = model["economic_authority"]
-                if "active_arm" in model:
-                    entry_audit["active_arm"] = model["active_arm"]
-                if "mtf_estimate" in model:
-                    entry_audit["mtf_estimate"] = model["mtf_estimate"]
-                if isinstance(full_model.get("mtf_context"), dict):
-                    entry_audit["mtf_state"] = full_model["mtf_context"].get("mtf_state")
-                audit[sig.opportunity_id] = entry_audit
-    except sqlite3.Error:
-        return "STRUCTURAL_NO_FORECAST", signals, {}
-    comparable = signals
-    if len(audit) != len(signals):
-        # A cold-start BTC trial must not disable the existing altcoin
-        # comparison or jump ahead of the structural order without a score.
-        comparable = [sig for sig in signals if sig.setup not in BTC_PAPER_EXIT_SETUP]
-        if len(comparable) < 2 or any(sig.opportunity_id not in audit for sig in comparable):
-            return "STRUCTURAL_INCOMPLETE_FORECASTS", signals, audit
-    if any(audit[sig.opportunity_id].get("economic_authority") == "SHADOW_ONLY" for sig in comparable):
-        return "ADAPTIVE_SHADOW_STRUCTURAL_FALLBACK", signals, audit
-    ranked = sorted(comparable, key=lambda sig: -audit[sig.opportunity_id]["expected_net"])
-    return "ADAPTIVE_PAPER_PRIORITY", ranked + [sig for sig in signals if sig not in comparable], audit
+                sym = str(drow[2] or "")
+                sold_qty = sum(float(x[2] or 0.0) for x in legs[1:] if x[1] == "SELL")
+                buy_qty = float(legs[0][2] or 0.0)
+                if buy_qty <= 0.0 or sold_qty <= 0.0:
+                    continue
+                if opp in pos_map:
+                    is_dust, rqty, rexit = pos_map[opp]
+                    step = venue_step_size(sym)
+                    if not (is_dust and rexit and 0.0 <= rqty <= max(step * 1.01, buy_qty * 1e-4)):
+                        continue
+                elif not math.isclose(sold_qty, buy_qty, rel_tol=1e-6, abs_tol=1e-9):
+                    continue
+                full_basis = buy_qty * float(legs[0][3] or 0.0) + float(legs[0][4] or 0.0)
+                basis = full_basis * (sold_qty / buy_qty)
+                if basis <= 0.0:
+                    continue
+                net_usd = sum(float(x[6] or 0.0) for x in legs[1:] if x[1] == "SELL")
+                strat = PAPER_SERIES.get(str(drow[3] or ""))
+                if not strat:
+                    continue
+                out.append(
+                    {
+                        "opportunity": opp,
+                        "engine_id": str(drow[1] or ""),
+                        "symbol": sym.upper().replace("/", "").replace("-", "").removesuffix("USDT"),
+                        "strategy": strat,
+                        "decision_at": float(drow[4] or 0.0),
+                        "closed_at": last_fill,
+                        "net_return": net_usd / basis,
+                    }
+                )
+    except (sqlite3.Error, TypeError, ValueError):
+        return []
+    out.sort(key=lambda r: (r["closed_at"], r["opportunity"]))
+    return out
+
+
+_BASE_SCALES: tuple[float, ...] = (0.01, 0.01, 0.03, 0.01, 0.01, 0.03, 0.01, 0.0001, 2.0, 0.002, 0.005, 0.01, 0.01)
+
+
+class _OnlineRidgePosterior:
+    """Self-contained conjugate ridge posterior identical to `incremental_posterior.Posterior`."""
+
+    def __init__(self, baseline: float, scales: tuple[float, ...], ridge: float = 25.0, cost: float = 0.00066):
+        import numpy as np
+
+        self._np = np
+        self.scales = np.asarray(scales, dtype=np.float64)
+        self.baseline = float(baseline)
+        self.precision = np.diag([1.0, *([float(ridge)] * len(scales))])
+        self.information = np.zeros(len(scales) + 1, dtype=np.float64)
+        self.squares = 0.0
+        self.alpha = 2.0
+        self.beta = float(cost) ** 2
+        self.count = 0
+
+    def _design(self, x):
+        np = self._np
+        return np.r_[1.0, np.tanh(np.asarray(x, dtype=np.float64) / self.scales)]
+
+    def update(self, x, net: float) -> None:
+        np = self._np
+        z = self._design(x)
+        y = float(net) - self.baseline
+        self.precision += np.outer(z, z)
+        self.information += z * y
+        self.squares += y * y
+        self.count += 1
+
+    def predict(self, x) -> tuple[float, float]:
+        np = self._np
+        z = self._design(x)
+        coeff = np.linalg.solve(self.precision, self.information)
+        dof = 2.0 * self.alpha + self.count
+        residual = max(0.0, self.squares - float(self.information @ coeff))
+        variance = (self.beta + residual / 2.0) / (dof / 2.0 - 1.0)
+        leverage = float(z @ np.linalg.solve(self.precision, z))
+        est = self.baseline + float(z @ coeff)
+        pred_sd = float(np.sqrt(max(1e-12, variance * (1.0 + leverage))))
+        return est, pred_sd
+
+
+def _ema_1d(arr: list[float], period: int) -> float:
+    if not arr:
+        return 0.0
+    k = 2.0 / (period + 1.0)
+    val = float(arr[0])
+    for v in arr[1:]:
+        val = float(v) * k + val * (1.0 - k)
+    return val
+
+
+def _closed_interval_ohlcv(db: sqlite3.Connection, sym: str, interval: str, bar_sec: int, as_of_epoch: float, limit: int) -> list[tuple[float, float, float, float, float, float]]:
+    variants = (f"{sym}-USDT", f"{sym}/USDT", f"{sym}USDT")
+    probe = db.execute("SELECT ts FROM feature_ohlcv WHERE symbol IN (?,?,?) AND interval=? ORDER BY ts DESC LIMIT 1", (*variants, interval)).fetchone()
+    if probe is None:
+        return []
+    sample = probe[0]
+    if isinstance(sample, (int, float)):
+        bound: float | str = float(as_of_epoch) * 1000.0 if float(sample) > 1e12 else float(as_of_epoch)
+    elif "T" in str(sample)[:13]:
+        bound = datetime.fromtimestamp(float(as_of_epoch), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.999999Z")
+    else:
+        bound = datetime.fromtimestamp(float(as_of_epoch), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.999999")
+    rows = db.execute(
+        "SELECT ts, open, high, low, close, volume FROM feature_ohlcv WHERE symbol IN (?,?,?) AND interval=? AND ts<=? ORDER BY ts DESC LIMIT ?",
+        (*variants, interval, bound, int(limit) + 4),
+    ).fetchall()
+    by_ts: dict[int, tuple[float, float, float, float, float, float]] = {}
+    for raw_ts, op, hi, lo, cl, vol in rows:
+        t_open = _parse_ts_epoch(raw_ts)
+        if t_open <= 0.0 or (t_open + bar_sec) > float(as_of_epoch):
+            continue
+        try:
+            of, hf, lf, cf, vf = float(op), float(hi), float(lo), float(cl), float(vol or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if math.isfinite(cf) and cf > 0.0 and math.isfinite(vf) and vf >= 0.0:
+            by_ts[round(t_open)] = (t_open, of, hf, lf, cf, vf)
+    return [by_ts[k] for k in sorted(by_ts)][-limit:]
+
+
+def _causal_mtf_from_db(db: sqlite3.Connection, as_of_epoch: float) -> dict[str, dict]:
+    """Self-contained causal MTF snapshot (`open_ts + bar_sec <= as_of_epoch`) across BTC/ETH/SOL/XRP."""
+    import numpy as np
+
+    if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_ohlcv'").fetchone() is None:
+        return {}
+    if db.execute("SELECT 1 FROM feature_ohlcv WHERE interval IN ('15m','1h','4h') LIMIT 1").fetchone() is None:
+        return {}
+    syms = ("BTC", "ETH", "SOL", "XRP")
+    series: dict[str, dict[str, list]] = {}
+    for sym in syms:
+        s1h = _closed_interval_ohlcv(db, sym, "1h", 3600, as_of_epoch, 80)
+        if len(s1h) < 6:
+            return {}
+        series[sym] = {
+            "15m": _closed_interval_ohlcv(db, sym, "15m", 900, as_of_epoch, 28),
+            "1h": s1h,
+            "4h": _closed_interval_ohlcv(db, sym, "4h", 14400, as_of_epoch, 30),
+            "1d": _closed_interval_ohlcv(db, sym, "1d", 86400, as_of_epoch, 25),
+        }
+    above_4h = 0.0
+    rets_24h: list[float] = []
+    dds_72h: list[float] = []
+    for sym in syms:
+        c1 = [r[4] for r in series[sym]["1h"]]
+        h1 = [r[2] for r in series[sym]["1h"]]
+        c4 = [r[4] for r in series[sym]["4h"]]
+        e4_21 = _ema_1d(c4, min(21, len(c4))) if len(c4) >= 5 else _ema_1d(c1[::4] or c1, min(21, len(c1[::4] or c1)))
+        if e4_21 > 0 and c1[-1] >= e4_21:
+            above_4h += 1.0
+        rets_24h.append((c1[-1] / c1[-25] - 1.0) if len(c1) >= 25 and c1[-25] > 0 else (c1[-1] / c1[0] - 1.0))
+        hi72 = max(h1[-min(len(h1), 72) :])
+        dds_72h.append((c1[-1] / hi72 - 1.0) if hi72 > 0 else 0.0)
+    breadth_4h = above_4h / 4.0
+    broad_sell = 0.35 * max(0.0, min(1.0, -float(np.mean(rets_24h)) / 0.08)) + 0.35 * max(0.0, min(1.0, -float(np.mean(dds_72h)) / 0.12)) + 0.30 * (1.0 - breadth_4h)
+    btc_c1 = [r[4] for r in series["BTC"]["1h"]]
+    btc_1h = (btc_c1[-1] / btc_c1[-2] - 1.0) if len(btc_c1) >= 2 and btc_c1[-2] > 0 else 0.0
+    btc_4h = (btc_c1[-1] / btc_c1[-5] - 1.0) if len(btc_c1) >= 5 and btc_c1[-5] > 0 else 0.0
+    btc_24h = (btc_c1[-1] / btc_c1[-25] - 1.0) if len(btc_c1) >= 25 and btc_c1[-25] > 0 else (btc_c1[-1] / btc_c1[0] - 1.0)
+
+    out: dict[str, dict] = {}
+    for sym in syms:
+        s15, s1h, s4h, s1d = series[sym]["15m"], series[sym]["1h"], series[sym]["4h"], series[sym]["1d"]
+        c1, h1, l1, v1 = [r[4] for r in s1h], [r[2] for r in s1h], [r[3] for r in s1h], [r[5] for r in s1h]
+        last_c = c1[-1]
+        ret_1h = (c1[-1] / c1[-2] - 1.0) if len(c1) >= 2 and c1[-2] > 0 else 0.0
+        ret_4h = (c1[-1] / c1[-5] - 1.0) if len(c1) >= 5 and c1[-5] > 0 else 0.0
+        ret_24h = (c1[-1] / c1[-25] - 1.0) if len(c1) >= 25 and c1[-25] > 0 else (c1[-1] / c1[0] - 1.0)
+        rs_1h = 0.0 if sym == "BTC" else (ret_1h - btc_1h)
+        rs_4h = 0.0 if sym == "BTC" else (ret_4h - btc_4h)
+        rs_24h = 0.0 if sym == "BTC" else (ret_24h - btc_24h)
+        e1_9, e1_21 = _ema_1d(c1, 9), _ema_1d(c1, 21)
+        c4 = [r[4] for r in s4h] if len(s4h) >= 6 else (c1[::4] or c1)
+        e4_9, e4_21 = _ema_1d(c4, min(9, len(c4))), _ema_1d(c4, min(21, len(c4)))
+        d1_term = 0.0
+        if len(s1d) >= 5:
+            cd = [r[4] for r in s1d]
+            ed21 = _ema_1d(cd, min(21, len(cd)))
+            if ed21 > 0:
+                d1_term = math.tanh((cd[-1] / ed21 - 1.0) * 12.0)
+        htf_struct = 0.40 * math.tanh(((last_c / e1_21 - 1.0) if e1_21 > 0 else 0.0) * 35.0) + 0.40 * math.tanh(((e4_9 / e4_21 - 1.0) if e4_21 > 0 else 0.0) * 28.0) + 0.20 * d1_term
+        if len(s15) >= 17:
+            c15, h15, l15, v15 = [r[4] for r in s15[-17:]], [r[2] for r in s15[-17:]], [r[3] for r in s15[-17:]], [r[5] for r in s15[-17:]]
+            ret_15m = (c15[-1] / c15[-2] - 1.0) if c15[-2] > 0 else 0.0
+            path4 = float(np.sum(np.abs(np.diff(c15))))
+            eff_4h = (c15[-1] - c15[0]) / path4 if path4 > 1e-12 else 0.0
+            wick_abs = (c15[-1] - l15[-1]) / max(h15[-1] - l15[-1], last_c * 1e-4) - 0.5
+            vol_comp = math.tanh((float(np.mean(np.array(h15[-4:]) - np.array(l15[-4:]))) / max(float(np.mean(np.array(h15) - np.array(l15))), 1e-9)) - 1.0)
+            v_mean = float(np.mean(v15[:-1])) if len(v15) > 1 else 0.0
+            vol_surge = min(5.0, v15[-1] / v_mean) if v_mean > 0 else 1.0
+        else:
+            ret_15m = ret_1h * 0.35
+            win = min(len(c1), 5)
+            path4 = float(np.sum(np.abs(np.diff(c1[-win:])))) if win >= 2 else 0.0
+            eff_4h = (c1[-1] - c1[-win]) / path4 if path4 > 1e-12 else 0.0
+            wick_abs = (c1[-1] - l1[-1]) / max(h1[-1] - l1[-1], last_c * 1e-4) - 0.5
+            vol_comp = math.tanh(((h1[-1] - l1[-1]) / max(float(np.mean(np.array(h1[-min(12, len(h1)) :]) - np.array(l1[-min(12, len(l1)) :]))), 1e-9)) - 1.0)
+            v_mean = float(np.mean(v1[-min(24, len(v1)) :])) if v1 else 0.0
+            vol_surge = min(5.0, v1[-1] / v_mean) if v_mean > 0 else 1.0
+        hi72 = max(h1[-min(len(h1), 72) :])
+        dd72 = (last_c / hi72 - 1.0) if hi72 > 0 else 0.0
+        if (ret_1h <= -0.025 or ret_4h <= -0.045) and vol_surge >= 1.4:
+            mtf_state = "capitulation"
+        elif broad_sell >= 0.50 and (ret_15m > 0.002 or ret_1h > 0.004) and last_c < e4_21:
+            mtf_state = "countertrend_rebound"
+        elif dd72 <= -0.04 and last_c >= e1_21 and e1_9 >= e1_21 * 0.999 and ret_4h > 0.0 and breadth_4h >= 0.5:
+            mtf_state = "genuine_recovery"
+        elif abs(eff_4h) < 0.22 and abs(htf_struct) < 0.32:
+            mtf_state = "consolidation"
+        elif htf_struct <= -0.22 and broad_sell >= 0.42:
+            mtf_state = "sustained_downtrend"
+        elif htf_struct >= 0.22 and broad_sell < 0.45 and breadth_4h >= 0.5:
+            mtf_state = "sustained_uptrend"
+        else:
+            mtf_state = "consolidation"
+        rs_blend = 0.35 * rs_1h + 0.45 * rs_4h + 0.20 * rs_24h
+        if sym == "BTC":
+            rel_state = "inline"
+        else:
+            rel_state = "relative_strength" if rs_blend >= 0.004 else ("relative_weakness" if rs_blend <= -0.004 else "inline")
+        if abs(ret_4h) >= 0.035 and vol_comp > 0.35 and abs(eff_4h) < 0.35:
+            cont_state = "trend_exhaustion"
+        elif abs(eff_4h) >= 0.30 and abs(htf_struct) >= 0.22 and (eff_4h * htf_struct) > 0:
+            cont_state = "trend_continuation"
+        else:
+            cont_state = "neutral"
+        vec = (float(rs_1h), float(rs_4h), float(rs_24h), float(htf_struct), float(eff_4h), float(broad_sell - 0.5), float(wick_abs), float(vol_comp))
+        if np.isfinite(vec).all():
+            out[sym] = {
+                "vector": vec,
+                "mtf_state": mtf_state,
+                "relative_state": rel_state,
+                "continuation_state": cont_state,
+                "broad_selling_pressure": round(broad_sell, 4),
+                "htf_trend_score": round(htf_struct, 4),
+                "trend_efficiency_4h": round(eff_4h, 4),
+            }
+    return out
+
+
+def _inline_causal_paper_models(
+    signals,
+    decision: int,
+    *,
+    market_path: Path | None,
+    closed_roundtrips: list[dict],
+    market_mtf_map: dict[str, dict],
+) -> dict[str, dict]:
+    """Compute strictly causal pre-decision MTF + paper-outcome posteriors inline (`t <= decision - 60`)."""
+    from backend.research.prospective_collector import STRATEGY_FIXED_FORECAST, _extract_feature_dict, _load_bars
+    from backend.research.prospective_ledger import FROZEN_SPEC
+
+    base_keys = tuple(FROZEN_SPEC["features"])
+    combined_scales = _BASE_SCALES + MTF_CONTEXT_SCALES
+    ridge_val = float(FROZEN_SPEC["ridge_lambda"]) * 2.5
+    cost_val = float(FROZEN_SPEC["training_cost_bps"]) / 1e4
+    bars_1m = {}
+    mtf_by_grid: dict[int, dict[str, dict]] = {}
+
+    if market_path is not None and market_path.is_file():
+        try:
+            with _connect(market_path.resolve(), read_only=True) as mdb:
+                has_ohlcv = mdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_ohlcv'").fetchone() is not None
+                if has_ohlcv:
+                    min_dec = min([int(decision), *[int(r["decision_at"]) for r in closed_roundtrips if r["decision_at"] > 0]])
+                    bars_1m = _load_bars(mdb, since_epoch=max(0, min_dec - 4500), until_epoch=int(decision) - 60)
+                    for r in closed_roundtrips:
+                        grid = int(math.floor(max(0.0, r["decision_at"] - 60.0) / 900.0) * 900)
+                        if grid > 0 and grid not in mtf_by_grid:
+                            mtf_by_grid[grid] = _causal_mtf_from_db(mdb, float(grid))
+        except Exception:
+            bars_1m = {}
+
+    strat_posts: dict[str, _OnlineRidgePosterior] = {}
+    strat_ids: dict[str, list[str]] = {}
+    eng_posts: dict[str, _OnlineRidgePosterior] = {
+        DAY: _OnlineRidgePosterior(STRATEGY_FIXED_FORECAST.get("DAY", 0.0), combined_scales, ridge_val, cost_val),
+        SCALP: _OnlineRidgePosterior(STRATEGY_FIXED_FORECAST.get("SCALP_LAG", 0.0), combined_scales, ridge_val, cost_val),
+    }
+    eng_ids: dict[str, list[str]] = {DAY: [], SCALP: []}
+
+    def _get_strat_post(st: str) -> _OnlineRidgePosterior:
+        if st not in strat_posts:
+            prior = STRATEGY_FIXED_FORECAST.get(st, 0.0)
+            strat_posts[st] = _OnlineRidgePosterior(prior, combined_scales, ridge_val, cost_val)
+            strat_ids[st] = []
+        return strat_posts[st]
+
+    for rt in closed_roundtrips:
+        st = rt["strategy"]
+        eng = rt["engine_id"]
+        sym = rt["symbol"]
+        bopen = round(rt["decision_at"]) - 60
+        fd = _extract_feature_dict(bars_1m, sym, bopen) if bars_1m and bopen > 0 else None
+        bx = tuple(float(fd[k]) for k in base_keys) if fd is not None else (0.0,) * len(base_keys)
+        grid = int(math.floor(max(0.0, float(bopen)) / 900.0) * 900)
+        m_entry = (mtf_by_grid.get(grid) or {}).get(sym)
+        mx = tuple(m_entry["vector"]) if isinstance(m_entry, dict) and m_entry.get("vector") is not None else (0.0,) * len(MTF_CONTEXT_SCALES)
+        sp = _get_strat_post(st)
+        sp.update(bx + mx, float(rt["net_return"]))
+        strat_ids[st].append(rt["opportunity"])
+        if eng in eng_posts:
+            eng_posts[eng].update(bx + mx, float(rt["net_return"]))
+            eng_ids[eng].append(rt["opportunity"])
+
+    computed: dict[str, dict] = {}
+    for sig in signals:
+        st = PAPER_SERIES.get(sig.setup) or "DAY"
+        eng = getattr(sig, "engine_id", None) or (DAY if "DAY" in st else SCALP)
+        base_sym = sig.symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
+        ff = getattr(sig, "frozen_features", None)
+        if isinstance(ff, dict) and all(k in ff for k in base_keys):
+            bx = tuple(float(ff[k]) for k in base_keys)
+        else:
+            fd_now = _extract_feature_dict(bars_1m, base_sym, int(decision) - 60) if bars_1m else None
+            bx = tuple(float(fd_now[k]) for k in base_keys) if fd_now is not None else (0.0,) * len(base_keys)
+        m_now = market_mtf_map.get(base_sym)
+        mx = tuple(m_now["vector"]) if isinstance(m_now, dict) and m_now.get("vector") is not None else (0.0,) * len(MTF_CONTEXT_SCALES)
+        sp = _get_strat_post(st)
+        ep = eng_posts.get(eng, sp)
+        if sp.count > 0:
+            est, pred_sd = sp.predict(bx + mx)
+            used_ids = list(strat_ids[st])
+            arm = "mtf_inline_strategy"
+        elif ep.count > 0:
+            est, pred_sd = ep.predict(bx + mx)
+            used_ids = list(eng_ids.get(eng, []))
+            arm = "mtf_inline_engine_pooled"
+        else:
+            est, pred_sd = sp.predict(bx + mx)
+            used_ids = []
+            arm = "mtf_inline_prior"
+        digest_src = json.dumps([st, base_sym, int(decision), used_ids], separators=(",", ":")).encode()
+        computed[sig.opportunity_id] = {
+            "estimate": float(est),
+            "predictive_sd": float(pred_sd),
+            "n": len(used_ids),
+            "training_ids": used_ids,
+            "active_arm": arm,
+            "sealed_at": float(decision) - 0.001,
+            "model_digest": hashlib.sha256(digest_src).hexdigest()[:32],
+            "mtf_context": m_now,
+        }
+    return computed
+
+
+def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None):
+    """Score and order all paper candidates using active adaptive + MTF intelligence; never veto or shadow-fallback."""
+    if not signals:
+        return "ADAPTIVE_PAPER_PRIORITY", signals, {}
+
+    sealed_rows: dict[str, tuple[float, str, dict, dict]] = {}
+    if path is not None and Path(path).is_file():
+        try:
+            with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+                for sig in signals:
+                    strategy = PAPER_SERIES.get(sig.setup)
+                    symbol = sig.symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
+                    row = db.execute(
+                        """
+                        SELECT observed_committed_at,model_json,model_digest FROM adaptive_predecision
+                        WHERE specification=? AND strategy=? AND symbol=? AND decision_at=?
+                          AND features_closed_at=decision_at-60 AND calculated_at>=features_closed_at
+                          AND calculated_at<=observed_committed_at AND observed_committed_at<decision_at
+                        """,
+                        (FORECAST_SPEC, strategy, symbol, decision),
+                    ).fetchone()
+                    if row is None or not row[2]:
+                        continue
+                    try:
+                        full_model = json.loads(row[1])
+                        model = full_model[PAPER_POSTERIOR]
+                        n, weight_ids = model["n"], model["training_ids"]
+                        estimate, uncertainty = float(model["estimate"]), float(model["predictive_sd"])
+                        if not isinstance(n, int) or not isinstance(weight_ids, list) or not (n == len(weight_ids) and n >= 0):
+                            continue
+                        if not (math.isfinite(estimate) and math.isfinite(uncertainty) and uncertainty > 0):
+                            continue
+                    except (KeyError, TypeError, ValueError, OverflowError):
+                        continue
+                    sealed_rows[sig.opportunity_id] = (float(row[0]), str(row[2]), full_model, model)
+        except sqlite3.Error:
+            sealed_rows = {}
+
+    market_mtf_map: dict[str, dict] = {}
+    if market_path is not None and Path(market_path).is_file():
+        try:
+            with _connect(Path(market_path).resolve(), read_only=True) as mdb:
+                market_mtf_map = _causal_mtf_from_db(mdb, float(decision) - 60.0)
+        except Exception:
+            market_mtf_map = {}
+
+    closed_rts = _closed_paper_roundtrips(Path(paper_path) if paper_path is not None else None, float(decision))
+    missing_sigs = [sig for sig in signals if sig.opportunity_id not in sealed_rows]
+    inline_models = (
+        _inline_causal_paper_models(
+            missing_sigs,
+            int(decision),
+            market_path=Path(market_path) if market_path is not None else None,
+            closed_roundtrips=closed_rts,
+            market_mtf_map=market_mtf_map,
+        )
+        if missing_sigs
+        else {}
+    )
+
+    from backend.services.market_role_outcome_learner import get_active_paper_role_adjustment
+
+    role_dbs = [p for p in (paper_path, market_path) if p is not None]
+    audit = {}
+    for sig in signals:
+        strategy = str(PAPER_SERIES.get(sig.setup) or sig.setup)
+        eng_family = "day" if ("DAY" in strategy or getattr(sig, "engine_id", "") == DAY) else "scalp"
+        pred_id = canonical_prediction_id(strategy, sig.symbol, int(decision))
+
+        if sig.opportunity_id in sealed_rows:
+            sealed_at, model_digest, full_model, model = sealed_rows[sig.opportunity_id]
+            posterior_est = float(model["estimate"])
+            uncertainty = float(model["predictive_sd"])
+            train_ids = list(model["training_ids"])
+            active_arm = str(model.get("active_arm") or "mtf_integrated")
+            sealed_mtf = full_model.get("mtf_context") if isinstance(full_model.get("mtf_context"), dict) else None
+            mtf_est = model.get("mtf_estimate")
+            if mtf_est is not None and math.isfinite(float(mtf_est)) and (len(train_ids) > 0 or model.get("engine_mtf_estimate") is not None):
+                posterior_est = float(mtf_est) if len(train_ids) > 0 else float(model.get("engine_mtf_estimate") or mtf_est)
+            # Fold any paper trades that closed after `sealed_at` and strictly before `decision`
+            known_ids = set(train_ids)
+            fresh_rts = [r for r in closed_rts if r["strategy"] == strategy and r["opportunity"] not in known_ids]
+            for fr in fresh_rts:
+                step_w = 1.0 / (len(train_ids) + 6.0)
+                posterior_est = (1.0 - step_w) * posterior_est + step_w * float(fr["net_return"])
+                train_ids.append(fr["opportunity"])
+            n = len(train_ids)
+            forecast_source = "sealed_adaptive_predecision"
+        else:
+            inl = inline_models[sig.opportunity_id]
+            posterior_est = float(inl["estimate"])
+            uncertainty = float(inl["predictive_sd"])
+            n = int(inl["n"])
+            sealed_at = float(inl["sealed_at"])
+            model_digest = str(inl["model_digest"])
+            active_arm = str(inl["active_arm"])
+            sealed_mtf = inl.get("mtf_context") if isinstance(inl.get("mtf_context"), dict) else None
+            mtf_est = posterior_est
+            forecast_source = "inline_causal_posterior"
+
+        mtf_ctx, mtf_live_adj = _resolve_causal_mtf_context(
+            sig.symbol,
+            int(decision),
+            sealed_mtf=sealed_mtf,
+            market_mtf_map=market_mtf_map,
+        )
+        role_learned_adj, role_samples = get_active_paper_role_adjustment(role_dbs, sig.symbol, eng_family, mtf_ctx) if role_dbs else (0.0, 0)
+        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj)
+
+        entry_audit = {
+            "prediction_id": pred_id,
+            "expected_net": expected_net,
+            "posterior_estimate": posterior_est,
+            "mtf_live_adjustment": mtf_live_adj,
+            "role_learned_adjustment": role_learned_adj,
+            "role_learned_samples": role_samples,
+            "predictive_sd": uncertainty,
+            "n": n,
+            "sealed_at": sealed_at,
+            "model_digest": model_digest,
+            "economic_authority": "ACTIVE_PAPER",
+            "active_arm": active_arm,
+            "forecast_source": forecast_source,
+        }
+        if mtf_est is not None:
+            entry_audit["mtf_estimate"] = mtf_est
+        if mtf_ctx.get("mtf_state"):
+            entry_audit["mtf_state"] = mtf_ctx["mtf_state"]
+            entry_audit["relative_state"] = mtf_ctx.get("relative_state")
+            entry_audit["continuation_state"] = mtf_ctx.get("continuation_state")
+        audit[sig.opportunity_id] = entry_audit
+
+    ranked = sorted(
+        signals,
+        key=lambda sig: (
+            -audit[sig.opportunity_id]["expected_net"],
+            -float(getattr(sig, "score", 0.0) or 0.0),
+        ),
+    )
+    return "ADAPTIVE_PAPER_PRIORITY", ranked, audit
 
 
 class VerifiedPaper:
@@ -526,7 +1046,7 @@ class VerifiedPaper:
         blocked, candidates = await self._entry_inputs(bar) if inputs is None else inputs
         for engine, structural in candidates.items():
             signals = structural
-            if len(signals) > 1 and not self.structural:
+            if len(signals) >= 1 and not self.structural:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
                 await self._candidate(engine, sig, resolve_ask, cfg, blocked)
@@ -534,6 +1054,8 @@ class VerifiedPaper:
             db.execute("UPDATE paper_account SET last_bar=? WHERE id=1", (bar,))
 
     def _decision_order(self, engine, decision, signals):
+        if not all(hasattr(sig, "opportunity_id") and hasattr(sig, "symbol") and hasattr(sig, "setup") for sig in signals):
+            return signals
         ids = [sig.opportunity_id for sig in signals]
         with _connect(self.path) as db, db:
             previous = db.execute("SELECT chosen_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?", (engine, decision)).fetchone()
@@ -541,7 +1063,16 @@ class VerifiedPaper:
                 remaining = {sig.opportunity_id: sig for sig in signals}
                 ordered = [remaining.pop(key) for key in json.loads(previous[0]) if key in remaining]
                 return ordered + list(remaining.values())
-            mode, ordered, forecasts = _paper_priority(self.learning, signals, decision)
+            try:
+                mode, ordered, forecasts = _paper_priority(
+                    self.learning,
+                    signals,
+                    decision,
+                    market_path=self.market,
+                    paper_path=self.path,
+                )
+            except TypeError:
+                mode, ordered, forecasts = _paper_priority(self.learning, signals, decision)
             db.execute(
                 "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
                 (engine, decision, time.time(), mode, json.dumps(ids), json.dumps([sig.opportunity_id for sig in ordered]), json.dumps(forecasts)),
@@ -609,10 +1140,30 @@ class VerifiedPaper:
         decision_epoch = round(float(sig.bar_close_ts))
         strategy = PAPER_SERIES.get(sig.setup) or sig.setup
         pred_id = canonical_prediction_id(str(strategy), sig.symbol, decision_epoch)
-        sealed_at, model_digest, _ = _lookup_sealed_forecast(self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch)
+        sealed_at, model_digest, sealed_model = _lookup_sealed_forecast(self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch)
         decision_outcome = "PAPER_FILLED" if fill else result
 
+        entry_ctx_json = None
+        if fill and not self.structural:
+            try:
+                sealed_mtf = sealed_model.get("mtf_context") if isinstance(sealed_model, dict) and isinstance(sealed_model.get("mtf_context"), dict) else None
+                market_mtf = {}
+                if sealed_mtf is None and self.market.is_file():
+                    with _connect(self.market, read_only=True) as mdb:
+                        market_mtf = _causal_mtf_from_db(mdb, float(decision_epoch) - 60.0)
+                ctx_dict, _ = _resolve_causal_mtf_context(sig.symbol, decision_epoch, sealed_mtf=sealed_mtf, market_mtf_map=market_mtf)
+                if ctx_dict:
+                    entry_ctx_json = json.dumps(ctx_dict, separators=(",", ":"), default=str)
+            except Exception:
+                entry_ctx_json = None
+
         with _connect(self.path) as db, db:
+            if model_digest is None and not self.structural:
+                pr_row = db.execute("SELECT forecasts_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?", (engine, decision_epoch)).fetchone()
+                if pr_row and pr_row[0]:
+                    pr_meta = (json.loads(pr_row[0]) or {}).get(sig.opportunity_id) or {}
+                    sealed_at = pr_meta.get("sealed_at", sealed_at)
+                    model_digest = pr_meta.get("model_digest", model_digest)
             db.execute(
                 "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
                 (
@@ -649,16 +1200,6 @@ class VerifiedPaper:
                 entry_fill_id = self._trade(db, engine, sig.symbol, sig.setup, "BUY", sig.opportunity_id, fill)
                 entry_order_id = f"paper-buy:{pred_id}:{entry_fill_id}"
                 chain_status = "ENTRY_FILLED"
-            entry_ctx_json = None
-            if fill and not self.structural:
-                try:
-                    from backend.services.market_role_intelligence import get_cached_role_context
-
-                    rctx = get_cached_role_context(sig.symbol)
-                    if rctx is not None:
-                        entry_ctx_json = json.dumps(rctx.to_dict(), separators=(",", ":"), default=str)
-                except Exception:
-                    entry_ctx_json = None
             db.execute(
                 """
                 INSERT OR REPLACE INTO paper_execution_chain(
@@ -859,14 +1400,25 @@ class VerifiedPaper:
 
 def status(market_path):
     path = ledger_path(market_path)
+    is_enabled = enabled()
     if not path.is_file():
-        return {"enabled": enabled(), "mode": "paper", "initialized": False}
+        return {
+            "enabled": is_enabled,
+            "mode": "paper",
+            "real_orders_disabled": is_enabled,
+            "adaptive_authority": "ACTIVE_PAPER",
+            "shadow_mode": False,
+            "tradable_assets": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"],
+            "initialized": False,
+        }
     with _connect(path, read_only=True) as db:
         account, equity = VerifiedPaper._equity(db)
         priority_exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='paper_entry_priority'").fetchone()
         chain_exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='paper_execution_chain'").fetchone()
+        role_exists = db.execute("SELECT 1 FROM sqlite_master WHERE name='market_role_trade_outcomes'").fetchone()
         counts = {}
         for engine in (DAY, SCALP):
+            eng_family = "day" if engine == DAY else "scalp"
             trades = dict(
                 db.execute(
                     """
@@ -880,11 +1432,16 @@ def status(market_path):
                 "SELECT COALESCE(SUM(quantity*(mark*(1-?)-entry_price)-remaining_entry_fee),0) FROM paper_positions WHERE engine_id=?",
                 (TAKER_FEE, engine),
             ).fetchone()[0]
+            latest_priority = db.execute("SELECT decision_at, policy FROM paper_entry_priority WHERE engine_id=? ORDER BY decision_at DESC LIMIT 1", (engine,)).fetchone() if priority_exists else None
+            learned_outcomes = db.execute("SELECT count(*) FROM market_role_trade_outcomes WHERE execution_mode='paper' AND strategy=?", (eng_family,)).fetchone()[0] if role_exists else 0
             counts[engine] = trades | {
                 "unrealized": unrealized,
                 "decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? GROUP BY result", (engine,))),
                 "btc_decisions": dict(db.execute("SELECT result,count(*) FROM paper_decisions WHERE engine_id=? AND symbol='BTCUSDT' GROUP BY result", (engine,))),
                 "priority": dict(db.execute("SELECT policy,count(*) FROM paper_entry_priority WHERE engine_id=? GROUP BY policy", (engine,))) if priority_exists else {},
+                "latest_priority_policy": latest_priority[1] if latest_priority else None,
+                "latest_priority_decision_at": latest_priority[0] if latest_priority else None,
+                "paper_role_learned_outcomes": learned_outcomes,
                 "adaptive_reorders": db.execute(
                     "SELECT count(*) FROM paper_entry_priority WHERE engine_id=? AND policy='ADAPTIVE_PAPER_PRIORITY' AND structural_json<>chosen_json",
                     (engine,),
@@ -896,8 +1453,12 @@ def status(market_path):
         from backend.services.paper_policy_comparison import comparison_status
 
         return {
-            "enabled": enabled(),
+            "enabled": is_enabled,
             "mode": "paper",
+            "real_orders_disabled": is_enabled,
+            "adaptive_authority": "ACTIVE_PAPER",
+            "shadow_mode": False,
+            "tradable_assets": ["BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"],
             "initialized": True,
             "execution": "SIMULATED_PROTECTED_IOC",
             "principal": account["principal"],
