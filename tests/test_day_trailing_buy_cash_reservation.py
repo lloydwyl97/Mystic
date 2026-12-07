@@ -165,7 +165,8 @@ def test_eth_equality_float_reject_now_accepts():
 
 
 @pytest.mark.asyncio
-async def test_eth_can_open_spends_own_reservation():
+async def test_eth_can_open_spends_own_reservation(monkeypatch):
+    monkeypatch.setattr("backend.services.portfolio_engine.MAX_OPEN_POSITIONS", 6)
     engine = PortfolioEngine(principal=float(ETH_ACCOUNT_CASH), test_mode=True)
     engine._available_balance = float(ETH_ACCOUNT_CASH)
     engine.cash_balance = float(ETH_ACCOUNT_CASH)

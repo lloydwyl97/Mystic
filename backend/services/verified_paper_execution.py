@@ -1063,10 +1063,10 @@ class VerifiedPaper:
                 signals.append(btc[engine])
             candidates[engine] = signals
         if DAY in candidates:
-            from backend.services.paper_position_management import structure_day_signals
+            from backend.services.paper_position_management import discovery_day_signals, structure_day_signals
 
             present = {getattr(sig, "opportunity_id", None) for sig in candidates[DAY]}
-            for extra in structure_day_signals(str(self.market), int(bar)):
+            for extra in (*structure_day_signals(str(self.market), int(bar)), *discovery_day_signals(str(self.market), int(bar))):
                 if extra.opportunity_id not in present:
                     candidates[DAY].append(extra)
                     present.add(extra.opportunity_id)
@@ -1497,6 +1497,32 @@ class VerifiedPaper:
                 )
             if chain is not None and chain["entry_context_json"]:
                 ctx_snap = str(chain["entry_context_json"])
+        if fully_closed and not self.structural and tot_pnl_pct is not None:
+            try:
+                from datetime import datetime, timezone
+                from pathlib import Path
+
+                from backend.services.ai_outcome_training_writer import record_outcome_training_row
+
+                market_file = Path(self.market)
+                if not market_file.is_file() or market_file.stat().st_size <= 0:
+                    raise RuntimeError("market ledger is not ready")
+                record_outcome_training_row(
+                    symbol=symbol,
+                    opened_at_utc=datetime.fromtimestamp(float(p["opened"]), timezone.utc).isoformat(),
+                    closed_at_utc=datetime.fromtimestamp(float(exit_filled), timezone.utc).isoformat(),
+                    hold_seconds=max(0.0, float(exit_filled) - float(p["opened"] or exit_filled)),
+                    entry_price=float(price),
+                    exit_price=float(px),
+                    net_profit_usd=float(net),
+                    net_profit_pct=float(tot_pnl_pct),
+                    gross_pnl_pct=float(tot_pnl_pct),
+                    close_reason=str(reason or ""),
+                    strategy_id="day" if engine == DAY else "scalp",
+                    db_path=str(self.market),
+                )
+            except Exception:
+                pass
         if fully_closed and not self.structural and managed and tot_pnl_pct is not None:
             from backend.services.paper_position_management import record_managed_outcome
 

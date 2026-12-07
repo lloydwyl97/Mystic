@@ -27,7 +27,9 @@ EXHAUSTION_MR:
     zone = [anchor, anchor + 2 * atr]
     reclaim = anchor + atr
 
-REVERSAL_BREAKOUT: UNSUPPORTED_NOT_IMPLEMENTED (constant-only; no zone).
+REVERSAL_BREAKOUT:
+    zone = [anchor, anchor + 1.5 * atr]
+    reclaim = anchor + 0.5 * atr
 
 Public API
 ----------
@@ -44,6 +46,7 @@ from backend.services.day_v2.live_signal import (
     SETUP_EXHAUSTION_MR,
     SETUP_HTF_TREND_PULLBACK,
     SETUP_RANGE_BOUNCE,
+    SETUP_REVERSAL_BREAKOUT,
     SETUP_VWAP_REVERSION,
     DayV2Signal,
 )
@@ -156,7 +159,23 @@ def evaluate_structural_zone(signal: DayV2Signal) -> StructuralZone:
         reclaim = anchor + atr
         return StructuralZone(valid=True, zone_low=zone_low, zone_high=zone_high, reclaim_level=reclaim, reason="OK")
 
-    # Unknown / unsupported setup (includes REVERSAL_BREAKOUT)
+    if setup == SETUP_REVERSAL_BREAKOUT:
+        if atr <= 0.0:
+            return StructuralZone(
+                valid=False,
+                zone_low=0.0,
+                zone_high=0.0,
+                reclaim_level=0.0,
+                reason=MISSING_STRUCTURAL_ENTRY_LEVEL,
+            )
+        return StructuralZone(
+            valid=True,
+            zone_low=anchor,
+            zone_high=anchor + 1.5 * atr,
+            reclaim_level=anchor + 0.5 * atr,
+            reason="OK",
+        )
+
     return StructuralZone(
         valid=False,
         zone_low=0.0,

@@ -203,6 +203,7 @@ def classify_setup(
         out["setup_class"] = EARLY_TREND
         out["reason"] = str(br.get("reason") or "RANGE_BREAK")
         out["range_high"] = float(br.get("range_high") or 0.0)
+        out["shadow_only"] = False
         return out
     pull_req = float(out["pullback_bps_req"])
     pulled = float(ms["dist_high_60_bps"]) >= pull_req
@@ -210,10 +211,12 @@ def classify_setup(
         # Near the local 15m low after a real 1h pullback, structure intact.
         out["setup_class"] = STRUCTURED_PULLBACK
         out["reason"] = "ATR_PULLBACK"
+        out["shadow_only"] = False
         return out
     if pulled and structure_intact(ms):
         out["setup_class"] = STRUCTURED_PULLBACK
         out["reason"] = "ATR_PULLBACK_PENDING_RECLAIM"
+        out["shadow_only"] = False
         return out
     out["reason"] = str(br.get("reason") or "NO_BREAK_OR_PULLBACK")
     return out

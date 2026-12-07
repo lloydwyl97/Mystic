@@ -367,7 +367,7 @@ def test_detector_and_market_fallback_populations_are_strictly_isolated(tmp_path
     # Flood *__MARKET fallback with 40 severe losses across all setups and symbols
     for step in range(40):
         sym = UNIVERSE[step % len(UNIVERSE)]
-        stp = f"{sorted(ENABLED_SETUPS)[step % 5]}__MARKET"
+        stp = f"{sorted(ENABLED_SETUPS)[step % len(ENABLED_SETUPS)]}__MARKET"
         record_entry_policy_v3_observation(
             db,
             symbol=sym,
@@ -478,11 +478,12 @@ def test_cluster_weights_bounded_and_duplicates_cannot_inflate_effective_sample_
         )
     conn.commit()
     conn.close()
-    assert apply_resolved_entry_policy_v3_labels(db_multi, now=T0 + 900.0) == 5
+    assert apply_resolved_entry_policy_v3_labels(db_multi, now=T0 + 900.0) == len(ENABLED_SETUPS)
     with sqlite3.connect(db_multi) as chk:
         weights = [float(r[0]) for r in chk.execute("SELECT entry_policy_v3_weight FROM policy_episodes").fetchall()]
+    share = 1.0 / len(ENABLED_SETUPS)
     assert sum(weights) <= 1.0 + 1e-12
-    assert all(w == pytest.approx(0.20) for w in weights)
+    assert all(w == pytest.approx(share) for w in weights)
     view_multi = entry_policy_value_v3(db_multi, "ETHUSDT", "VWAP_REVERSION__MARKET", "btcdown_vollo", now=T0 + 900.0)
     assert view_multi["nominal_weight"] == pytest.approx(1.0)
     assert view_multi["effective_sample_size"] == pytest.approx(1.0)

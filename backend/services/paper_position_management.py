@@ -29,7 +29,7 @@ LIFECYCLE_DAY_VERIFIED = "day_verified_managed_v1"
 LIFECYCLE_DAY_STRUCTURE = "day_structure_managed_v1"
 LIFECYCLE_SCALP = "scalp_managed_v1"
 MANAGED_LIFECYCLES = frozenset({LIFECYCLE_DAY_VERIFIED, LIFECYCLE_DAY_STRUCTURE, LIFECYCLE_SCALP})
-STRUCTURE_SETUPS = ENABLED_SETUPS
+STRUCTURE_SETUPS = ENABLED_SETUPS | frozenset({"EARLY_TREND_CONTINUATION", "STRUCTURED_PULLBACK_RECLAIM"})
 
 STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_position_state (
@@ -409,10 +409,77 @@ def continuation_terminal(
     return float(unrealized_net) + value
 
 
+def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
+    """Early-trend and structured-pullback classifications as paper entries.
+
+    The classifier's shadow flag is not an execution mode. A classified setup
+    is a candidate on the same minute clock as the other DAY families.
+    """
+    import hashlib
+    import time
+
+    from backend.config.day_setup_discovery import EARLY_TREND, EARLY_TREND_MIN_BARS, STRUCTURED_PULLBACK
+    from backend.services.day_setup_discovery import classify_setup
+
+    moment = float(now_ts if now_ts is not None else time.time())
+    out: list[VerifiedAlphaSignal] = []
+    for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
+        try:
+            bars = _interval_bars(market_path, symbol, "1m", 60, moment, max(EARLY_TREND_MIN_BARS + 20, 260))
+        except (OSError, sqlite3.Error):
+            continue
+        if len(bars) < EARLY_TREND_MIN_BARS:
+            continue
+        tuples = [(int(bar["ts_epoch"]), bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"]) for bar in bars]
+        atr = _estimate_atr_15m(tuples)
+        try:
+            found = classify_setup(tuples, symbol=symbol, ts=int(moment), atr=float(atr or 0.0), ask=float(bars[-1]["close"]))
+        except (TypeError, ValueError, KeyError):
+            continue
+        setup = str(found.get("setup_class") or "")
+        if setup not in {EARLY_TREND, STRUCTURED_PULLBACK}:
+            continue
+        price = float(found.get("price") or bars[-1]["close"])
+        width = float(found.get("atr") or atr or 0.0)
+        if price <= 0 or width <= 0:
+            continue
+        anchor = float(found.get("low_15") or 0.0) if setup == STRUCTURED_PULLBACK else float(found.get("range_high") or found.get("high_60") or 0.0)
+        if anchor <= 0:
+            anchor = price - 1.5 * width
+        objective = price + 2.0 * width
+        if objective <= price:
+            continue
+        opportunity = hashlib.sha256(f"{symbol}:{setup}:{round(anchor, 4)}".encode()).hexdigest()[:16].upper()
+        out.append(
+            VerifiedAlphaSignal(
+                engine_id="DAY_V2",
+                symbol=symbol,
+                setup=setup,
+                score=float(width / price),
+                bar_open_ts=int(minute_bar_open),
+                bar_close_ts=int(minute_bar_open) + 60,
+                close_price=price,
+                atr_15m=width,
+                detail=f"discovery={setup} reason={found.get('reason')}",
+                opportunity_id=opportunity,
+                frozen_features={
+                    "pm_lifecycle": LIFECYCLE_DAY_STRUCTURE,
+                    "pm_anchor": anchor,
+                    "pm_objective": objective,
+                    "pm_atr": width,
+                    "pm_atr_1h": width * 2.5,
+                    "pm_feature_ts": float(bars[-1]["ts_epoch"]),
+                    "pm_thesis": f"{setup}:{found.get('reason')}",
+                },
+            )
+        )
+    return out
+
+
 def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Supported 15-minute structure setups, aligned to the current paper minute.
 
-    REVERSAL_BREAKOUT is not in ENABLED_SETUPS and is not emitted.
+    REVERSAL_BREAKOUT is one of the enabled structure families.
     """
     import time
 

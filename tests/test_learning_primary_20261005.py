@@ -287,7 +287,7 @@ def test_continuation_learns_both_directions_without_a_config_change(tmp_path):
 def test_universe_slots_and_exits_are_unchanged():
     assert DAY_V2_UNIVERSE == ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
     assert (pe.DAY_MAX_OPEN_POSITIONS, pe.SCALP_MAX_OPEN_POSITIONS) == (4, 4)
-    assert frozenset({"HTF_TREND_PULLBACK", "RANGE_BOUNCE", "BREAKOUT_CONTINUATION", "VWAP_REVERSION", "EXHAUSTION_MR"}) == ENABLED_SETUPS
+    assert frozenset({"HTF_TREND_PULLBACK", "RANGE_BOUNCE", "BREAKOUT_CONTINUATION", "VWAP_REVERSION", "EXHAUSTION_MR", "REVERSAL_BREAKOUT"}) == ENABLED_SETUPS
     assert DAY_V2_CATASTROPHIC_ATR_MULTIPLIER == 3.0
     assert pytest.approx(0.015) == scalp_exits.SCALP_V2_CATASTROPHIC_PCT
     src = inspect.getsource(PortfolioEngineIntegration._fund_day_v2_candidate)
