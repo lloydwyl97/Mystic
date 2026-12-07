@@ -31,7 +31,7 @@ def test_supported_structure_setups_exclude_reversal() -> None:
     assert "RANGE_BOUNCE" in ENABLED_SETUPS
     assert "VWAP_REVERSION" in ENABLED_SETUPS
     assert "EXHAUSTION_MR" in ENABLED_SETUPS
-    assert SETUP_REVERSAL_BREAKOUT in ENABLED_SETUPS
+    assert SETUP_REVERSAL_BREAKOUT not in ENABLED_SETUPS
     assert lifecycle_for("DAY_V2", "HTF_TREND_PULLBACK") == LIFECYCLE_DAY_STRUCTURE
     assert lifecycle_for("DAY_V2", DAY_VERIFIED_LEAD_LAG_SETUP) == LIFECYCLE_DAY_VERIFIED
     assert lifecycle_for("SCALP_V2", SCALP_VERIFIED_LEAD_LAG_SETUP) == LIFECYCLE_SCALP

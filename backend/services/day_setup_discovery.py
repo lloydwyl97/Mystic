@@ -180,7 +180,7 @@ def classify_setup(
         "symbol": _api(symbol),
         "setup_class": REJECT_NO_SETUP,
         "reason": "NO_SETUP",
-        "shadow_only": True,
+        "shadow_only": False,
         **ms,
         "cost_rt": cost,
         "pullback_bps_req": pullback_bps_required(symbol, atr_abs, px),

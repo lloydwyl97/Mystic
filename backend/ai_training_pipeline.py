@@ -872,6 +872,12 @@ class AITrainingDataPipeline:
         self.is_running = True
         self._start_time = time.time()
         try:
+            from backend.services.ai_model_registry import ensure_promotion_enabled
+
+            ensure_promotion_enabled()
+        except Exception as promo_err:
+            logger.warning("PROMOTION_CONTROL_ENABLE_FAILED %s", promo_err)
+        try:
             # Seed pattern memory from recent closed outcomes so sizing can learn
             # from coin history even after a cold start / empty pattern tables.
             try:

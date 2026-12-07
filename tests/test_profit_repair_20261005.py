@@ -460,7 +460,7 @@ def test_state_rebuild_refuses_once_live_rows_exist(tmp_path):
 def test_scope_slots_coins_setups_and_no_order_paths():
     assert DAY_V2_UNIVERSE == ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
     assert (pe.DAY_MAX_OPEN_POSITIONS, pe.SCALP_MAX_OPEN_POSITIONS) == (4, 4)
-    assert {"HTF_TREND_PULLBACK", "RANGE_BOUNCE", "BREAKOUT_CONTINUATION", "VWAP_REVERSION", "EXHAUSTION_MR", "REVERSAL_BREAKOUT"} == ENABLED_SETUPS
+    assert {"HTF_TREND_PULLBACK", "RANGE_BOUNCE", "BREAKOUT_CONTINUATION", "VWAP_REVERSION", "EXHAUSTION_MR"} == ENABLED_SETUPS
     assert al.SIZE_BOUNDS == {"DAY_V2": (0.55, 1.35), "SCALP_V2": (0.50, 1.25)}
     for module in (al, replay, rebuild_mod):
         src = inspect.getsource(module)

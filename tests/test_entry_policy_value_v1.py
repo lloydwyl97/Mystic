@@ -94,7 +94,7 @@ def test_strict_and_market_keys_both_remain_eligible(tmp_path):
     quiet = al.day_decision(db, "ETHUSDT", market, "btcdown_vollo", now=T0)
     assert fired["entry_expected_policy_net"] > 0.0
     assert quiet["entry_expected_policy_net"] > 0.0
-    assert frozenset({"HTF_TREND_PULLBACK", "BREAKOUT_CONTINUATION", "RANGE_BOUNCE", "VWAP_REVERSION", "EXHAUSTION_MR", "REVERSAL_BREAKOUT"}) == ENABLED_SETUPS
+    assert frozenset({"HTF_TREND_PULLBACK", "BREAKOUT_CONTINUATION", "RANGE_BOUNCE", "VWAP_REVERSION", "EXHAUSTION_MR"}) == ENABLED_SETUPS
 
 
 def test_low_count_shrinks_and_does_not_reject(tmp_path):

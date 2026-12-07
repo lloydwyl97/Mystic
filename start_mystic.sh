@@ -410,8 +410,32 @@ ensure_running_or_start() {
     "$start_fn" || return 1
 }
 
+ensure_research_collector() {
+    local research="/home/mystic/mystic-research-1f00f81"
+    local branch="feature/paper-learning-bridge-20261204"
+    if [ ! -d "$research/.git" ]; then
+        return 0
+    fi
+    if ! git fetch origin "$branch"; then
+        echo "WARN: research collector fetch failed"
+        return 0
+    fi
+    local sha
+    sha=$(git rev-parse "origin/${branch}") || return 0
+    local dirty
+    dirty=$(git -C "$research" -c safe.directory="$research" status --porcelain || true)
+    if [ -n "$dirty" ]; then
+        echo "WARN: research checkout has local changes; not moving it"
+        return 0
+    fi
+    git -C "$research" -c safe.directory="$research" fetch "$PWD" "refs/remotes/origin/${branch}" || return 0
+    git -C "$research" -c safe.directory="$research" checkout --detach "$sha"
+    echo "Research collector at $sha"
+}
+
 run_core_stack() {
     local label="$1"
+    ensure_research_collector
     stop_conflicting_systemd_uvicorn
     stop_core_stack
     sleep 2

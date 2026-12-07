@@ -238,4 +238,4 @@ def test_scalp_stop_guard_unchanged():
 def test_day_setups_and_slots_unchanged():
     from backend.services.day_v2.live_signal import ENABLED_SETUPS
 
-    assert frozenset({"HTF_TREND_PULLBACK", "BREAKOUT_CONTINUATION", "RANGE_BOUNCE", "VWAP_REVERSION", "EXHAUSTION_MR", "REVERSAL_BREAKOUT"}) == ENABLED_SETUPS
+    assert frozenset({"HTF_TREND_PULLBACK", "BREAKOUT_CONTINUATION", "RANGE_BOUNCE", "VWAP_REVERSION", "EXHAUSTION_MR"}) == ENABLED_SETUPS

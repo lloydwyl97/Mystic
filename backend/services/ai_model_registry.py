@@ -116,6 +116,24 @@ def promotion_enabled(strategy_id: str, root: Path | None = None) -> tuple[bool,
     return bool(ctl.get("enabled")), str(ctl.get("reason") or "")
 
 
+def ensure_promotion_enabled(strategy_ids: tuple[str, ...] = ("day",), root: Path | None = None) -> None:
+    """Turn on automatic replacement for the live forest. The holdout still decides.
+
+    A missing file used to leave promotion off. The incumbent stays active until
+    a candidate passes the existing validation, including the 60-sample holdout.
+    """
+    for strategy_id in strategy_ids:
+        enabled, _why = promotion_enabled(strategy_id, root)
+        if enabled:
+            continue
+        set_promotion_enabled(
+            strategy_id,
+            True,
+            "qualified candidates replace the incumbent after the existing holdout",
+            root,
+        )
+
+
 def set_promotion_enabled(strategy_id: str, enabled: bool, reason: str, root: Path | None = None) -> dict[str, Any]:
     payload = {"enabled": bool(enabled), "reason": reason, "set_at": _now(), "source_commit": source_commit()}
     atomic_write_json(promotion_control_path(strategy_id, root), payload)

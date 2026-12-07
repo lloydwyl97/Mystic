@@ -200,17 +200,16 @@ async def test_ml_cannot_create_day_v2_intent() -> None:
 # ===========================================================================
 
 
-def test_reversal_breakout_is_an_enabled_setup() -> None:
-    assert SETUP_REVERSAL_BREAKOUT in ENABLED_SETUPS
+def test_reversal_breakout_is_not_emitted() -> None:
+    assert SETUP_REVERSAL_BREAKOUT not in ENABLED_SETUPS
     assert SETUP_REVERSAL_BREAKOUT == "REVERSAL_BREAKOUT"
 
 
-def test_reversal_breakout_structural_zone() -> None:
+def test_reversal_breakout_has_no_zone() -> None:
     sig = _make_signal(setup=SETUP_REVERSAL_BREAKOUT)
     zone = evaluate_structural_zone(sig)
-    assert zone.valid
-    assert zone.zone_low == sig.structural_anchor
-    assert zone.reclaim_level > zone.zone_low
+    assert not zone.valid
+    assert "UNSUPPORTED_SETUP" in zone.reason or "REVERSAL_BREAKOUT" in zone.reason
 
 
 # ===========================================================================

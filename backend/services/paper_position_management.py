@@ -479,7 +479,7 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
 def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Supported 15-minute structure setups, aligned to the current paper minute.
 
-    REVERSAL_BREAKOUT is one of the enabled structure families.
+    REVERSAL_BREAKOUT has no documented entry rule and is not emitted.
     """
     import time
 

@@ -32,6 +32,7 @@ SETUP_RANGE_BOUNCE = "RANGE_BOUNCE"
 SETUP_VWAP_REVERSION = "VWAP_REVERSION"
 SETUP_EXHAUSTION_MR = "EXHAUSTION_MR"
 
+# REVERSAL_BREAKOUT has no documented entry rule. The name stays. It is not emitted.
 SETUP_REVERSAL_BREAKOUT = "REVERSAL_BREAKOUT"
 
 ENABLED_SETUPS: frozenset[str] = frozenset(
@@ -41,7 +42,6 @@ ENABLED_SETUPS: frozenset[str] = frozenset(
         SETUP_RANGE_BOUNCE,
         SETUP_VWAP_REVERSION,
         SETUP_EXHAUSTION_MR,
-        SETUP_REVERSAL_BREAKOUT,
     }
 )
 
@@ -298,15 +298,6 @@ def _detect_all_setups(
         target = sma20
         if target > c0 * 1.002:
             matched.append((SETUP_EXHAUSTION_MR, anchor, target, regime, h1_bullish))
-
-    # 6. REVERSAL_BREAKOUT — the prior bar closed down, and this bar closes
-    # through that bar's high without already being a 20-bar continuation break.
-    prior_bar_high = float(b1["high"])
-    already_breakout = any(item[0] == SETUP_BREAKOUT_CONTINUATION for item in matched)
-    if not already_breakout and b1c < b2c and c0 > prior_bar_high and prior_high is not None and c0 <= prior_high * BREAKOUT_BUFFER and SETUP_REVERSAL_BREAKOUT in ENABLED_SETUPS:
-        anchor = l0
-        target = c0 + 2.0 * atr
-        matched.append((SETUP_REVERSAL_BREAKOUT, anchor, target, regime, h1_bullish))
 
     return matched
 

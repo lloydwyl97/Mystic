@@ -114,6 +114,64 @@ def scalp_v2_adverse_net_threshold_pct(symbol: str, adaptive_decision: dict | No
     return min(contract_adverse, learned_mae + float(ESTIMATED_ROUNDTRIP_COST))
 
 
+def _scalp_switch_exit(
+    *,
+    entry_price: float,
+    highest_price: float,
+    lowest_price: float,
+    current_price: float,
+    net_pnl_pct: float,
+    hold_minutes: float,
+    symbol: str,
+    position: Any,
+) -> dict[str, Any] | None:
+    """One giveback or stall sell when that existing switch is on. Otherwise nothing.
+
+    The caller returns this dict and does not evaluate another exit in the same pass.
+    """
+    if scalp_v2_giveback_exit_enabled():
+        try:
+            from backend.services.day_controlled_exits import evaluate_giveback_exit
+
+            gb = evaluate_giveback_exit(
+                entry_price=entry_price,
+                highest_price=highest_price,
+                net_pnl_pct=net_pnl_pct,
+                hold_minutes=hold_minutes,
+                position=position,
+            )
+            if gb and str(gb.get("action") or "") == "sell":
+                reason = str(gb.get("reason") or SCALP_V2_EXIT_GIVEBACK)
+                if "GIVEBACK" in reason.upper():
+                    reason = SCALP_V2_EXIT_GIVEBACK
+                logger.info("SCALP_V2_GIVEBACK symbol=%s net_pnl=%.4f%%", symbol, net_pnl_pct * 100)
+                return {"action": "sell", "reason": reason, "detail": str(gb.get("detail", ""))}
+        except Exception:
+            logger.debug("SCALP_V2_GIVEBACK_EVAL_ERROR symbol=%s", symbol, exc_info=True)
+    if scalp_v2_stall_exit_enabled():
+        try:
+            from backend.services.day_controlled_exits import evaluate_stall_exit
+
+            stall = evaluate_stall_exit(
+                entry_price=entry_price,
+                highest_price=highest_price,
+                net_pnl_pct=net_pnl_pct,
+                hold_minutes=hold_minutes,
+                max_hold_min=int(SCALP_V2_TIME_STOP_MIN),
+                current_price=current_price,
+                lowest_price=lowest_price,
+            )
+            if stall and str(stall.get("action") or "") == "sell":
+                reason = str(stall.get("reason") or SCALP_V2_EXIT_STALL)
+                if "STALL" in reason.upper():
+                    reason = SCALP_V2_EXIT_STALL
+                logger.info("SCALP_V2_STALL symbol=%s net_pnl=%.4f%%", symbol, net_pnl_pct * 100)
+                return {"action": "sell", "reason": reason, "detail": str(stall.get("detail", ""))}
+        except Exception:
+            logger.debug("SCALP_V2_STALL_EVAL_ERROR symbol=%s", symbol, exc_info=True)
+    return None
+
+
 def scalp_v2_recorded_exit_reason(exit_trigger: str) -> str:
     """Reporting label for a known SCALP V2 exit trigger, else '' (caller keeps its existing label)."""
     return _SCALP_V2_RECORDED_EXIT_REASONS.get(str(exit_trigger or "").strip().upper(), "")
@@ -206,6 +264,18 @@ def evaluate_scalp_v2_exit(
                     "reason": "SCALP_V2_LEARNED_CONTINUATION",
                     "detail": f"net_pnl={net_pnl_pct:.6f} terminal={float(expected_terminal_net):.6f}",
                 }
+            switched = _scalp_switch_exit(
+                entry_price=entry_price,
+                highest_price=highest_price,
+                lowest_price=lowest_price,
+                current_price=current_price,
+                net_pnl_pct=net_pnl_pct,
+                hold_minutes=hold_minutes,
+                symbol=sym,
+                position=position,
+            )
+            if switched is not None:
+                return switched
             if hold_minutes >= SCALP_VERIFIED_MAX_HOLD_MIN:
                 logger.info(
                     "SCALP_V2_VERIFIED_HORIZON_EXIT symbol=%s setup=%s hold=%.1fmin net_pnl=%.4f%%",
@@ -255,70 +325,18 @@ def evaluate_scalp_v2_exit(
                 "detail": f"net_pnl={net_pnl_pct:.6f} terminal={float(expected_terminal_net):.6f}",
             }
 
-        # ──────────────────────────────────────────────────────────────────
-        # Role 4: Giveback — reuse DAY function with SCALP engine_id context
-        # ──────────────────────────────────────────────────────────────────
-        if scalp_v2_giveback_exit_enabled():
-            try:
-                from backend.services.day_controlled_exits import evaluate_giveback_exit
-
-                gb = evaluate_giveback_exit(
-                    entry_price=entry_price,
-                    highest_price=highest_price,
-                    net_pnl_pct=net_pnl_pct,
-                    hold_minutes=hold_minutes,
-                    position=position,
-                )
-                if gb and str(gb.get("action") or "") == "sell":
-                    # Relabel so scorecards attribute to SCALP, not legacy DAY.
-                    reason = str(gb.get("reason") or SCALP_V2_EXIT_GIVEBACK)
-                    if "GIVEBACK" in reason.upper():
-                        reason = SCALP_V2_EXIT_GIVEBACK
-                    logger.info(
-                        "SCALP_V2_GIVEBACK symbol=%s net_pnl=%.4f%%",
-                        sym,
-                        net_pnl_pct * 100,
-                    )
-                    return {
-                        "action": "sell",
-                        "reason": reason,
-                        "detail": str(gb.get("detail", "")),
-                    }
-            except Exception:
-                logger.debug("SCALP_V2_GIVEBACK_EVAL_ERROR symbol=%s", sym, exc_info=True)
-
-        # ──────────────────────────────────────────────────────────────────
-        # Role 5: Stall — flat/dead hold with confirmed adverse drift
-        # ──────────────────────────────────────────────────────────────────
-        if scalp_v2_stall_exit_enabled():
-            try:
-                from backend.services.day_controlled_exits import evaluate_stall_exit
-
-                stall = evaluate_stall_exit(
-                    entry_price=entry_price,
-                    highest_price=highest_price,
-                    net_pnl_pct=net_pnl_pct,
-                    hold_minutes=hold_minutes,
-                    max_hold_min=int(SCALP_V2_TIME_STOP_MIN),
-                    current_price=current_price,
-                    lowest_price=lowest_price,
-                )
-                if stall and str(stall.get("action") or "") == "sell":
-                    reason = str(stall.get("reason") or SCALP_V2_EXIT_STALL)
-                    if "STALL" in reason.upper():
-                        reason = SCALP_V2_EXIT_STALL
-                    logger.info(
-                        "SCALP_V2_STALL symbol=%s net_pnl=%.4f%%",
-                        sym,
-                        net_pnl_pct * 100,
-                    )
-                    return {
-                        "action": "sell",
-                        "reason": reason,
-                        "detail": str(stall.get("detail", "")),
-                    }
-            except Exception:
-                logger.debug("SCALP_V2_STALL_EVAL_ERROR symbol=%s", sym, exc_info=True)
+        switched = _scalp_switch_exit(
+            entry_price=entry_price,
+            highest_price=highest_price,
+            lowest_price=lowest_price,
+            current_price=current_price,
+            net_pnl_pct=net_pnl_pct,
+            hold_minutes=hold_minutes,
+            symbol=sym,
+            position=position,
+        )
+        if switched is not None:
+            return switched
 
         return {"action": "hold", "reason": "SCALP_V2_HOLD"}
 

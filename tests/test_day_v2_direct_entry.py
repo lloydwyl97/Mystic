@@ -39,7 +39,6 @@ from backend.services.day_v2.live_signal import (
     SETUP_EXHAUSTION_MR,
     SETUP_HTF_TREND_PULLBACK,
     SETUP_RANGE_BOUNCE,
-    SETUP_REVERSAL_BREAKOUT,
     SETUP_VWAP_REVERSION,
     DayV2Signal,
     _opportunity_id,
@@ -234,7 +233,6 @@ class TestSetupDefinitionsUnchanged:
                     SETUP_RANGE_BOUNCE,
                     SETUP_VWAP_REVERSION,
                     SETUP_EXHAUSTION_MR,
-                    SETUP_REVERSAL_BREAKOUT,
                 }
             )
             == ENABLED_SETUPS
