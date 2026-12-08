@@ -379,10 +379,13 @@ def continuation_terminal(
         )
         engine = str(engine_id or "").upper()
         if engine == "SCALP_V2":
-            from backend.services.scalp_v2 import continuation_value
+            from backend.services.scalp_v2 import continuation_value, verified_continuation
 
-            read = continuation_value.value(market_path, symbol, setup, "", features, {})
-            advantage = None if read is None else read.get("advantage")
+            if verified_continuation.covers(setup):
+                advantage = verified_continuation.advantage(market_path, symbol, setup, features)
+            else:
+                read = continuation_value.value(market_path, symbol, setup, "", features, {})
+                advantage = None if read is None else read.get("advantage")
         else:
             from backend.services.continuation_surface import installed_aggregator, surface_advantage
 

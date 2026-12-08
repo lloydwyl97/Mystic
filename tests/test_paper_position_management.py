@@ -260,7 +260,7 @@ def test_scalp_terminal_uses_the_value_model(tmp_path, monkeypatch) -> None:
         str(market),
         engine_id="SCALP_V2",
         symbol="ETHUSDT",
-        setup=SCALP_VERIFIED_LEAD_LAG_SETUP,
+        setup="BREAKOUT_MOMENTUM",
         entry=100.0,
         mark=101.0,
         unrealized_net=0.01,
@@ -271,6 +271,22 @@ def test_scalp_terminal_uses_the_value_model(tmp_path, monkeypatch) -> None:
         now=1_800_000_000.0,
     )
     assert value is not None and value < 0.01
+    # Lead-lag is not a BREAKOUT_MOMENTUM state. With no labels of its own, it holds.
+    missing = continuation_terminal(
+        str(market),
+        engine_id="SCALP_V2",
+        symbol="ETHUSDT",
+        setup=SCALP_VERIFIED_LEAD_LAG_SETUP,
+        entry=100.0,
+        mark=101.0,
+        unrealized_net=0.01,
+        mfe=0.02,
+        mae=0.0,
+        high_water=102.0,
+        age_sec=90.0,
+        now=1_800_000_000.0,
+    )
+    assert missing is None
 
 
 def _paper_book(path, *, exit_reason: str, exit_price: float, exit_pnl: float) -> None:

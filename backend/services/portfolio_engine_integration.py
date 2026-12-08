@@ -215,6 +215,9 @@ def resolve_learning_labels(db_path: str) -> None:
 
             fold_due(db_path, start_build=False)
             fold_verified_paper(db_path)
+            from backend.services.scalp_v2.verified_continuation import fold as fold_verified_continuation
+
+            fold_verified_continuation(db_path)
         except Exception:
             logger.warning("SCALP_VALUE_FOLD_FAILED", exc_info=True)
         try:

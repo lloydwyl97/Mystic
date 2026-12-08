@@ -808,6 +808,9 @@ def fold_verified_paper(db_path: str, *, now: float | None = None) -> int:
     pending: list[Label] = []
     keys: list[tuple] = []
     for state in states:
+        setup = str(state["setup"] or "").strip().upper()
+        if setup in {"BTC_LEAD_LAG_SCALP", "CAPITULATION_FLUSH_REBOUND", "PAPER_BTC_60M_CAPITULATION"}:
+            continue
         opportunity = str(state["opportunity"])
         buy = buys.get(opportunity)
         decisions = grouped.get(opportunity) or []
