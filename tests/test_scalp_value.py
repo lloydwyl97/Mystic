@@ -492,3 +492,15 @@ def test_continuation_learning_defect_repairs_20261104(tmp_path):
     # No future-label leakage: candidate_labels strictly excludes horizons ending after hi
     leaked = cv.candidate_labels(cand, bars, T0, T0 + 100.0)
     assert leaked == []
+
+
+def test_verified_paper_scalp_is_not_scored_by_another_setup_model(monkeypatch) -> None:
+    def negative(self, x, entry_only=False):
+        return {120: -0.000104, 300: -0.000251}
+
+    monkeypatch.setattr(cv.ValueModel, "horizon_values", negative)
+    model = cv.ValueModel()
+    state = {"net": -0.0005, "mfe": 0.0, "mae": 0.0005, "giveback": 0.0, "age_min": 0.05}
+    assert cv.value("unused", "XRPUSDT", "BTC_LEAD_LAG_SCALP", "", state, {}, model=model) is None
+    covered = cv.value("unused", "XRPUSDT", "BREAKOUT_MOMENTUM", "", state, {}, model=model)
+    assert covered is not None and covered["advantage"] < 0

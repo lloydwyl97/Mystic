@@ -33,6 +33,7 @@ async def test_market_inputs_share_only_overlapping_requests():
 async def test_forward_comparison_preserves_state_and_only_resolves_quantity_matched_batches(tmp_path, monkeypatch):
     monkeypatch.setattr(paper, "enabled", lambda: True)
     monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    monkeypatch.setattr(paper, "VERIFIED_MAX_CONCURRENT_PER_ENGINE", 2)
     market = tmp_path / "market.db"
     market.touch()
     bar = int(time.time()) // 60 * 60 - 60
@@ -140,6 +141,7 @@ def test_resolved_net_reconciles_completed_sub_step_dust_lot_and_blocks_active_p
 async def test_15m_bucket_repeat_signals_never_multicount_episodes_or_gaps(tmp_path, monkeypatch):
     monkeypatch.setattr(paper, "enabled", lambda: True)
     monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    monkeypatch.setattr(paper, "VERIFIED_MAX_CONCURRENT_PER_ENGINE", 2)
     market = tmp_path / "market.db"
     market.touch()
     bar = 1796559000

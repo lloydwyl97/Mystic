@@ -630,6 +630,11 @@ def value(db_path: str, symbol: str, setup: str, regime: str, state: dict, entry
     use = model if model is not None else load_model(db_path)
     if use is None:
         return None
+    setup_name = str(setup or "").strip().upper()
+    if setup_name not in SETUPS:
+        # This model was fit on a different setup list. A negative intercept
+        # on that list is not a forecast for a verified paper setup.
+        return None
     ent = entry if isinstance(entry, dict) else {}
     age = max(0.0, _finite((state or {}).get("age_min")))
     per = use.horizon_values(vector(state, ent, symbol, setup, regime), entry_only=(age <= 0.0))

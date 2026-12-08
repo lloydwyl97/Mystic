@@ -1183,10 +1183,10 @@ def test_funding_delay_guard_and_paper_mode_isolation_and_candle_boundary_mfe(tm
     srow = lconn.execute("SELECT * FROM research_predictions WHERE strategy='SCALP_LAG'").fetchone()
     lconn.close()
     feats = json.loads(srow["features_json"])
-    # Assumed 0.25 vs actual sleeve remaining ($491.945 - $300.00 = $191.945 -> 19.5088% of $983.89 equity)
+    # Slot share is sleeve target / 4. Remaining sleeve cash is larger, so the order is the slot share.
     assert feats["assumed_slot_alloc_frac"] == pytest.approx(0.25)
-    assert feats["actual_decision_notional_usd"] == pytest.approx(191.945, abs=1e-3)
-    assert feats["actual_decision_alloc_frac"] == pytest.approx(191.945 / 983.89, abs=1e-5)
+    assert feats["actual_decision_notional_usd"] == pytest.approx(63.981667, abs=1e-3)
+    assert feats["actual_decision_alloc_frac"] == pytest.approx(63.981667 / 983.89, abs=1e-5)
     assert feats["actual_pred_account_return_per_eq_min"] == pytest.approx(feats["actual_decision_alloc_frac"] * srow["predicted_net"] / 30.0)
     # Paper decoy ignored; actual live trade matched; entry/exit candle wicks excluded; coarse 1m OHLCV does not fabricate exact MFE minute!
     assert srow["resolved_trade_id"] == "live_eth_200_sell"

@@ -67,10 +67,11 @@ ALT_UNIVERSE: tuple[str, ...] = ("ETHUSDT", "SOLUSDT", "XRPUSDT")
 MIN_BTC_ACTIVE_BARS_30M = 5
 MAX_BAR_CLOSE_STALE_SEC = 180.0
 VERIFIED_SIGNAL_COOLDOWN_SEC = 1800.0
-# Verified paper executes at most two positions per engine. The portfolio
-# engine's older SCALP_MAX_OPEN_POSITIONS of 4 is not this book's cap.
-# Raising this number would increase paper capital at risk.
-VERIFIED_MAX_CONCURRENT_PER_ENGINE = 2
+# Paper uses the same per-engine slot count as the portfolio engine
+# (DAY_MAX_OPEN_POSITIONS and SCALP_MAX_OPEN_POSITIONS). A separate value of 2
+# was introduced on 2026-11-26 by the verified-alpha commit and blocked entries
+# while cash was still available.
+VERIFIED_MAX_CONCURRENT_PER_ENGINE = 4
 
 
 @dataclass(frozen=True)
