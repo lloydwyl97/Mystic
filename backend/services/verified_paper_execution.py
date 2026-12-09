@@ -710,15 +710,15 @@ def _inline_causal_paper_models(
     return computed
 
 
-def _continuation_rank_adjustment(market_path, sig, decision: float) -> float:
+def _continuation_rank_adjustment(market_path, sig, decision: float) -> float | None:
     """Entry-state continuation advantage from the same reader the exit uses.
 
-    Recorded beside the rank. Not added to it. The adaptive posterior is already
-    the trade's net return after fees, so adding this price-change forecast
-    would count the same expected move a second time.
+    ``None`` means this setup has no forecast. A number is the expected price
+    change. The rank uses only the part of that change that is worse than the
+    posterior already assumes, so the two forecasts are not added together.
     """
     if market_path is None or not Path(market_path).is_file() or Path(market_path).stat().st_size <= 0:
-        return 0.0
+        return None
     try:
         from backend.config.trading_economics import TAKER_FEE
         from backend.services.paper_position_management import continuation_terminal
@@ -742,14 +742,14 @@ def _continuation_rank_adjustment(market_path, sig, decision: float) -> float:
             now=float(decision),
         )
     except Exception:
-        return 0.0
+        return None
     if terminal is None:
-        return 0.0
+        return None
     try:
         advantage = float(terminal) + cost
     except (TypeError, ValueError):
-        return 0.0
-    return advantage if math.isfinite(advantage) else 0.0
+        return None
+    return advantage if math.isfinite(advantage) else None
 
 
 def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None):
@@ -864,7 +864,12 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         )
         role_learned_adj, role_samples = get_active_paper_role_adjustment(role_dbs, sig.symbol, eng_family, mtf_ctx) if role_dbs else (0.0, 0)
         continuation_adv = _continuation_rank_adjustment(market_path, sig, float(decision))
-        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj)
+        # Only a continuation that is worse than the posterior moves the rank.
+        # Adding the whole advantage would count the expected return twice.
+        continuation_pull = 0.0
+        if continuation_adv is not None:
+            continuation_pull = min(0.0, float(continuation_adv) - float(posterior_est))
+        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + continuation_pull
 
         entry_audit = {
             "prediction_id": pred_id,
@@ -874,6 +879,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             "role_learned_adjustment": role_learned_adj,
             "role_learned_samples": role_samples,
             "continuation_advantage": continuation_adv,
+            "continuation_rank_pull": continuation_pull,
             "predictive_sd": uncertainty,
             "n": n,
             "sealed_at": sealed_at,

@@ -160,12 +160,13 @@ def test_continuation_is_recorded_without_being_added_to_the_posterior(tmp_path,
 
     monkeypatch.setattr(paper, "_continuation_rank_adjustment", adjustment)
     _policy, order, audit = paper._paper_priority(learning, [eth, sol, btc], decision)
-    # Posterior order stands. Continuation is the exit model's price change and is not added again.
-    assert [sig.opportunity_id for sig in order] == ["sol", "eth", "btc"]
+    # A worse continuation lowers SOL. ETH's positive continuation is not added to its posterior.
+    assert [sig.opportunity_id for sig in order] == ["eth", "sol", "btc"]
     assert set(audit) == {"eth", "sol", "btc"}
     assert audit["eth"]["continuation_advantage"] == 0.05
+    assert audit["eth"]["continuation_rank_pull"] == 0.0
     assert audit["eth"]["expected_net"] < 0
-    assert audit["sol"]["continuation_advantage"] < 0
+    assert audit["sol"]["continuation_rank_pull"] < 0
 
 
 @pytest.mark.asyncio
