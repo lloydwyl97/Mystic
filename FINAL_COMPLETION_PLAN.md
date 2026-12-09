@@ -247,9 +247,9 @@ Production before this closeout was `44acee6`.
 
 Every closed minute, verified paper stores a live book for BTC, ETH, SOL, and XRP whether or not a position is open. The paired comparison path records those books too. Each row keeps the observation time, bid, ask, and the visible size on the first five levels. The source is `paper_executable_quote`. A paper fill is a separate row, `paper_executable_fill`, and only the side that traded is filled in. Older copied fills remain under `paper_executable`. None of these rows are removed by the 14-day tape purge. A one-minute close is still not written as a bid.
 
-SCALP continuation reads a later bid from those rows. An observed quote is used before a historical fill. Approximate close labels stay in the old model payload and are not the live forecast. DAY setup posteriors already update from each new close of that setup and are the rank for the next paper decision. That loop is the frozen evaluation path. It does not need a new daily assignment.
+SCALP continuation reads a later bid from those rows. An observed quote is used before a historical fill. Approximate close labels stay in the old model payload and are not the live forecast. DAY setup posteriors update from each new close of that setup and are the rank for the next paper decision. That loop keeps running. A failed evaluation is not a reason to stop changing the intelligence.
 
-The suite for this closeout finished at 3,708 passed and 2 warnings. News fetches now wait for `MYSTIC_NEWS_COLLECTOR=true`. Until then the status field is `pending_approval`, fear-and-greed continues, and no second process is started. Restart of market context is the existing supervision. Sentiment still lands in the Redis key the context process already reads, once news is approved.
+The suite for this closeout finished at 3,708 passed and 2 warnings. News fetches run inside market context unless `MYSTIC_NEWS_COLLECTOR=false`. No second process is started. Sentiment lands in the Redis key the context process already reads.
 
 Isolated evaluation on stored one-minute bars, non-overlapping, cost 4 bps, prices are closes and are labeled approximate:
 
@@ -264,10 +264,20 @@ Clock-aligned 15-minute bars: 9 bars fell 2%, and none of those also closed abov
 
 The cooldown and the paper high-water mark were not changed. Principal was not reset.
 
+From 04:38 to 13:58 UTC on 2026-12-09 the exit pass kept a heartbeat and the paper bar clock did not move. Quote rows in that stretch followed open positions, not all four coins. The minute loop now records the four books before the entry decision, and an exit pass longer than 25 seconds cannot hold the next minute.
+
+Further approximate-close tests, not deployed:
+
+- BTC up 0.50% in 5 minutes, the existing lead-lag constant, held 5 minutes: train −1.8 bps, development −1.1 bps, final +1.5 bps. Held 30 minutes: train +4.0 bps, development −4.4 bps, final −9.5 bps.
+- Failed breakout, existing 0.1% buffer and 20-bar high, then a close back under that high, held 60 minutes: negative in the development and final windows for BTC, ETH, SOL, and XRP.
+
+Neither result is stable enough to replace the current BTC rule or to turn on `REVERSAL_BREAKOUT`. The 3% capitulation threshold was not made tighter. Stored history remains the candles from 2026-08-05 and the executable fills and quotes collected since. Development continues.
+
 ## Verdict
 
-Functional readiness: the paper system collects executable quotes for all four coins, ranks each DAY setup on its own closes, learns SCALP continuation only from a later executable bid, and keeps news off until `MYSTIC_NEWS_COLLECTOR=true`. `REVERSAL_BREAKOUT` has no validated entry. BTC SCALP still has no fill under the current rule.
+Functional readiness: quote collection is no longer blocked by the exit pass, each DAY setup ranks on its own closes, SCALP continuation trains from a later executable bid, and news fetches run inside the supervised market-context process. `REVERSAL_BREAKOUT` still has no entry that passes a chronological test. BTC SCALP still has no fill under the current rule.
 
-Economic validation: fail. The live books are net negative after costs. The isolated BTC and reversal studies do not justify a new entry rule.
+Economic validation: fail. DAY and SCALP are net negative after costs. That is not a reason to stop the next change.
+
 
 

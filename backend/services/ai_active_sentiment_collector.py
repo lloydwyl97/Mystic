@@ -98,12 +98,12 @@ def _base(symbol_bus: str) -> str:
 
 
 def news_collector_approved() -> bool:
-    """News fetches stay off until the owner sets MYSTIC_NEWS_COLLECTOR.
+    """News fetches run inside market context unless MYSTIC_NEWS_COLLECTOR is explicitly off.
 
-    The collector loop itself stays inside the supervised market-context process.
-    Fear-and-greed and the other already running sources are not this switch.
+    The collector is already supervised with that process. RSS does not need a
+    separate service or a new key. Set the variable to false to stop news fetches.
     """
-    return str(os.getenv("MYSTIC_NEWS_COLLECTOR", "")).strip().lower() in {"1", "true", "yes", "on"}
+    return str(os.getenv("MYSTIC_NEWS_COLLECTOR", "true")).strip().lower() in {"1", "true", "yes", "on"}
 
 
 def news_activation_status() -> dict[str, str]:

@@ -2446,11 +2446,14 @@ class PortfolioEngineIntegration:
                 db_path = getattr(engine, "db_path", None) if engine is not None else None
                 if db_path:
                     paper = self._verified_paper_account()
-                    if paper is not None:
-                        from backend.services.scalp_v2.exit_evaluator import SCALP_V2_EXIT_MONITOR_INTERVAL_SEC
-
-                        await paper.exits({"DAY_V2": self._exit_monitor_interval, "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC)})
                     cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
+                    quote_minute = int(time.time() // 60)
+                    if paper is not None and quote_minute != int(getattr(self, "_last_executable_quote_minute", -1)):
+                        try:
+                            await asyncio.wait_for(paper._record_universe_quotes(), timeout=20)
+                        except asyncio.TimeoutError:
+                            logger.warning("EXECUTABLE_QUOTE_TIMEOUT")
+                        self._last_executable_quote_minute = quote_minute
                     last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
                     if cur_bar is not None and cur_bar > last_done:
                         lag_s = time.time() - (float(cur_bar) + 60.0)
@@ -2462,6 +2465,16 @@ class PortfolioEngineIntegration:
                                 lag_s,
                                 time.time() - (float(cur_bar) + 60.0),
                             )
+                    if paper is not None:
+                        from backend.services.scalp_v2.exit_evaluator import SCALP_V2_EXIT_MONITOR_INTERVAL_SEC
+
+                        try:
+                            await asyncio.wait_for(
+                                paper.exits({"DAY_V2": self._exit_monitor_interval, "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC)}),
+                                timeout=25,
+                            )
+                        except asyncio.TimeoutError:
+                            logger.warning("VERIFIED_EXIT_PASS_TIMEOUT")
             except asyncio.CancelledError:
                 break
             except Exception:

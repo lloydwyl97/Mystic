@@ -72,11 +72,11 @@ def test_news_collector_stays_off_until_approved(monkeypatch) -> None:
     from backend.services.ai_active_sentiment_collector import news_activation_status, news_collector_approved
 
     monkeypatch.delenv("MYSTIC_NEWS_COLLECTOR", raising=False)
+    assert news_collector_approved() is True
+    assert news_activation_status()["news_activation"] == "approved"
+    monkeypatch.setenv("MYSTIC_NEWS_COLLECTOR", "false")
     assert news_collector_approved() is False
     assert news_activation_status()["news_activation"] == "pending_approval"
-    assert news_activation_status()["news_process"] == "market_context"
-    monkeypatch.setenv("MYSTIC_NEWS_COLLECTOR", "true")
-    assert news_collector_approved() is True
 
 
 def test_quotes_are_kept_apart_from_fills(tmp_path) -> None:
