@@ -136,7 +136,7 @@ def test_paper_priority_uses_causal_scores_without_structural_fallback_and_survi
     assert snap["engines"][paper.DAY]["adaptive_reorders"] == 1
 
 
-def test_continuation_reorders_without_dropping_a_candidate(tmp_path, monkeypatch):
+def test_continuation_is_recorded_without_being_added_to_the_posterior(tmp_path, monkeypatch):
     learning = tmp_path / "learning.db"
     decision = 1796000100
 
@@ -160,9 +160,11 @@ def test_continuation_reorders_without_dropping_a_candidate(tmp_path, monkeypatc
 
     monkeypatch.setattr(paper, "_continuation_rank_adjustment", adjustment)
     _policy, order, audit = paper._paper_priority(learning, [eth, sol, btc], decision)
-    assert [sig.opportunity_id for sig in order] == ["eth", "sol", "btc"]
+    # Posterior order stands. Continuation is the exit model's price change and is not added again.
+    assert [sig.opportunity_id for sig in order] == ["sol", "eth", "btc"]
     assert set(audit) == {"eth", "sol", "btc"}
     assert audit["eth"]["continuation_advantage"] == 0.05
+    assert audit["eth"]["expected_net"] < 0
     assert audit["sol"]["continuation_advantage"] < 0
 
 
