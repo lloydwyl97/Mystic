@@ -1079,7 +1079,11 @@ class VerifiedPaper:
         submitted = time.time()
         await asyncio.sleep(self.latency[side])
         book = await self._shared_book(symbol, priority="entry" if buy else "exit")
-        if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
+        if not book or not book.bids or not book.asks:
+            return None, "NO_FRESH_ARRIVAL_BOOK"
+        observed_at = time.time()
+        freshness = assess_book_freshness(symbol, book, now=observed_at)
+        if freshness["freshness_result"] != FRESHNESS_FRESH:
             return None, "NO_FRESH_ARRIVAL_BOOK"
         identity = book.last_update_id
         if identity is None:
@@ -1095,33 +1099,28 @@ class VerifiedPaper:
         for px, size in allocated:
             used[px] = used.get(px, 0.0) + size
         self.used[key] = identity, used
-        try:
-            from backend.services.decision_book_tape import record_paper_executable
+        # Arrival books are observations, not committed fills. Never write a
+        # comparison-arm fill or a fill before the primary ledger commits.
+        # The confirmed-fill backfill reads only the primary paper ledger.
+        if not self.structural:
+            try:
+                from backend.services.decision_book_tape import record_paper_executable
 
-            record_paper_executable(
-                str(self.market),
-                symbol=symbol,
-                ts=time.time(),
-                bid=float(book.bids[0][0]),
-                ask=float(book.asks[0][0]),
-                role="quote",
-                engine="",
-                source="paper_executable_quote",
-                bid_qty=_book_liquidity(book.bids),
-                ask_qty=_book_liquidity(book.asks),
-            )
-            record_paper_executable(
-                str(self.market),
-                symbol=symbol,
-                ts=time.time(),
-                bid=None if buy else float(price),
-                ask=float(price) if buy else None,
-                role="fill_buy" if buy else "fill_sell",
-                engine="",
-                source="paper_executable_fill",
-            )
-        except Exception:
-            logger.debug("EXECUTABLE_FILL_RECORD_FAILED", exc_info=True)
+                record_paper_executable(
+                    str(self.market),
+                    symbol=symbol,
+                    ts=observed_at,
+                    bid=float(book.bids[0][0]),
+                    ask=float(book.asks[0][0]),
+                    role="quote",
+                    source="paper_executable_quote",
+                    bid_qty=_book_liquidity(book.bids),
+                    ask_qty=_book_liquidity(book.asks),
+                    book_age_sec=(float(freshness["book_age_ms"]) / 1000.0
+                                  if freshness.get("book_age_ms") is not None else None),
+                )
+            except Exception:
+                logger.debug("EXECUTABLE_ARRIVAL_RECORD_FAILED", exc_info=True)
         return (qty, price, qty * price * TAKER_FEE, submitted, time.time()), ""
 
     @staticmethod
@@ -1599,6 +1598,9 @@ class VerifiedPaper:
         is_dust_rem = False
         fully_closed = False
         tot_pnl_pct = None
+        tot_pnl_usd = None
+        tot_gross_pct = None
+        avg_exit_price = None
         ctx_snap = None
         with _connect(self.path) as db, db:
             sell_fill_id = self._trade(db, engine, symbol, setup, "SELL", p["opportunity"], fill, reason=reason, pnl=net)
@@ -1627,8 +1629,12 @@ class VerifiedPaper:
                 if len(legs) >= 2 and legs[0]["side"] == "BUY" and legs[0]["quantity"] > 0:
                     s_qty = sum(float(x["quantity"]) for x in legs[1:] if x["side"] == "SELL")
                     b_basis = (float(legs[0]["quantity"]) * float(legs[0]["price"]) + float(legs[0]["fee"])) * (s_qty / float(legs[0]["quantity"]))
-                    if b_basis > 0:
-                        tot_pnl_pct = sum(float(x["pnl"] or 0.0) for x in legs[1:] if x["side"] == "SELL") / b_basis
+                    if b_basis > 0 and s_qty > 0:
+                        sell_value = sum(float(x["quantity"]) * float(x["price"]) for x in legs[1:] if x["side"] == "SELL")
+                        tot_pnl_usd = sum(float(x["pnl"] or 0.0) for x in legs[1:] if x["side"] == "SELL")
+                        avg_exit_price = sell_value / s_qty
+                        tot_pnl_pct = tot_pnl_usd / b_basis
+                        tot_gross_pct = avg_exit_price / float(legs[0]["price"]) - 1.0
             if chain is not None:
                 pred_id = str(chain["prediction_id"])
                 exit_orders = json.loads(chain["exit_order_ids_json"] or "[]")
@@ -1672,12 +1678,13 @@ class VerifiedPaper:
                     closed_at_utc=datetime.fromtimestamp(float(exit_filled), timezone.utc).isoformat(),
                     hold_seconds=max(0.0, float(exit_filled) - float(p["opened"] or exit_filled)),
                     entry_price=float(price),
-                    exit_price=float(px),
-                    net_profit_usd=float(net),
+                    exit_price=float(avg_exit_price),
+                    net_profit_usd=float(tot_pnl_usd),
                     net_profit_pct=float(tot_pnl_pct),
-                    gross_pnl_pct=float(tot_pnl_pct),
+                    gross_pnl_pct=float(tot_gross_pct),
                     close_reason=str(reason or ""),
                     strategy_id="day" if engine == DAY else "scalp",
+                    explainability={"setup_type": setup, "entry_thesis": setup},
                     db_path=str(self.market),
                 )
             except Exception:

@@ -119,3 +119,18 @@ def test_vectors_record_the_setup() -> None:
     assert list(lead) != list(cap)
     assert lead[vc.FEATURES.index("setup_BTC_LEAD_LAG_SCALP")] == 1.0
     assert cap[vc.FEATURES.index("setup_CAPITULATION_FLUSH_REBOUND")] == 1.0
+
+def test_anonymous_historical_fill_is_not_executable_learning_evidence(tmp_path):
+    from backend.services.decision_book_tape import executable_bid_between, record_paper_executable
+
+    market = str(tmp_path / "market.db")
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE sentinel (id INTEGER)")
+    stamp = 1_800_000_000.0
+    assert record_paper_executable(market, symbol="BTCUSDT", ts=stamp,
+                                   bid=80.0, role="fill_sell", source="paper_executable_fill")
+    assert executable_bid_between(market, "BTCUSDT", stamp, stamp + 10) is None
+    assert record_paper_executable(market, symbol="BTCUSDT", ts=stamp + 1,
+                                   bid=100.0, role="fill_SELL", opportunity="primary-lot",
+                                   engine="SCALP_V2", source="paper_executable_fill")
+    assert executable_bid_between(market, "BTCUSDT", stamp, stamp + 10) == 100.0

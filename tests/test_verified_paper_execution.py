@@ -277,7 +277,7 @@ async def test_protected_ioc_uses_arrival_book_and_does_not_reuse_depth(tmp_path
     monkeypatch.setattr(paper, "PROTECTED_LIMIT_ALLOW_PARTIAL", True)
     monkeypatch.setattr(paper, "run_protected_preflight", preflight)
     monkeypatch.setattr(paper, "_fetch_order_book", arrival)
-    monkeypatch.setattr(paper, "assess_book_freshness", lambda *_: {"freshness_result": paper.FRESHNESS_FRESH})
+    monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH})
     fill, why = await runner._try_fill("ETHUSDT", "BUY", 2, 10, filters, budget=20)
     assert not why
     assert fill[:3] == (1, 10.02, 10.02 * paper.TAKER_FEE)
@@ -510,3 +510,70 @@ async def test_universe_quote_capture_dates_fresh_books_individually(monkeypatch
         assert q["ts"] == stamps[q["symbol"]]
         assert q["book_age_sec"] == pytest.approx(0.001, abs=1e-6)
         assert q["source"] == "paper_executable_quote"
+
+@pytest.mark.asyncio
+async def test_arrival_book_does_not_publish_uncommitted_or_comparison_fill(tmp_path, monkeypatch):
+    from backend.services import decision_book_tape
+
+    market = tmp_path / "market.db"
+    primary = paper.VerifiedPaper(market, cash=100, latency={"BUY": 0.0})
+    baseline = paper.VerifiedPaper(market, cash=100, latency={"BUY": 0.0}, _baseline_path=tmp_path / "structural.db")
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=1)
+    captured = []
+
+    async def preflight(**kwargs):
+        return SimpleNamespace(passed=True, book_age_sec=0.01, protected_limit_price=10.05, executable_qty=2)
+
+    async def arrival(symbol, *, priority):
+        return SimpleNamespace(last_update_id=2, asks=[[10.02, 2]], bids=[[10.0, 4]])
+
+    monkeypatch.setattr(paper, "run_protected_preflight", preflight)
+    monkeypatch.setattr(paper, "_fetch_order_book", arrival)
+    monkeypatch.setattr(paper, "assess_book_freshness", lambda *a, **kw: {"freshness_result": paper.FRESHNESS_FRESH, "book_age_ms": 12.0})
+    monkeypatch.setattr(decision_book_tape, "record_paper_executable", lambda *a, **kw: captured.append(kw))
+    for runner in (primary, baseline):
+        fill, reason = await runner._try_fill("ETHUSDT", "BUY", 1, 10, filters, budget=20)
+        assert fill is not None and not reason
+    assert len(captured) == 1
+    assert captured[0]["source"] == "paper_executable_quote"
+    assert captured[0]["book_age_sec"] == pytest.approx(0.012)
+
+
+@pytest.mark.asyncio
+async def test_completed_partial_exit_training_uses_whole_lot(tmp_path, monkeypatch):
+    from backend.services import ai_outcome_training_writer
+
+    market = tmp_path / "market.db"
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE sentinel (id INTEGER)")
+    runner = paper.VerifiedPaper(market, cash=100, latency={})
+    opened = time.time() - 4000.0
+    setup = "BTC_LEAD_LAG_CATCHUP"
+    buy = (2.0, 10.0, 0.02, opened, opened)
+    with paper._connect(runner.path) as db, db:
+        runner._trade(db, paper.DAY, "ETHUSDT", setup, "BUY", "lot", buy)
+        runner._trade(db, paper.DAY, "ETHUSDT", setup, "SELL", "lot",
+                      (1.0, 8.0, 0.01, opened + 10, opened + 10),
+                      reason="STOP", pnl=-2.02)
+        db.execute("INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,0,?)",
+                   (paper.DAY, "ETHUSDT", setup, "lot", opened, 1.0, 10.0, 0.01, 11.0, 8.0, "STOP"))
+        pos = dict(db.execute("SELECT * FROM paper_positions WHERE opportunity='lot'").fetchone())
+
+    async def get_filters(symbol):
+        return SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=1)
+
+    async def fill(*a, **kw):
+        stamp = time.time()
+        return (1.0, 11.0, 0.01, stamp, stamp), ""
+
+    captured = []
+    monkeypatch.setattr(runner.filters, "get_symbol_filters", get_filters)
+    monkeypatch.setattr(runner, "_try_fill", fill)
+    monkeypatch.setattr(ai_outcome_training_writer, "record_outcome_training_row", lambda **kw: captured.append(kw))
+    await runner._exit(pos, 11.0, 8.0, time.time())
+    assert len(captured) == 1
+    row = captured[0]
+    assert row["net_profit_usd"] == pytest.approx(-1.04)
+    assert row["net_profit_pct"] == pytest.approx(-1.04 / 20.02)
+    assert row["exit_price"] == pytest.approx(9.5)
+    assert row["gross_pnl_pct"] == pytest.approx(-0.05)
