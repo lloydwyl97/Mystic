@@ -393,3 +393,26 @@ def test_verified_paper_hold_updates_the_surface_once(tmp_path) -> None:
     second = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
     assert first >= 1
     assert second == 0
+
+
+def test_day_structure_posterior_learns_realized_net_not_later_candle(tmp_path) -> None:
+    from backend.services.verified_paper_execution import _closed_paper_roundtrips
+
+    paper = tmp_path / "paper.db"
+    market = tmp_path / "market.db"
+    entry = 1_700_000_000.0
+    _paper_book(paper, exit_reason="DAY_V2_LEARNED_CONTINUATION", exit_price=90.0, exit_pnl=-10.0)
+    with sqlite3.connect(paper) as conn:
+        for table in ("paper_decisions", "paper_trades", "paper_position_state"):
+            conn.execute(f"UPDATE {table} SET setup='STRUCTURED_PULLBACK_RECLAIM'")
+        conn.execute("UPDATE paper_position_state SET lifecycle='day_structure_managed_v1'")
+    _minute_bar(market, entry + 3600.0, 110.0)
+    # The losing policy outcome is available as soon as the round trip closes.
+    assert not _closed_paper_roundtrips(paper, entry + 600.0, market)
+    for before in (entry + 601.0, entry + 3720.0):
+        rows = _closed_paper_roundtrips(paper, before, market)
+        assert len(rows) == 1
+        assert rows[0]["strategy"] == "STRUCTURED_PULLBACK_RECLAIM"
+        assert rows[0]["price_basis"] == "executable_fill"
+        assert rows[0]["closed_at"] == entry + 600.0
+        assert abs(rows[0]["net_return"] - (-10.0 / 100.05)) < 1e-10

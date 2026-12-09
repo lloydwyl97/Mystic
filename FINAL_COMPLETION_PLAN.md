@@ -280,4 +280,6 @@ Functional readiness: quote collection is no longer blocked by the exit pass, ea
 Economic validation: fail. DAY and SCALP are net negative after costs. That is not a reason to stop the next change.
 
 
+## Owner clarification — December 9, 2026
 
+The prior architecture-freeze directive is withdrawn. This is a historical record of the measured results, not a restriction on continuing targeted development, repair, or adaptive learning. Economic validation remains failed. Continuous paper-only adaptive operation is required; independent evaluation partitions remain immutable for valid measurement.

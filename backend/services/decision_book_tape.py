@@ -477,6 +477,7 @@ def record_paper_executable(
     source: str | None = None,
     bid_qty: float | None = None,
     ask_qty: float | None = None,
+    book_age_sec: float | None = None,
 ) -> bool:
     """Persist one observed book or one confirmed fill. Never invents the missing side.
 
@@ -493,8 +494,13 @@ def record_paper_executable(
         if not sym:
             return False
         path = Path(db_path)
-        if not path.is_file() or path.stat().st_size < 100 or path.read_bytes()[:15] != b"SQLite format 3":
+        if not path.is_file() or path.stat().st_size < 100:
             return False
+        # A market database can be large; validating its signature needs only
+        # the header, never a full-file allocation on each paper observation.
+        with path.open("rb") as stream:
+            if stream.read(15) != b"SQLite format 3":
+                return False
         kind = source or (EXECUTABLE_FILL_SOURCE if str(role).startswith("fill_") else EXECUTABLE_QUOTE_SOURCE)
         stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
         identity = f"{kind}|{opportunity}|{role}|{stamp}"
@@ -542,7 +548,7 @@ def record_paper_executable(
                     None,
                     None,
                     kind,
-                    0.0,
+                    _num(book_age_sec),
                     identity,
                 ),
             )

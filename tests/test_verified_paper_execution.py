@@ -468,3 +468,45 @@ def test_active_paper_role_adjustment_isolates_verified_paper_from_legacy_corrup
     adj, samples = get_active_paper_role_adjustment([paper_db, market_db], "BTCUSDT", "day", {"mtf_state": "countertrend_rebound"})
     assert samples == 2
     assert adj > 0.0
+
+
+@pytest.mark.asyncio
+async def test_universe_quote_capture_dates_fresh_books_individually(monkeypatch):
+    from backend.services import decision_book_tape
+    from backend.services.protected_limit_execution import ExecutableBook, reset_book_identity
+
+    symbols = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+    stamps = {symbol: 1_800_000_000.0 + i for i, symbol in enumerate(symbols)}
+    quotes = []
+
+    async def shared_book(symbol, *, priority):
+        assert priority == "exit"
+        stamp = stamps[symbol]
+        # ETH has an old source timestamp, despite a recent receive timestamp.
+        age = 100.0 if symbol == "ETHUSDT" else 0.001
+        return ExecutableBook(
+            bids=[[100.0, 1.0]],
+            asks=[[100.1, 1.0]],
+            last_update_id=1,
+            source_ts=stamp - age,
+            receive_ts=stamp,
+            exchange_ts=None,
+        )
+
+    monkeypatch.setattr(paper, "time", SimpleNamespace(time=iter(stamps.values()).__next__))
+    monkeypatch.setattr(
+        decision_book_tape,
+        "record_paper_executable",
+        lambda *_args, **kw: quotes.append(kw),
+    )
+    runner = SimpleNamespace(market="unused.db", _shared_book=shared_book)
+    reset_book_identity()
+    try:
+        await paper.VerifiedPaper._record_universe_quotes(runner)
+    finally:
+        reset_book_identity()
+    assert [q["symbol"] for q in quotes] == ["BTCUSDT", "SOLUSDT", "XRPUSDT"]
+    for q in quotes:
+        assert q["ts"] == stamps[q["symbol"]]
+        assert q["book_age_sec"] == pytest.approx(0.001, abs=1e-6)
+        assert q["source"] == "paper_executable_quote"
