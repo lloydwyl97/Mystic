@@ -52,6 +52,12 @@ def test_lead_lag_and_capitulation_learn_separately(tmp_path) -> None:
     )
     conn.commit()
     conn.close()
+    # A later candle close is not an executable bid, so it does not train the model.
+    assert vc.fold(market, now=moment) == 0
+    assert vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", state) is None
+    from backend.services.decision_book_tape import record_paper_executable
+
+    assert record_paper_executable(market, symbol="XRPUSDT", ts=1_700_000_040.0 + 150.0, bid=1.01, role="mark", opportunity="OPP")
     assert vc.fold(market, now=moment) == 1
     lead = vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", state)
     other = vc.advantage(market, "XRPUSDT", "CAPITULATION_FLUSH_REBOUND", state)

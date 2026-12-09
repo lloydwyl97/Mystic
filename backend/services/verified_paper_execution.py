@@ -364,6 +364,7 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                     continue
                 net_return = net_usd / basis
                 closed_at = last_fill
+                price_basis = "executable_fill"
                 if not counts_for_fixed_horizon(db, opp):
                     from backend.services.paper_position_management import horizon_mark_return, verified_horizon_seconds
 
@@ -382,6 +383,7 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                     if rebuilt is None:
                         continue
                     net_return, closed_at = rebuilt
+                    price_basis = "approximate_1m_close"
                 out.append(
                     {
                         "opportunity": opp,
@@ -391,6 +393,7 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                         "decision_at": float(drow[4] or 0.0),
                         "closed_at": closed_at,
                         "net_return": net_return,
+                        "price_basis": price_basis,
                     }
                 )
     except (sqlite3.Error, TypeError, ValueError):
@@ -1073,6 +1076,20 @@ class VerifiedPaper:
         for px, size in allocated:
             used[px] = used.get(px, 0.0) + size
         self.used[key] = identity, used
+        try:
+            from backend.services.decision_book_tape import record_paper_executable
+
+            record_paper_executable(
+                str(self.market),
+                symbol=symbol,
+                ts=time.time(),
+                bid=float(price) if not buy else float(book.bids[0][0]),
+                ask=float(price) if buy else float(book.asks[0][0]),
+                role="fill_buy" if buy else "fill_sell",
+                engine="",
+            )
+        except Exception:
+            logger.debug("EXECUTABLE_FILL_RECORD_FAILED", exc_info=True)
         return (qty, price, qty * price * TAKER_FEE, submitted, time.time()), ""
 
     @staticmethod
@@ -1365,6 +1382,21 @@ class VerifiedPaper:
             book = cache[symbol]
             if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
                 continue
+            try:
+                from backend.services.decision_book_tape import record_paper_executable
+
+                record_paper_executable(
+                    str(self.market),
+                    symbol=symbol,
+                    ts=now,
+                    bid=float(book.bids[0][0]),
+                    ask=float(book.asks[0][0]),
+                    role="mark",
+                    engine=p["engine_id"],
+                    opportunity=p["opportunity"],
+                )
+            except Exception:
+                logger.debug("EXECUTABLE_MARK_RECORD_FAILED", exc_info=True)
             mark = book.bids[0][0]
             low = min(mark, p["low"])
             with _connect(self.path) as db, db:

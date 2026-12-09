@@ -11,6 +11,7 @@ import json
 import logging
 import math
 import os
+import sqlite3
 import time
 from datetime import datetime, timezone
 from typing import Any
@@ -454,3 +455,173 @@ def record_scalp_cycle(
     except Exception as exc:
         logger.debug("decision_book_tape scalp failed: %s", exc)
         return 0
+
+
+EXECUTABLE_BOOK_SOURCE = "paper_executable"
+
+
+def record_paper_executable(
+    db_path: str,
+    *,
+    symbol: str,
+    ts: float,
+    bid: float | None = None,
+    ask: float | None = None,
+    role: str = "mark",
+    opportunity: str = "",
+    engine: str = "",
+) -> bool:
+    """Persist a bid or ask that paper actually observed. Never invents the other side."""
+    try:
+        bid_v = _num(bid)
+        ask_v = _num(ask)
+        if (bid_v is None or bid_v <= 0) and (ask_v is None or ask_v <= 0):
+            return False
+        sym = _bus(symbol)
+        if not sym:
+            return False
+        stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
+        identity = f"{opportunity}|{role}|{stamp}"
+        _ensure_table_at(db_path)
+        with connect_rw(db_path) as conn:
+            existing = conn.execute(
+                f"SELECT 1 FROM {TABLE} WHERE book_source=? AND symbol=? AND extras_json=? LIMIT 1",
+                (EXECUTABLE_BOOK_SOURCE, sym, identity),
+            ).fetchone()
+            if existing:
+                return False
+            mid = None
+            spread = None
+            if bid_v and ask_v and bid_v > 0 and ask_v > 0:
+                mid = (bid_v + ask_v) / 2.0
+                spread = (ask_v - bid_v) / mid if mid else None
+            conn.execute(
+                f"""
+                INSERT INTO {TABLE} (
+                    ts_utc, engine, symbol, selected_action, selection_reason,
+                    buy_ev, hold_ev, model_version,
+                    best_bid, best_ask, mid, spread_pct,
+                    bid_qty_top5, ask_qty_top5, imbalance_top5,
+                    ofi_5s, agg_flow_imbalance_5s, microprice_pressure,
+                    book_source, book_age_sec, extras_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                """,
+                (
+                    stamp,
+                    str(engine or ""),
+                    sym,
+                    role,
+                    "PAPER_EXECUTABLE",
+                    None,
+                    None,
+                    None,
+                    bid_v,
+                    ask_v,
+                    mid,
+                    spread,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    None,
+                    EXECUTABLE_BOOK_SOURCE,
+                    0.0,
+                    identity,
+                ),
+            )
+        return True
+    except Exception as exc:
+        logger.debug("paper executable quote failed: %s", exc)
+        return False
+
+
+def _ensure_table_at(db_path: str) -> None:
+    with connect_rw(db_path) as conn:
+        conn.execute(
+            f"""
+            CREATE TABLE IF NOT EXISTS {TABLE} (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                ts_utc TEXT NOT NULL,
+                engine TEXT NOT NULL,
+                symbol TEXT NOT NULL,
+                selected_action TEXT,
+                selection_reason TEXT,
+                buy_ev REAL,
+                hold_ev REAL,
+                model_version TEXT,
+                best_bid REAL,
+                best_ask REAL,
+                mid REAL,
+                spread_pct REAL,
+                bid_qty_top5 REAL,
+                ask_qty_top5 REAL,
+                imbalance_top5 REAL,
+                ofi_5s REAL,
+                agg_flow_imbalance_5s REAL,
+                microprice_pressure REAL,
+                book_source TEXT,
+                book_age_sec REAL,
+                extras_json TEXT,
+                realized_close_net REAL,
+                realized_fill_net REAL,
+                labeled_at TEXT
+            )
+            """
+        )
+
+
+def executable_bid_between(db_path: str, symbol: str, start: float, end: float) -> float | None:
+    """First stored paper bid in ``[start, end]``. None when no executable bid was kept."""
+    try:
+        sym = _bus(symbol)
+        if not sym:
+            return None
+        lo = datetime.fromtimestamp(float(start), timezone.utc).isoformat()
+        hi = datetime.fromtimestamp(float(end), timezone.utc).isoformat()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                f"""
+                SELECT best_bid FROM {TABLE}
+                WHERE book_source=? AND symbol=? AND best_bid>0 AND ts_utc>=? AND ts_utc<=?
+                ORDER BY ts_utc LIMIT 1
+                """,
+                (EXECUTABLE_BOOK_SOURCE, sym, lo, hi),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row or row[0] is None:
+            return None
+        return float(row[0])
+    except (sqlite3.Error, TypeError, ValueError, OSError):
+        return None
+
+
+def backfill_executable_fills(market_db: str, paper_db: str) -> int:
+    """Copy confirmed paper fill prices into the executable tape. Does not invent a missing side."""
+    try:
+        source = sqlite3.connect(f"file:{paper_db}?mode=ro", uri=True, timeout=10)
+        try:
+            rows = source.execute("SELECT engine_id, symbol, side, price, filled, opportunity FROM paper_trades WHERE price>0 AND filled>0").fetchall()
+        finally:
+            source.close()
+    except sqlite3.Error:
+        return 0
+    written = 0
+    for engine, symbol, side, price, filled, opportunity in rows:
+        side_u = str(side or "").upper()
+        bid = float(price) if side_u == "SELL" else None
+        ask = float(price) if side_u == "BUY" else None
+        if record_paper_executable(
+            market_db,
+            symbol=str(symbol or ""),
+            ts=float(filled),
+            bid=bid,
+            ask=ask,
+            role=f"fill_{side_u}",
+            opportunity=str(opportunity or ""),
+            engine=str(engine or ""),
+        ):
+            written += 1
+    return written

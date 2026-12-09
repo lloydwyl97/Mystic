@@ -167,7 +167,7 @@ Status: FAIL.
 
 ## Phase 10 — Production verification
 
-Deterministic tests cover ranking, continuation identity, paper fills, and exits. They are not new production trades. The full suite on this tree, with the application environment loaded, finished at 3,704 passed and 2 warnings. Ocean verification is the deploy of this commit: paper mode, live-order flags false, principal unchanged, API and dashboard responding.
+Deterministic tests cover ranking, continuation identity, paper fills, and exits. They are not new production trades. The full suite on this tree, with the application environment loaded, finished at 3,706 passed and 2 warnings. Ocean verification is the deploy of this commit: paper mode, live-order flags false, principal unchanged, API and dashboard responding.
 
 ## Account at measurement
 
@@ -195,8 +195,49 @@ These items are not implemented. They are the only strategy or restriction decis
 4. Leave the paper session high as an all-time watermark. Giving it the live breaker’s daily reset would let entries resume without recovering the 7% drawdown. That would loosen the safeguard that is now binding.
 5. Leave the news collector out of the core process list unless a news process is explicitly added to the authorized stack.
 
+## Later completion — executable prices, setup ranks, and the authorization list
+
+Production before this update was `e2374d4`.
+
+### Executable prices
+
+Verified paper now writes the bid and ask it actually sees into `decision_book_tape` with `book_source = paper_executable`. A sell records the fill price as the bid. A buy records the fill price as the ask. An open-position check records both sides of the fresh book. The 14-day tape purge does not delete these rows.
+
+Confirmed paper fill prices are also copied into that tape. That is the historical executable evidence that exists. There is no stored bid at a later minute unless a paper observation happened then. One-minute closes are not copied in as bids.
+
+SCALP continuation version 2 trains only on a later paper bid. A missing bid produces no label. The older close-trained payload remains in the database and is not the live forecast. Until version 2 has executable labels, a verified SCALP continuation forecast is absent and the position holds under the existing stop and clock.
+
+Early-exit rows that still rebuild a posterior from a one-minute close are marked `approximate_1m_close`. Rows that use the fill are marked `executable_fill`.
+
+### DAY rank
+
+Closed structure and discovery trades were omitted from the posterior, then ranked with the lead-lag series. Each of those setups now keeps its own posterior: HTF trend pullback, breakout continuation, range bounce, VWAP reversion, exhaustion, early trend, and structured pullback. A setup with no closed trades still uses the engine pool. Nothing is removed from the eligible set. Since the December 6 cut, VWAP reversion is +$8.43 and lead-lag catch-up is +$0.61, while structured pullback is −$11.96. The rank can now tell those records apart. That does not create a new edge. It stops the losing book from being scored as the winning one.
+
+### Breaker
+
+A deterministic test sets equity under 93% of the paper high and gets `PAPER_ACCOUNT_BREAKER`, then sets equity back above that line and the pause clears. The exit loop does not consult that pause. Open positions still mark and sell. The high is not rewritten downward.
+
+### SCALP expectancy
+
+The realized SCALP book remains −$2.47 on 66 sells, profit factor 0.93. XRP is the only positive symbol (+$1.85). There is no executable-bid continuation sample yet, so the corrected target cannot be described as profitable. Zero BTC fills are not a validation.
+
+### Authorization proposal
+
+None of these are deployed.
+
+1. BTC SCALP threshold, BTC only, from a 60-minute drop of 3% to 4%. Alt capitulation stays at 3%. On the stored bars a 3% hour was followed by about −0.3 bps over 30 minutes after 4 bps of cost (353 minutes). A 4% hour was followed by about +43 bps (119 minutes, 81 higher). A 2% hour was about −9 bps. Expected benefit is a BTC scalp that has a positive historical print and still fires rarely. Risks: the 119 minutes cluster inside a few crashes, the forward price is a one-minute close rather than a bid, and there is no shared-capital fill simulation. Validation already run: the bucket table above. Do not deploy until the owner accepts the 4% BTC-only rule.
+
+2. `REVERSAL_BREAKOUT` entry, if the owner wants the name to trade. No historical entry rule exists. The proposed rule uses only ingredients already in the DAY signal file: the prior 15-minute bar is down at least the existing 2% exhaustion spike, and the signal bar closes above that prior bar's high. Anchor is the signal bar's low. Target is the 20-bar mean when it is above the close. Management and exit are the existing structure lifecycle, not a new stop or a new hold. The existing score function (momentum, volume, trend) stays a rank input. Benefit: the named setup could finally enter. Risk: this rule was not in the original commit, and it has not been economically tested. It must not be turned on without that test and the owner's acceptance.
+
+3. News process. `ai_active_sentiment_collector` is the existing writer. RSS refresh defaults to every 300 seconds and does not need a new key. NewsAPI enrichment is optional, default every 6 hours, capped at 90 calls a day, and needs the existing API key if that enrichment is wanted. The running market-context process already reads a sentiment value from Redis when one is present. Required authorization: add that collector to the core process list. It is an always-on outbound fetch, which the current core stack does not do. Benefit: the sentiment feature stops sitting at its empty value. Risk: external feed failures and a process the core list has not supervised.
+
+4. Thirty-minute cooldown. Keep it unless the owner wants it removed. The slot-constrained re-entries it blocked would have lost about $18 in the measured window. The adding commit was not an owner instruction, so removal is an owner decision, not a defect repair.
+
+5. Paper session high. Leave the watermark without a daily reset. A daily reset would clear the 7% pause without an equity recovery.
+
 ## Verdict
 
-Functional readiness: not complete. The running paper system is coherent for the setups it actually enters, and the defects that were proved in this cycle are repaired. BTC scalp, reversal entry, stored executable bids, and a live news corpus are unresolved.
+Functional readiness: the paper loop, executable-quote capture, setup-specific DAY posteriors, and the breaker split are in place. BTC SCALP still has no fill under the authorized rule. `REVERSAL_BREAKOUT` still has no deployed entry. The news collector is not in the core list. Those three are owner decisions, specified above.
 
-Economic validation: fail. There is no demonstrated positive net expectancy after costs.
+Economic validation: fail. DAY −$63.22 on 213 sells, profit factor 0.53. SCALP −$2.47 on 66 sells, profit factor 0.93. No corrected executable-continuation sample has a measured profit.
+

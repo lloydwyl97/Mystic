@@ -169,6 +169,25 @@ def test_continuation_is_recorded_without_being_added_to_the_posterior(tmp_path,
     assert audit["sol"]["continuation_rank_pull"] < 0
 
 
+def test_equity_breaker_pauses_new_entries_only(tmp_path) -> None:
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=100, latency={})
+    with paper._connect(runner.path) as db, db:
+        db.execute("UPDATE paper_account SET cash=92, high=100")
+        assert runner._pause(db, time.time()) == "PAPER_ACCOUNT_BREAKER"
+        db.execute("UPDATE paper_account SET cash=94")
+        assert runner._pause(db, time.time()) == ""
+
+
+def test_day_setups_learn_their_own_net() -> None:
+    from backend.services.paper_learning_contract import PAPER_SERIES
+
+    assert PAPER_SERIES["VWAP_REVERSION"] == "VWAP_REVERSION"
+    assert PAPER_SERIES["STRUCTURED_PULLBACK_RECLAIM"] == "STRUCTURED_PULLBACK_RECLAIM"
+    assert PAPER_SERIES["BTC_LEAD_LAG_CATCHUP"] == "DAY"
+
+
 @pytest.mark.asyncio
 async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, paper_mode, monkeypatch):
     from backend.services.day_v2 import config

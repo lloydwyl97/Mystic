@@ -1,10 +1,9 @@
 """Continuation for the verified SCALP contracts only.
 
 BTC lead-lag and the capitulation setups are not in the other SCALP value
-model's setup list. This ridge is trained on their own later prices. The
-target is the change in executable net from the decision to a horizon that
-has already closed. A setup with no labels has no forecast, so the position
-holds. The forecast is not the other model's intercept.
+model's setup list. A label is the change from the decision bid to a later
+paper bid. A one-minute close is not used as that bid. A setup with no
+executable labels has no forecast, so the position holds.
 """
 
 from __future__ import annotations
@@ -19,7 +18,7 @@ from typing import Any
 import numpy as np
 
 MODEL = "scalp_verified_continuation"
-VERSION = "SCALP_VERIFIED_CONTINUATION_V1"
+VERSION = "SCALP_VERIFIED_CONTINUATION_V2"
 ENGINE = "SCALP_V2"
 SETUPS = ("BTC_LEAD_LAG_SCALP", "CAPITULATION_FLUSH_REBOUND", "PAPER_BTC_60M_CAPITULATION")
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
@@ -27,7 +26,7 @@ HORIZONS = (120, 300, 600, 1800)
 _PATH = ("net", "mfe", "mae", "giveback", "age_log")
 FEATURES = ("bias", *_PATH, *(f"sym_{s}" for s in SYMBOLS), *(f"setup_{s}" for s in SETUPS))
 _PRIOR = 8.0
-_LOG = "scalp_verified_continuation_log"
+_LOG = "scalp_verified_continuation_log_v2"
 
 
 def covers(setup: str) -> bool:
@@ -158,11 +157,12 @@ def _update(stats: dict[str, Any], x: np.ndarray, target: float) -> None:
 def fold(db_path: str, *, now: float | None = None) -> int:
     """Fold closed-horizon labels from verified SCALP paper decisions. Each label once."""
     from backend.config.trading_economics import TAKER_FEE
-    from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
+    from backend.services.decision_book_tape import backfill_executable_fills, executable_bid_between
 
     paper = Path(db_path).resolve().with_name("verified_paper_execution.db")
     if not paper.is_file():
         return 0
+    backfill_executable_fills(db_path, str(paper))
     moment = float(now if now is not None else time.time())
     try:
         source = sqlite3.connect(f"file:{paper}?mode=ro", uri=True, timeout=15)
@@ -202,7 +202,6 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         entered = _finite(buy["filled"])
         if entry <= 0 or entered <= 0:
             continue
-        bars = ohlcv_bars_1m(db_path, str(state["symbol"]), entered, moment + 120.0)
         # One snapshot per position. Later decisions look at the same future prices and are not new trades.
         decision = None
         for item in decisions:
@@ -240,14 +239,10 @@ def fold(db_path: str, *, now: float | None = None) -> int:
             target_time = when + horizon
             if target_time > moment:
                 continue
-            close = None
-            for opened, _op, _hi, _lo, px in bars:
-                if opened <= target_time < opened + 60.0 and opened + 60.0 <= moment + 1e-6 and px > 0:
-                    close = float(px)
-                    break
-            if close is None:
+            bid = executable_bid_between(db_path, str(state["symbol"]), target_time, min(moment, target_time + 90.0))
+            if bid is None or bid <= 0:
                 continue
-            change = close / entry - mark / entry
+            change = bid / entry - mark / entry
             if math.isfinite(change):
                 labels.append((str(state["opportunity"]), when, horizon, change, x))
     if not labels:
