@@ -134,3 +134,26 @@ def test_anonymous_historical_fill_is_not_executable_learning_evidence(tmp_path)
                                    bid=100.0, role="fill_SELL", opportunity="primary-lot",
                                    engine="SCALP_V2", source="paper_executable_fill")
     assert executable_bid_between(market, "BTCUSDT", stamp, stamp + 10) == 100.0
+
+def test_corrected_model_refolds_without_overwriting_old_payload(tmp_path):
+    from backend.services.adaptive_learning import current_economic_version
+    from backend.services.decision_book_tape import record_paper_executable
+
+    _book(tmp_path, setup="BTC_LEAD_LAG_SCALP", entry=1.0, mark=1.0, later=1.01)
+    market = str(tmp_path / "mystic_trading.db")
+    old_key = f"scalp_verified_continuation@{current_economic_version(vc.ENGINE)}"
+    old_payload = '{"version":"SCALP_VERIFIED_CONTINUATION_V2"}'
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE adaptive_linear_model (engine_id TEXT, model TEXT, payload TEXT, updated_at TEXT, PRIMARY KEY(engine_id, model))")
+        db.execute("INSERT INTO adaptive_linear_model VALUES (?,?,?,?)",
+                   (vc.ENGINE, old_key, old_payload, "old"))
+    opened = 1_700_000_040.0
+    assert record_paper_executable(market, symbol="XRPUSDT", ts=opened + 150,
+                                   bid=1.01, ask=1.011, role="quote")
+    assert vc.fold(market, now=opened + 200) == 1
+    assert vc.fold(market, now=opened + 200) == 0
+    with sqlite3.connect(market) as db:
+        assert db.execute("SELECT payload FROM adaptive_linear_model WHERE model=?",
+                          (old_key,)).fetchone()[0] == old_payload
+    assert vc.load_model(market)["version"] == vc.VERSION
+    assert vc._key() != old_key

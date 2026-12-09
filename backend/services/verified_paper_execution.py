@@ -1478,7 +1478,9 @@ class VerifiedPaper:
             with _connect(self.path) as db, db:
                 db.execute("UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?", (mark, low, p["opportunity"]))
             if not p["dust"]:
-                await self._exit(p, mark, low, now)
+                # Date the decision at its own observed book, not the
+                # beginning of a potentially long multi-position cycle.
+                await self._exit(p, mark, low, observed_at)
         for engine in due:
             self.last_exit_check[engine] = now
         if due or now - getattr(self, "last_heartbeat", 0) >= min(intervals.values()):
