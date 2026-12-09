@@ -1132,12 +1132,13 @@ class VerifiedPaper:
         )
         return int(cur.lastrowid or 0)
 
-    async def _record_universe_quotes(self) -> None:
+    async def _record_universe_quotes(self) -> int:
         """Store a live book for every tradable coin. Does not require an open position."""
         now = time.time()
+        stored = 0
         for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
             try:
-                book = await self._shared_book(symbol, priority="exit")
+                book = await asyncio.wait_for(self._shared_book(symbol, priority="exit"), timeout=4)
             except Exception:
                 logger.debug("EXECUTABLE_QUOTE_BOOK_FAILED symbol=%s", symbol, exc_info=True)
                 continue
@@ -1146,7 +1147,7 @@ class VerifiedPaper:
             try:
                 from backend.services.decision_book_tape import record_paper_executable
 
-                record_paper_executable(
+                if record_paper_executable(
                     str(self.market),
                     symbol=symbol,
                     ts=now,
@@ -1156,9 +1157,11 @@ class VerifiedPaper:
                     source="paper_executable_quote",
                     bid_qty=_book_liquidity(book.bids),
                     ask_qty=_book_liquidity(book.asks),
-                )
+                ):
+                    stored += 1
             except Exception:
                 logger.debug("EXECUTABLE_QUOTE_RECORD_FAILED symbol=%s", symbol, exc_info=True)
+        return stored
 
     async def entries(self, bar, resolve_ask, cfg):
         async with self.lock:

@@ -2450,10 +2450,12 @@ class PortfolioEngineIntegration:
                     quote_minute = int(time.time() // 60)
                     if paper is not None and quote_minute != int(getattr(self, "_last_executable_quote_minute", -1)):
                         try:
-                            await asyncio.wait_for(paper._record_universe_quotes(), timeout=20)
+                            stored = await asyncio.wait_for(paper._record_universe_quotes(), timeout=20)
                         except asyncio.TimeoutError:
                             logger.warning("EXECUTABLE_QUOTE_TIMEOUT")
-                        self._last_executable_quote_minute = quote_minute
+                            stored = 0
+                        if stored == 4:
+                            self._last_executable_quote_minute = quote_minute
                     last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
                     if cur_bar is not None and cur_bar > last_done:
                         lag_s = time.time() - (float(cur_bar) + 60.0)
