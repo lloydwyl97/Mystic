@@ -44,11 +44,22 @@ def test_lead_lag_and_capitulation_learn_separately(tmp_path) -> None:
     moment = 1_700_000_040.0 + 200.0
     state = {"net": -0.00066, "mfe": 0.0, "mae": 0.0, "giveback": 0.0, "age_min": 0.5}
     assert vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", state) is None
-    assert vc.fold(market, now=moment) >= 1
+    paper = tmp_path / "verified_paper_execution.db"
+    conn = sqlite3.connect(paper)
+    conn.execute(
+        "INSERT INTO paper_position_decisions VALUES (?,?,?)",
+        ("OPP", 1_700_000_040.0 + 40.0, json.dumps({"mark": 1.02, "mfe": 0.02, "mae": 0.0})),
+    )
+    conn.commit()
+    conn.close()
+    assert vc.fold(market, now=moment) == 1
     lead = vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", state)
     other = vc.advantage(market, "XRPUSDT", "CAPITULATION_FLUSH_REBOUND", state)
+    aged = dict(state)
+    aged["age_min"] = 29.0
     assert lead is not None and lead > 0
     assert other is None
+    assert vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", aged) is None
 
 
 def test_vectors_record_the_setup() -> None:

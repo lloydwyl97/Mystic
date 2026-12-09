@@ -117,8 +117,15 @@ def advantage(db_path: str, symbol: str, setup: str, state: dict[str, float]) ->
         return None
     x = vector(state, symbol, setup)
     setup_index = FEATURES.index(f"setup_{str(setup).strip().upper()}")
+    from backend.services.verified_alpha_signals import SCALP_VERIFIED_MAX_HOLD_MIN
+
+    age_sec = max(0.0, _finite(state.get("age_min"))) * 60.0
+    hold_sec = float(SCALP_VERIFIED_MAX_HOLD_MIN) * 60.0
     best: float | None = None
     for horizon in HORIZONS:
+        # A horizon that matures after the existing 30-minute contract is not remaining opportunity.
+        if age_sec + float(horizon) > hold_sec + 1e-6:
+            continue
         stats = (payload.get("horizons") or {}).get(str(horizon))
         if not isinstance(stats, dict):
             continue
@@ -150,7 +157,7 @@ def _update(stats: dict[str, Any], x: np.ndarray, target: float) -> None:
 
 def fold(db_path: str, *, now: float | None = None) -> int:
     """Fold closed-horizon labels from verified SCALP paper decisions. Each label once."""
-    from backend.config.trading_economics import ESTIMATED_ROUNDTRIP_COST
+    from backend.config.trading_economics import TAKER_FEE
     from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
 
     paper = Path(db_path).resolve().with_name("verified_paper_execution.db")
@@ -166,6 +173,8 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         tables = {row[0] for row in source.execute("SELECT name FROM sqlite_master WHERE type='table'")}
         if not {"paper_position_state", "paper_position_decisions", "paper_trades"} <= tables:
             return 0
+        decision_cols = {str(row[1]) for row in source.execute("PRAGMA table_info(paper_position_decisions)")}
+        net_sql = "unrealized_net" if "unrealized_net" in decision_cols else "NULL"
         states = list(
             source.execute(
                 "SELECT opportunity, symbol, setup FROM paper_position_state WHERE engine_id=? AND lifecycle='scalp_managed_v1'",
@@ -174,7 +183,7 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         )
         buys = {str(row["opportunity"]): row for row in source.execute("SELECT opportunity, price, filled FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled")}
         grouped: dict[str, list] = {}
-        for row in source.execute("SELECT opportunity, evaluated_at, features_json FROM paper_position_decisions ORDER BY evaluated_at"):
+        for row in source.execute(f"SELECT opportunity, evaluated_at, features_json, {net_sql} AS unrealized_net FROM paper_position_decisions ORDER BY evaluated_at"):
             grouped.setdefault(str(row["opportunity"]), []).append(row)
     except sqlite3.Error:
         return 0
@@ -194,38 +203,53 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         if entry <= 0 or entered <= 0:
             continue
         bars = ohlcv_bars_1m(db_path, str(state["symbol"]), entered, moment + 120.0)
-        for decision in decisions:
+        # One snapshot per position. Later decisions look at the same future prices and are not new trades.
+        decision = None
+        for item in decisions:
             try:
-                features = json.loads(decision["features_json"] or "{}")
-                mark = float(features.get("mark") or 0.0)
-                when = float(decision["evaluated_at"])
+                mark = float(json.loads(item["features_json"] or "{}").get("mark") or 0.0)
+                when = float(item["evaluated_at"])
             except (TypeError, ValueError):
                 continue
-            if mark <= 0 or when < entered or when > moment:
+            if mark > 0 and entered <= when <= moment:
+                decision = item
+                break
+        if decision is None:
+            continue
+        try:
+            features = json.loads(decision["features_json"] or "{}")
+            mark = float(features.get("mark") or 0.0)
+            when = float(decision["evaluated_at"])
+        except (TypeError, ValueError):
+            continue
+        gross = (mark - entry) / entry
+        try:
+            stored_net = None if decision["unrealized_net"] is None else float(decision["unrealized_net"])
+        except (TypeError, ValueError):
+            stored_net = None
+        net = stored_net if stored_net is not None and math.isfinite(stored_net) else gross - 2.0 * float(TAKER_FEE)
+        snapshot = {
+            "net": net,
+            "mfe": max(0.0, _finite(features.get("mfe"))),
+            "mae": max(0.0, _finite(features.get("mae"))),
+            "giveback": max(0.0, _finite(features.get("mfe")) - max(gross, 0.0)),
+            "age_min": max(0.0, when - entered) / 60.0,
+        }
+        x = vector(snapshot, str(state["symbol"]), setup)
+        for horizon in HORIZONS:
+            target_time = when + horizon
+            if target_time > moment:
                 continue
-            gross = (mark - entry) / entry
-            snapshot = {
-                "net": gross - float(ESTIMATED_ROUNDTRIP_COST),
-                "mfe": max(0.0, _finite(features.get("mfe"))),
-                "mae": max(0.0, _finite(features.get("mae"))),
-                "giveback": max(0.0, _finite(features.get("mfe")) - max(gross, 0.0)),
-                "age_min": max(0.0, when - entered) / 60.0,
-            }
-            x = vector(snapshot, str(state["symbol"]), setup)
-            for horizon in HORIZONS:
-                target_time = when + horizon
-                if target_time > moment:
-                    continue
-                close = None
-                for opened, _op, _hi, _lo, px in bars:
-                    if opened <= target_time < opened + 60.0 and opened + 60.0 <= moment + 1e-6 and px > 0:
-                        close = float(px)
-                        break
-                if close is None:
-                    continue
-                change = close / entry - mark / entry
-                if math.isfinite(change):
-                    labels.append((str(state["opportunity"]), when, horizon, change, x))
+            close = None
+            for opened, _op, _hi, _lo, px in bars:
+                if opened <= target_time < opened + 60.0 and opened + 60.0 <= moment + 1e-6 and px > 0:
+                    close = float(px)
+                    break
+            if close is None:
+                continue
+            change = close / entry - mark / entry
+            if math.isfinite(change):
+                labels.append((str(state["opportunity"]), when, horizon, change, x))
     if not labels:
         return 0
     conn = sqlite3.connect(db_path, timeout=30)

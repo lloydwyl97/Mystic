@@ -710,6 +710,47 @@ def _inline_causal_paper_models(
     return computed
 
 
+def _continuation_rank_adjustment(market_path, sig, decision: float) -> float:
+    """Entry-state continuation advantage from the same reader the exit uses.
+
+    The value is added to the existing rank. A missing forecast adds nothing.
+    A negative forecast lowers the candidate and does not remove it.
+    """
+    if market_path is None or not Path(market_path).is_file() or Path(market_path).stat().st_size <= 0:
+        return 0.0
+    try:
+        from backend.config.trading_economics import TAKER_FEE
+        from backend.services.paper_position_management import continuation_terminal
+
+        cost = 2.0 * float(TAKER_FEE)
+        price = float(getattr(sig, "close_price", 0.0) or 0.0)
+        if not math.isfinite(price) or price <= 0:
+            price = 1.0
+        terminal = continuation_terminal(
+            str(market_path),
+            engine_id=str(getattr(sig, "engine_id", "") or ""),
+            symbol=str(getattr(sig, "symbol", "") or ""),
+            setup=str(getattr(sig, "setup", "") or ""),
+            entry=price,
+            mark=price,
+            unrealized_net=-cost,
+            mfe=0.0,
+            mae=0.0,
+            high_water=price,
+            age_sec=0.0,
+            now=float(decision),
+        )
+    except Exception:
+        return 0.0
+    if terminal is None:
+        return 0.0
+    try:
+        advantage = float(terminal) + cost
+    except (TypeError, ValueError):
+        return 0.0
+    return advantage if math.isfinite(advantage) else 0.0
+
+
 def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None):
     """Score and order all paper candidates using active adaptive + MTF intelligence; never veto or shadow-fallback."""
     if not signals:
@@ -821,7 +862,8 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             market_mtf_map=market_mtf_map,
         )
         role_learned_adj, role_samples = get_active_paper_role_adjustment(role_dbs, sig.symbol, eng_family, mtf_ctx) if role_dbs else (0.0, 0)
-        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj)
+        continuation_adv = _continuation_rank_adjustment(market_path, sig, float(decision))
+        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + continuation_adv
 
         entry_audit = {
             "prediction_id": pred_id,
@@ -830,6 +872,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             "mtf_live_adjustment": mtf_live_adj,
             "role_learned_adjustment": role_learned_adj,
             "role_learned_samples": role_samples,
+            "continuation_advantage": continuation_adv,
             "predictive_sd": uncertainty,
             "n": n,
             "sealed_at": sealed_at,
@@ -1356,7 +1399,7 @@ class VerifiedPaper:
                 str(self.market),
                 engine_id=engine,
                 symbol=symbol,
-                setup=exit_setup,
+                setup=setup,
                 entry=price,
                 mark=mark,
                 unrealized_net=unrealized,

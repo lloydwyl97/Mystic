@@ -136,6 +136,36 @@ def test_paper_priority_uses_causal_scores_without_structural_fallback_and_survi
     assert snap["engines"][paper.DAY]["adaptive_reorders"] == 1
 
 
+def test_continuation_reorders_without_dropping_a_candidate(tmp_path, monkeypatch):
+    learning = tmp_path / "learning.db"
+    decision = 1796000100
+
+    def candidate(symbol, id_, setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP):
+        return SimpleNamespace(symbol=f"{symbol}USDT", opportunity_id=id_, setup=setup, score=0.0, engine_id="DAY_V2", close_price=100.0)
+
+    eth, sol, btc = candidate("ETH", "eth"), candidate("SOL", "sol"), candidate("BTC", "btc", signals.DAY_PAPER_BTC_SETUP)
+    with closing(sqlite3.connect(learning)) as db, db:
+        db.executescript(FORECAST_SCHEMA)
+        for symbol, estimate, sealed in (("ETH", -0.02, decision - 1), ("SOL", -0.01, decision), ("BTC", -0.05, decision - 1)):
+            strategy = "DAY_BTC_IMPULSE" if symbol == "BTC" else "DAY"
+            paper_model = {"n": int(symbol != "BTC"), "training_ids": [] if symbol == "BTC" else ["trained"], "estimate": estimate, "predictive_sd": 0.05}
+            model = json.dumps({paper.PAPER_POSTERIOR: paper_model})
+            db.execute(
+                "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+                (paper.FORECAST_SPEC, strategy, symbol, decision, decision - 60, decision - 20, sealed, "[]", -estimate, model, "[]", "digest"),
+            )
+
+    def adjustment(_path, sig, _decision):
+        return {"eth": 0.05, "sol": -0.04, "btc": 0.0}[sig.opportunity_id]
+
+    monkeypatch.setattr(paper, "_continuation_rank_adjustment", adjustment)
+    _policy, order, audit = paper._paper_priority(learning, [eth, sol, btc], decision)
+    assert [sig.opportunity_id for sig in order] == ["eth", "sol", "btc"]
+    assert set(audit) == {"eth", "sol", "btc"}
+    assert audit["eth"]["continuation_advantage"] == 0.05
+    assert audit["sol"]["continuation_advantage"] < 0
+
+
 @pytest.mark.asyncio
 async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, paper_mode, monkeypatch):
     from backend.services.day_v2 import config
