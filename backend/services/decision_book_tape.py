@@ -594,7 +594,12 @@ def _ensure_table_at(db_path: str) -> None:
 
 
 def executable_bid_between(db_path: str, symbol: str, start: float, end: float) -> float | None:
-    """First stored paper bid in ``[start, end]``. None when no executable bid was kept."""
+    """Prefer observed bids; fall back only to attributed primary-ledger sell fills.
+
+    Earlier anonymous fill rows may have originated from the comparison arm
+    or a transaction that never committed. Preserve them, but do not use
+    them as executable continuation evidence.
+    """
     try:
         sym = _bus(symbol)
         if not sym:
@@ -607,10 +612,15 @@ def executable_bid_between(db_path: str, symbol: str, start: float, end: float) 
                 f"""
                 SELECT best_bid FROM {TABLE}
                 WHERE book_source IN ({",".join("?" for _ in EXECUTABLE_BID_SOURCES)}) AND symbol=? AND best_bid>0 AND ts_utc>=? AND ts_utc<=?
+                  AND (book_source=? OR (
+                      engine IN ('DAY_V2','SCALP_V2')
+                      AND UPPER(selected_action)='FILL_SELL'
+                      AND extras_json NOT LIKE '%||%'
+                  ))
                 ORDER BY CASE book_source WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, ts_utc
                 LIMIT 1
                 """,
-                (*EXECUTABLE_BID_SOURCES, sym, lo, hi, EXECUTABLE_QUOTE_SOURCE, EXECUTABLE_BOOK_SOURCE),
+                (*EXECUTABLE_BID_SOURCES, sym, lo, hi, EXECUTABLE_QUOTE_SOURCE, EXECUTABLE_QUOTE_SOURCE, EXECUTABLE_BOOK_SOURCE),
             ).fetchone()
         finally:
             conn.close()

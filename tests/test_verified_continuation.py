@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import time
+from types import SimpleNamespace
 
 from backend.services.scalp_v2 import verified_continuation as vc
 
@@ -119,3 +120,57 @@ def test_vectors_record_the_setup() -> None:
     assert list(lead) != list(cap)
     assert lead[vc.FEATURES.index("setup_BTC_LEAD_LAG_SCALP")] == 1.0
     assert cap[vc.FEATURES.index("setup_CAPITULATION_FLUSH_REBOUND")] == 1.0
+
+
+def test_anonymous_historical_fill_is_not_executable_learning_evidence(tmp_path):
+    from backend.services.decision_book_tape import executable_bid_between, record_paper_executable
+
+    market = str(tmp_path / "market.db")
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE sentinel (id INTEGER)")
+    stamp = 1_800_000_000.0
+    assert record_paper_executable(market, symbol="BTCUSDT", ts=stamp, bid=80.0, role="fill_sell", source="paper_executable_fill")
+    assert executable_bid_between(market, "BTCUSDT", stamp, stamp + 10) is None
+    assert record_paper_executable(market, symbol="BTCUSDT", ts=stamp + 1, bid=100.0, role="fill_SELL", opportunity="primary-lot", engine="SCALP_V2", source="paper_executable_fill")
+    assert executable_bid_between(market, "BTCUSDT", stamp, stamp + 10) == 100.0
+
+
+def test_corrected_model_refolds_without_overwriting_old_payload(tmp_path):
+    from backend.services.adaptive_learning import current_economic_version
+    from backend.services.decision_book_tape import record_paper_executable
+
+    _book(tmp_path, setup="BTC_LEAD_LAG_SCALP", entry=1.0, mark=1.0, later=1.01)
+    market = str(tmp_path / "mystic_trading.db")
+    old_key = f"scalp_verified_continuation@{current_economic_version(vc.ENGINE)}"
+    old_payload = '{"version":"SCALP_VERIFIED_CONTINUATION_V2"}'
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE adaptive_linear_model (engine_id TEXT, model TEXT, payload TEXT, updated_at TEXT, PRIMARY KEY(engine_id, model))")
+        db.execute("INSERT INTO adaptive_linear_model VALUES (?,?,?,?)", (vc.ENGINE, old_key, old_payload, "old"))
+    opened = 1_700_000_040.0
+    assert record_paper_executable(market, symbol="XRPUSDT", ts=opened + 150, bid=1.01, ask=1.011, role="quote")
+    assert vc.fold(market, now=opened + 200) == 1
+    assert vc.fold(market, now=opened + 200) == 0
+    with sqlite3.connect(market) as db:
+        assert db.execute("SELECT payload FROM adaptive_linear_model WHERE model=?", (old_key,)).fetchone()[0] == old_payload
+    assert vc.load_model(market)["version"] == vc.VERSION
+    assert vc._key() != old_key
+    from backend.services.paper_position_management import continuation_terminal
+    from backend.services.verified_paper_execution import _continuation_rank_adjustment
+
+    terminal = continuation_terminal(
+        market,
+        engine_id=vc.ENGINE,
+        symbol="XRPUSDT",
+        setup="BTC_LEAD_LAG_SCALP",
+        entry=1.0,
+        mark=1.0,
+        unrealized_net=-0.0004,
+        mfe=0.0,
+        mae=0.0,
+        high_water=1.0,
+        age_sec=30.0,
+        now=opened + 200,
+    )
+    assert terminal is not None and terminal > -0.0004
+    signal = SimpleNamespace(engine_id=vc.ENGINE, symbol="XRPUSDT", setup="BTC_LEAD_LAG_SCALP", close_price=1.0)
+    assert _continuation_rank_adjustment(market, signal, opened + 200) is not None

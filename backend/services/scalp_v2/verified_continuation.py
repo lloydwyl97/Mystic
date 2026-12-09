@@ -17,8 +17,8 @@ from typing import Any
 
 import numpy as np
 
-MODEL = "scalp_verified_continuation"
-VERSION = "SCALP_VERIFIED_CONTINUATION_V2"
+MODEL = "scalp_verified_continuation_v3"
+VERSION = "SCALP_VERIFIED_CONTINUATION_V3"
 ENGINE = "SCALP_V2"
 SETUPS = ("BTC_LEAD_LAG_SCALP", "CAPITULATION_FLUSH_REBOUND", "PAPER_BTC_60M_CAPITULATION")
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
@@ -26,7 +26,7 @@ HORIZONS = (120, 300, 600, 1800)
 _PATH = ("net", "mfe", "mae", "giveback", "age_log")
 FEATURES = ("bias", *_PATH, *(f"sym_{s}" for s in SYMBOLS), *(f"setup_{s}" for s in SETUPS))
 _PRIOR = 8.0
-_LOG = "scalp_verified_continuation_log_v2"
+_LOG = "scalp_verified_continuation_log_v3"
 
 
 def covers(setup: str) -> bool:
@@ -158,7 +158,9 @@ def fold(db_path: str, *, now: float | None = None) -> int:
     """Fold closed-horizon labels from verified SCALP paper decisions. Each label once."""
     from backend.config.trading_economics import TAKER_FEE
     from backend.services.decision_book_tape import backfill_executable_fills, executable_bid_between
+    from backend.services.verified_alpha_signals import SCALP_VERIFIED_MAX_HOLD_MIN
 
+    hold_sec = float(SCALP_VERIFIED_MAX_HOLD_MIN) * 60.0
     paper = Path(db_path).resolve().with_name("verified_paper_execution.db")
     if not paper.is_file():
         return 0
@@ -237,9 +239,14 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         x = vector(snapshot, str(state["symbol"]), setup)
         for horizon in HORIZONS:
             target_time = when + horizon
-            if target_time > moment:
+            if target_time > moment or target_time > entered + hold_sec:
                 continue
-            bid = executable_bid_between(db_path, str(state["symbol"]), target_time, min(moment, target_time + 90.0))
+            bid = executable_bid_between(
+                db_path,
+                str(state["symbol"]),
+                target_time,
+                min(moment, target_time + 90.0, entered + hold_sec),
+            )
             if bid is None or bid <= 0:
                 continue
             change = bid / entry - mark / entry
@@ -264,14 +271,19 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         conn.execute(
             f"""
             CREATE TABLE IF NOT EXISTS {_LOG} (
+                model_key TEXT NOT NULL,
                 opportunity TEXT NOT NULL,
                 snapshot_time REAL NOT NULL,
                 horizon INTEGER NOT NULL,
-                PRIMARY KEY (opportunity, snapshot_time, horizon)
+                PRIMARY KEY (model_key, opportunity, snapshot_time, horizon)
             )
             """
         )
-        row = conn.execute("SELECT payload FROM adaptive_linear_model WHERE engine_id=? AND model=?", (ENGINE, _key())).fetchone()
+        # Serialize the read-modify-write with the identity insert so
+        # overlapping learner cycles cannot overwrite each other's updates.
+        conn.execute("BEGIN IMMEDIATE")
+        model_key = _key()
+        row = conn.execute("SELECT payload FROM adaptive_linear_model WHERE engine_id=? AND model=?", (ENGINE, model_key)).fetchone()
         try:
             payload = json.loads(row[0]) if row and row[0] else _blank()
         except (TypeError, ValueError):
@@ -281,8 +293,8 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         horizons = payload.setdefault("horizons", {})
         for opportunity, when, horizon, change, x in labels:
             cur = conn.execute(
-                f"INSERT OR IGNORE INTO {_LOG} (opportunity, snapshot_time, horizon) VALUES (?,?,?)",
-                (opportunity, when, horizon),
+                f"INSERT OR IGNORE INTO {_LOG} (model_key, opportunity, snapshot_time, horizon) VALUES (?,?,?,?)",
+                (model_key, opportunity, when, horizon),
             )
             if cur.rowcount != 1:
                 continue
@@ -297,7 +309,7 @@ def fold(db_path: str, *, now: float | None = None) -> int:
                 VALUES (?, ?, ?, ?)
                 ON CONFLICT(engine_id, model) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
                 """,
-                (ENGINE, _key(), json.dumps(payload, separators=(",", ":")), f"{moment:.3f}"),
+                (ENGINE, model_key, json.dumps(payload, separators=(",", ":")), f"{moment:.3f}"),
             )
         conn.commit()
     except sqlite3.Error:
