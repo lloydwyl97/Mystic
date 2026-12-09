@@ -82,3 +82,24 @@ def test_snapshot_uses_depth_cache_not_rest():
     assert book["best_ask"] == 100.1
     assert book["bid_qty_top5"] == 5.0
     assert book["ask_qty_top5"] == 5.5
+
+def test_executable_quote_reads_only_header_and_records_observed_age(monkeypatch, tmp_path):
+    import sqlite3
+    from pathlib import Path
+
+    path = tmp_path / "market.db"
+    with sqlite3.connect(path) as conn:
+        conn.execute("CREATE TABLE sentinel (value TEXT)")
+
+    def reject_whole_file_read(*args, **kwargs):
+        raise AssertionError("quote capture must never read the whole database")
+
+    monkeypatch.setattr(Path, "read_bytes", reject_whole_file_read)
+    assert dbt.record_paper_executable(
+        str(path), symbol="BTCUSDT", ts=1_800_000_000.0,
+        bid=100.0, ask=100.1, book_age_sec=0.2,
+    )
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(
+            f"SELECT best_bid, best_ask, book_age_sec FROM {dbt.TABLE}"
+        ).fetchone() == (100.0, 100.1, 0.2)

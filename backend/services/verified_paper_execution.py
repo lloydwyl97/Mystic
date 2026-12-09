@@ -346,7 +346,7 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
             fills: dict[str, list[tuple]] = {}
             for leg in db.execute("SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup FROM paper_trades ORDER BY filled, id"):
                 fills.setdefault(str(leg[0]), []).append(tuple(leg))
-            from backend.services.paper_position_management import counts_for_fixed_horizon
+            from backend.services.paper_position_management import STRUCTURE_SETUPS, counts_for_fixed_horizon
 
             q_dec = "SELECT opportunity, engine_id, symbol, setup, decision_at, observed_at FROM paper_decisions WHERE result='PAPER_FILLED' AND decision_at<? ORDER BY decision_at, opportunity"
             for drow in db.execute(q_dec, (before,)):
@@ -380,7 +380,11 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 net_return = net_usd / basis
                 closed_at = last_fill
                 price_basis = "executable_fill"
-                if not counts_for_fixed_horizon(db, opp):
+                # A structure setup has its own managed lifecycle, not the verified
+                # 60-minute lead-lag contract. Its active setup posterior must learn
+                # the actual net of that completed policy, not a hypothetical mark.
+                structure_policy = str(drow[1]) == DAY and str(drow[3]) in STRUCTURE_SETUPS
+                if not structure_policy and not counts_for_fixed_horizon(db, opp):
                     from backend.services.paper_position_management import horizon_mark_return, verified_horizon_seconds
 
                     if market_path is None:
@@ -1133,8 +1137,7 @@ class VerifiedPaper:
         return int(cur.lastrowid or 0)
 
     async def _record_universe_quotes(self) -> None:
-        """Store a live book for every tradable coin. Does not require an open position."""
-        now = time.time()
+        """Store a fresh observed book for every tradable coin, even while flat."""
         for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
             try:
                 book = await self._shared_book(symbol, priority="exit")
@@ -1146,16 +1149,21 @@ class VerifiedPaper:
             try:
                 from backend.services.decision_book_tape import record_paper_executable
 
+                observed_at = time.time()
+                freshness = assess_book_freshness(symbol, book, now=observed_at)
+                if freshness["freshness_result"] != FRESHNESS_FRESH:
+                    continue
                 record_paper_executable(
                     str(self.market),
                     symbol=symbol,
-                    ts=now,
+                    ts=observed_at,
                     bid=float(book.bids[0][0]),
                     ask=float(book.asks[0][0]),
                     role="quote",
                     source="paper_executable_quote",
                     bid_qty=_book_liquidity(book.bids),
                     ask_qty=_book_liquidity(book.asks),
+                    book_age_sec=freshness["book_age_ms"] / 1000.0,
                 )
             except Exception:
                 logger.debug("EXECUTABLE_QUOTE_RECORD_FAILED symbol=%s", symbol, exc_info=True)
@@ -1438,7 +1446,11 @@ class VerifiedPaper:
             if symbol not in cache:
                 cache[symbol] = await self._shared_book(symbol, priority="exit")
             book = cache[symbol]
-            if not book or not book.bids or not book.asks or assess_book_freshness(symbol, book)["freshness_result"] != FRESHNESS_FRESH:
+            if not book or not book.bids or not book.asks:
+                continue
+            observed_at = time.time()
+            freshness = assess_book_freshness(symbol, book, now=observed_at)
+            if freshness["freshness_result"] != FRESHNESS_FRESH:
                 continue
             try:
                 from backend.services.decision_book_tape import record_paper_executable
@@ -1446,7 +1458,7 @@ class VerifiedPaper:
                 record_paper_executable(
                     str(self.market),
                     symbol=symbol,
-                    ts=now,
+                    ts=observed_at,
                     bid=float(book.bids[0][0]),
                     ask=float(book.asks[0][0]),
                     role="quote",
@@ -1455,6 +1467,7 @@ class VerifiedPaper:
                     source="paper_executable_quote",
                     bid_qty=_book_liquidity(book.bids),
                     ask_qty=_book_liquidity(book.asks),
+                    book_age_sec=freshness["book_age_ms"] / 1000.0,
                 )
             except Exception:
                 logger.debug("EXECUTABLE_MARK_RECORD_FAILED", exc_info=True)

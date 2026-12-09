@@ -30,3 +30,9 @@
    - Maintain `BTCUSDT`, `ETHUSDT`, `SOLUSDT`, and `XRPUSDT` as the tradable universe.
    - Preserve existing strategies, models, filters, thresholds, stops, horizons, sizing, and financial safeguards unless explicitly directed otherwise.
    - Never delete historical learning data.
+
+6. **Continuous Development and Learning (owner directive, December 9, 2026)**:
+   - Never freeze the architecture, active intelligence, learning, or development as a substitute for resolving demonstrated defects or economic failure.
+   - Preserve working functionality. Reproduce defects from the actual code and runtime evidence, make targeted repairs, and validate them before deployment.
+   - Immutable historical measurements and independent evaluation partitions are evidence, not a freeze of the active system.
+   - Keep active adaptive paper authority, both engines, the four-coin universe, existing authorized risk protections, and historical records intact. No shadow modes, real-money orders, forced trades, or account resets.

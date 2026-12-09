@@ -270,4 +270,6 @@ Functional readiness: the paper system collects executable quotes for all four c
 
 Economic validation: fail. The live books are net negative after costs. The isolated BTC and reversal studies do not justify a new entry rule.
 
+## Owner clarification — December 9, 2026
 
+The prior architecture-freeze directive is withdrawn. This is a historical record of the measured results, not a restriction on continuing targeted development, repair, or adaptive learning. Economic validation remains failed. Continuous paper-only adaptive operation is required; independent evaluation partitions remain immutable for valid measurement.
