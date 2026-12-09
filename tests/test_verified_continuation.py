@@ -68,6 +68,51 @@ def test_lead_lag_and_capitulation_learn_separately(tmp_path) -> None:
     assert vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", aged) is None
 
 
+def test_news_collector_stays_off_until_approved(monkeypatch) -> None:
+    from backend.services.ai_active_sentiment_collector import news_activation_status, news_collector_approved
+
+    monkeypatch.delenv("MYSTIC_NEWS_COLLECTOR", raising=False)
+    assert news_collector_approved() is False
+    assert news_activation_status()["news_activation"] == "pending_approval"
+    assert news_activation_status()["news_process"] == "market_context"
+    monkeypatch.setenv("MYSTIC_NEWS_COLLECTOR", "true")
+    assert news_collector_approved() is True
+
+
+def test_quotes_are_kept_apart_from_fills(tmp_path) -> None:
+    from backend.services.decision_book_tape import executable_bid_between, record_paper_executable
+
+    db = str(tmp_path / "market.db")
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE keep (id INTEGER)")
+    conn.commit()
+    conn.close()
+    ts = 1_700_000_100.0
+    for offset, symbol in enumerate(("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")):
+        assert record_paper_executable(
+            db,
+            symbol=symbol,
+            ts=ts + offset,
+            bid=100.0 + offset,
+            ask=100.2 + offset,
+            role="quote",
+            bid_qty=3.0,
+            ask_qty=4.0,
+        )
+        assert record_paper_executable(
+            db,
+            symbol=symbol,
+            ts=ts + offset,
+            bid=90.0 + offset,
+            role="fill_sell",
+            source="paper_executable_fill",
+            opportunity="hist",
+        )
+    # The observed book is the liquidation quote. The older fill is a different price.
+    assert executable_bid_between(db, "BTCUSDT", ts, ts + 1) == 100.0
+    assert executable_bid_between(db, "XRPUSDT", ts + 3, ts + 4) == 103.0
+
+
 def test_vectors_record_the_setup() -> None:
     lead = vc.vector({"net": 0.0, "mfe": 0.0, "mae": 0.0, "giveback": 0.0, "age_min": 1.0}, "BTCUSDT", "BTC_LEAD_LAG_SCALP")
     cap = vc.vector({"net": 0.0, "mfe": 0.0, "mae": 0.0, "giveback": 0.0, "age_min": 1.0}, "BTCUSDT", "CAPITULATION_FLUSH_REBOUND")

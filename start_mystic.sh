@@ -449,6 +449,7 @@ run_core_stack() {
     sleep 2
     start_portfolio truncate || return 1
     sleep 2
+    # News stays inside this supervised process. It does not fetch until MYSTIC_NEWS_COLLECTOR=true.
     start_ai_context || return 1
     sleep 1
     start_learning || return 1

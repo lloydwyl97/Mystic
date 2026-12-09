@@ -112,7 +112,7 @@ RETENTION_POLICIES: tuple[RetentionPolicy, ...] = (
     RetentionPolicy("ai_rank_snapshots", "created_at", 14, "iso_utc"),
     RetentionPolicy("scalp_rejects", "created_at", 7, "iso_utc"),
     RetentionPolicy("ai_feature_samples", "created_at", 14, "iso_utc"),
-    RetentionPolicy("decision_book_tape", "ts_utc", 14, "iso_utc", "COALESCE(book_source,'') != 'paper_executable'"),
+    RetentionPolicy("decision_book_tape", "ts_utc", 14, "iso_utc", "COALESCE(book_source,'') NOT LIKE 'paper_executable%'"),
     RetentionPolicy("day_decision_group_records", "created_at", 90, "iso_utc"),
     RetentionPolicy("day_decision_candidate_records", "created_at", 90, "iso_utc"),
     RetentionPolicy("day_decision_feature_artifacts", "created_at", 90, "iso_utc"),

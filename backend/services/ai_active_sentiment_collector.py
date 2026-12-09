@@ -97,6 +97,27 @@ def _base(symbol_bus: str) -> str:
     return s or "BTC"
 
 
+def news_collector_approved() -> bool:
+    """News fetches stay off until the owner sets MYSTIC_NEWS_COLLECTOR.
+
+    The collector loop itself stays inside the supervised market-context process.
+    Fear-and-greed and the other already running sources are not this switch.
+    """
+    return str(os.getenv("MYSTIC_NEWS_COLLECTOR", "")).strip().lower() in {"1", "true", "yes", "on"}
+
+
+def news_activation_status() -> dict[str, str]:
+    """Freshness report for the news switch. Does not fetch."""
+    approved = news_collector_approved()
+    return {
+        "news_activation": "approved" if approved else "pending_approval",
+        "news_process": "market_context",
+        "news_interval_sec": str(sentiment_fetch_intervals()["news"]),
+        "redis_status_key": REDIS_SENTIMENT_STATUS_KEY,
+        "sentiment_redis_key": "ai_sentiment",
+    }
+
+
 def _configured_chat_id_masked() -> str:
     raw = (os.getenv("TELEGRAM_CHAT_ID") or "").strip()
     if not raw:
@@ -572,7 +593,9 @@ async def publish_sentiment_status(
         "discord_ts_utc": str(meta.get("ts_utc") or ""),
         "discord_message_count": str(meta.get("message_count") or 0),
         "telegram_active": "yes" if cfg["telegram"]["enabled"] and cfg["telegram"]["configured"] else "no",
-        "news_active": "yes" if cfg["news"]["enabled"] else "no",
+        "news_active": "yes" if cfg["news"]["enabled"] and news_collector_approved() else "no",
+        "news_activation": "approved" if news_collector_approved() else "pending_approval",
+        "news_interval_sec": str(sentiment_fetch_intervals()["news"]),
         "fear_greed_active": "yes",
         "twitter_disabled": "yes",
         "symbols_json": json.dumps({k: {"active": v.get("sentiment_sources_active"), "missing": v.get("sentiment_sources_missing")} for k, v in per_symbol.items()}),
@@ -635,7 +658,11 @@ async def run_sentiment_collection_pass(symbols: list[str] | None = None, redis_
                 cache.reddit_ts = now
 
         news_corpus = cache.news_corpus
-        if _source_fetch_due(cache.news_ts, intervals["news"], has_cache=cache.news_corpus is not None):
+        if not news_collector_approved():
+            from backend.services.news_sentiment import NewsCorpus
+
+            news_corpus = NewsCorpus([], fetch_ok=False, error="pending_approval", ts_utc="", from_cache=False, source="")
+        elif _source_fetch_due(cache.news_ts, intervals["news"], has_cache=cache.news_corpus is not None):
             try:
                 from backend.services.news_sentiment import fetch_news_corpus
 

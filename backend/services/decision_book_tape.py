@@ -14,6 +14,7 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from pathlib import Path
 from typing import Any
 
 from backend.database_schema import DATABASE_PATH
@@ -458,6 +459,9 @@ def record_scalp_cycle(
 
 
 EXECUTABLE_BOOK_SOURCE = "paper_executable"
+EXECUTABLE_QUOTE_SOURCE = "paper_executable_quote"
+EXECUTABLE_FILL_SOURCE = "paper_executable_fill"
+EXECUTABLE_BID_SOURCES = (EXECUTABLE_QUOTE_SOURCE, EXECUTABLE_BOOK_SOURCE, EXECUTABLE_FILL_SOURCE)
 
 
 def record_paper_executable(
@@ -467,11 +471,19 @@ def record_paper_executable(
     ts: float,
     bid: float | None = None,
     ask: float | None = None,
-    role: str = "mark",
+    role: str = "quote",
     opportunity: str = "",
     engine: str = "",
+    source: str | None = None,
+    bid_qty: float | None = None,
+    ask_qty: float | None = None,
 ) -> bool:
-    """Persist a bid or ask that paper actually observed. Never invents the other side."""
+    """Persist one observed book or one confirmed fill. Never invents the missing side.
+
+    ``paper_executable_quote`` is a market book seen at ``ts``.
+    ``paper_executable_fill`` is the price a paper order actually traded.
+    Older rows tagged ``paper_executable`` remain fills copied before the split.
+    """
     try:
         bid_v = _num(bid)
         ask_v = _num(ask)
@@ -480,13 +492,17 @@ def record_paper_executable(
         sym = _bus(symbol)
         if not sym:
             return False
+        path = Path(db_path)
+        if not path.is_file() or path.stat().st_size < 100 or path.read_bytes()[:15] != b"SQLite format 3":
+            return False
+        kind = source or (EXECUTABLE_FILL_SOURCE if str(role).startswith("fill_") else EXECUTABLE_QUOTE_SOURCE)
         stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
-        identity = f"{opportunity}|{role}|{stamp}"
+        identity = f"{kind}|{opportunity}|{role}|{stamp}"
         _ensure_table_at(db_path)
         with connect_rw(db_path) as conn:
             existing = conn.execute(
                 f"SELECT 1 FROM {TABLE} WHERE book_source=? AND symbol=? AND extras_json=? LIMIT 1",
-                (EXECUTABLE_BOOK_SOURCE, sym, identity),
+                (kind, sym, identity),
             ).fetchone()
             if existing:
                 return False
@@ -511,7 +527,7 @@ def record_paper_executable(
                     str(engine or ""),
                     sym,
                     role,
-                    "PAPER_EXECUTABLE",
+                    kind,
                     None,
                     None,
                     None,
@@ -519,13 +535,13 @@ def record_paper_executable(
                     ask_v,
                     mid,
                     spread,
+                    _num(bid_qty),
+                    _num(ask_qty),
                     None,
                     None,
                     None,
                     None,
-                    None,
-                    None,
-                    EXECUTABLE_BOOK_SOURCE,
+                    kind,
                     0.0,
                     identity,
                 ),
@@ -584,10 +600,11 @@ def executable_bid_between(db_path: str, symbol: str, start: float, end: float) 
             row = conn.execute(
                 f"""
                 SELECT best_bid FROM {TABLE}
-                WHERE book_source=? AND symbol=? AND best_bid>0 AND ts_utc>=? AND ts_utc<=?
-                ORDER BY ts_utc LIMIT 1
+                WHERE book_source IN ({",".join("?" for _ in EXECUTABLE_BID_SOURCES)}) AND symbol=? AND best_bid>0 AND ts_utc>=? AND ts_utc<=?
+                ORDER BY CASE book_source WHEN ? THEN 0 WHEN ? THEN 1 ELSE 2 END, ts_utc
+                LIMIT 1
                 """,
-                (EXECUTABLE_BOOK_SOURCE, sym, lo, hi),
+                (*EXECUTABLE_BID_SOURCES, sym, lo, hi, EXECUTABLE_QUOTE_SOURCE, EXECUTABLE_BOOK_SOURCE),
             ).fetchone()
         finally:
             conn.close()
@@ -622,6 +639,7 @@ def backfill_executable_fills(market_db: str, paper_db: str) -> int:
             role=f"fill_{side_u}",
             opportunity=str(opportunity or ""),
             engine=str(engine or ""),
+            source=EXECUTABLE_FILL_SOURCE,
         ):
             written += 1
     return written

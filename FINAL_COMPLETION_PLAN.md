@@ -241,3 +241,33 @@ Functional readiness: the paper loop, executable-quote capture, setup-specific D
 
 Economic validation: fail. DAY −$63.22 on 213 sells, profit factor 0.53. SCALP −$2.47 on 66 sells, profit factor 0.93. No corrected executable-continuation sample has a measured profit.
 
+## Closeout — quotes, news gate, and the isolated proposals
+
+Production before this closeout was `44acee6`.
+
+Every closed minute, verified paper stores a live book for BTC, ETH, SOL, and XRP whether or not a position is open. Each row keeps the observation time, bid, ask, and the visible size on the first five levels. The source is `paper_executable_quote`. A paper fill is a separate row, `paper_executable_fill`, and only the side that traded is filled in. Older copied fills remain under `paper_executable`. None of these rows are removed by the 14-day tape purge. A one-minute close is still not written as a bid.
+
+SCALP continuation reads a later bid from those rows. An observed quote is used before a historical fill. Approximate close labels stay in the old model payload and are not the live forecast. DAY setup posteriors already update from each new close of that setup and are the rank for the next paper decision. That loop is the frozen evaluation path. It does not need a new daily assignment.
+
+The suite for this closeout finished at 3,708 passed and 2 warnings. News fetches now wait for `MYSTIC_NEWS_COLLECTOR=true`. Until then the status field is `pending_approval`, fear-and-greed continues, and no second process is started. Restart of market context is the existing supervision. Sentiment still lands in the Redis key the context process already reads, once news is approved.
+
+Isolated evaluation on stored one-minute bars, non-overlapping, cost 4 bps, prices are closes and are labeled approximate:
+
+| Rule | Dev | Final window from 2026-12-01 |
+|---|---|---|
+| BTC 60m drop of 3%, hold 30m | 8 trades, −50.1 bps, profit factor 0.15 | 15 trades, +20.3 bps, profit factor 1.31 |
+| BTC 60m drop of 4% | 3 trades, +85.3 bps, all wins | 8 trades, +27.8 bps, profit factor 1.62 |
+| BTC 60m drop of 5% | none | 4 trades, +18.4 bps, profit factor 1.54 |
+| Proposed reversal breakout | none | none |
+
+Clock-aligned 15-minute bars: 9 bars fell 2%, and none of those also closed above the prior bar's high. The proposed reversal rule has no historical trades. It is not validated and is not deployed. The 3% BTC rule is unstable across the development and final windows. The 4% alternative is positive on 11 non-overlapping events. That sample is too small, and the prices are closes, so the threshold stays at 3%.
+
+The cooldown and the paper high-water mark were not changed. Principal was not reset.
+
+## Verdict
+
+Functional readiness: the paper system collects executable quotes for all four coins, ranks each DAY setup on its own closes, learns SCALP continuation only from a later executable bid, and keeps news off until `MYSTIC_NEWS_COLLECTOR=true`. `REVERSAL_BREAKOUT` has no validated entry. BTC SCALP still has no fill under the current rule.
+
+Economic validation: fail. The live books are net negative after costs. The isolated BTC and reversal studies do not justify a new entry rule.
+
+

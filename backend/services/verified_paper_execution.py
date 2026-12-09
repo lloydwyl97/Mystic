@@ -152,6 +152,21 @@ def _floor(qty, step):
         return PortfolioEngine._floor_to_step(None, qty, step)
 
 
+def _book_liquidity(levels) -> float | None:
+    """Sum the visible size on the first five book levels. None when the book has no size."""
+    total = 0.0
+    seen = 0
+    for level in list(levels or [])[:5]:
+        try:
+            qty = float(level[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if qty > 0 and math.isfinite(qty):
+            total += qty
+            seen += 1
+    return total if seen else None
+
+
 def _depth_fill(levels, qty, limit, filters, used, *, buy):
     """Walk only executable levels; account for already consumed displayed size."""
     takes = []
@@ -1083,10 +1098,23 @@ class VerifiedPaper:
                 str(self.market),
                 symbol=symbol,
                 ts=time.time(),
-                bid=float(price) if not buy else float(book.bids[0][0]),
-                ask=float(price) if buy else float(book.asks[0][0]),
+                bid=float(book.bids[0][0]),
+                ask=float(book.asks[0][0]),
+                role="quote",
+                engine="",
+                source="paper_executable_quote",
+                bid_qty=_book_liquidity(book.bids),
+                ask_qty=_book_liquidity(book.asks),
+            )
+            record_paper_executable(
+                str(self.market),
+                symbol=symbol,
+                ts=time.time(),
+                bid=None if buy else float(price),
+                ask=float(price) if buy else None,
                 role="fill_buy" if buy else "fill_sell",
                 engine="",
+                source="paper_executable_fill",
             )
         except Exception:
             logger.debug("EXECUTABLE_FILL_RECORD_FAILED", exc_info=True)
@@ -1104,7 +1132,39 @@ class VerifiedPaper:
         )
         return int(cur.lastrowid or 0)
 
+    async def _record_universe_quotes(self) -> None:
+        """Store a live book for every tradable coin. Does not require an open position."""
+        now = time.time()
+        for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
+            try:
+                book = await self._shared_book(symbol, priority="exit")
+            except Exception:
+                logger.debug("EXECUTABLE_QUOTE_BOOK_FAILED symbol=%s", symbol, exc_info=True)
+                continue
+            if not book or not getattr(book, "bids", None) or not getattr(book, "asks", None):
+                continue
+            try:
+                from backend.services.decision_book_tape import record_paper_executable
+
+                record_paper_executable(
+                    str(self.market),
+                    symbol=symbol,
+                    ts=now,
+                    bid=float(book.bids[0][0]),
+                    ask=float(book.asks[0][0]),
+                    role="quote",
+                    source="paper_executable_quote",
+                    bid_qty=_book_liquidity(book.bids),
+                    ask_qty=_book_liquidity(book.asks),
+                )
+            except Exception:
+                logger.debug("EXECUTABLE_QUOTE_RECORD_FAILED symbol=%s", symbol, exc_info=True)
+
     async def entries(self, bar, resolve_ask, cfg):
+        if not enabled():
+            return
+        if self._bar_due(bar):
+            await self._record_universe_quotes()
         async with self.lock:
             if not enabled() or not self._bar_due(bar):
                 return
@@ -1391,9 +1451,12 @@ class VerifiedPaper:
                     ts=now,
                     bid=float(book.bids[0][0]),
                     ask=float(book.asks[0][0]),
-                    role="mark",
+                    role="quote",
                     engine=p["engine_id"],
                     opportunity=p["opportunity"],
+                    source="paper_executable_quote",
+                    bid_qty=_book_liquidity(book.bids),
+                    ask_qty=_book_liquidity(book.asks),
                 )
             except Exception:
                 logger.debug("EXECUTABLE_MARK_RECORD_FAILED", exc_info=True)
