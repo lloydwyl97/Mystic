@@ -245,7 +245,7 @@ Economic validation: fail. DAY −$63.22 on 213 sells, profit factor 0.53. SCALP
 
 Production before this closeout was `44acee6`.
 
-Every closed minute, verified paper stores a live book for BTC, ETH, SOL, and XRP whether or not a position is open. Each row keeps the observation time, bid, ask, and the visible size on the first five levels. The source is `paper_executable_quote`. A paper fill is a separate row, `paper_executable_fill`, and only the side that traded is filled in. Older copied fills remain under `paper_executable`. None of these rows are removed by the 14-day tape purge. A one-minute close is still not written as a bid.
+Every closed minute, verified paper stores a live book for BTC, ETH, SOL, and XRP whether or not a position is open. The paired comparison path records those books too. Each row keeps the observation time, bid, ask, and the visible size on the first five levels. The source is `paper_executable_quote`. A paper fill is a separate row, `paper_executable_fill`, and only the side that traded is filled in. Older copied fills remain under `paper_executable`. None of these rows are removed by the 14-day tape purge. A one-minute close is still not written as a bid.
 
 SCALP continuation reads a later bid from those rows. An observed quote is used before a historical fill. Approximate close labels stay in the old model payload and are not the live forecast. DAY setup posteriors already update from each new close of that setup and are the rank for the next paper decision. That loop is the frozen evaluation path. It does not need a new daily assignment.
 

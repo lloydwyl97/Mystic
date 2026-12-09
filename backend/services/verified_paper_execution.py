@@ -1161,10 +1161,6 @@ class VerifiedPaper:
                 logger.debug("EXECUTABLE_QUOTE_RECORD_FAILED symbol=%s", symbol, exc_info=True)
 
     async def entries(self, bar, resolve_ask, cfg):
-        if not enabled():
-            return
-        if self._bar_due(bar):
-            await self._record_universe_quotes()
         async with self.lock:
             if not enabled() or not self._bar_due(bar):
                 return
@@ -1216,6 +1212,8 @@ class VerifiedPaper:
     async def _entries(self, bar, resolve_ask, cfg, *, inputs=None):
         if not enabled() or not self._bar_due(bar):
             return
+        if not self.structural:
+            await self._record_universe_quotes()
         blocked, candidates = await self._entry_inputs(bar) if inputs is None else inputs
         for engine, structural in candidates.items():
             signals = self._undecided_signals(structural)
