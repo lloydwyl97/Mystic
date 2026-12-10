@@ -388,11 +388,27 @@ def test_verified_paper_hold_updates_the_surface_once(tmp_path) -> None:
     )
     conn.commit()
     conn.close()
+    from backend.services.decision_book_tape import record_paper_executable
+
     _minute_bar(market, entry + 60.0 + 900.0, 101.0)
+    target = entry + 60.0 + 900.0
+    assert record_paper_executable(
+        str(market), symbol="BTCUSDT", ts=target + 10.0,
+        bid=99.0, ask=99.01, role="quote", source="paper_executable_quote",
+    )
     first = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
     second = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
     assert first >= 1
     assert second == 0
+    with sqlite3.connect(market) as db:
+        row = db.execute(
+            "SELECT advantage, label_time, price_basis FROM continuation_advantage_log "
+            "WHERE trade_id='vpaper:OPP' AND horizon=900"
+        ).fetchone()
+    assert row is not None
+    assert abs(row[0] - (-0.01)) < 1e-10
+    assert row[1] == target + 10.0
+    assert row[2] == "observed_bid_mark"
 
 
 def test_day_structure_posterior_learns_realized_net_not_later_candle(tmp_path) -> None:

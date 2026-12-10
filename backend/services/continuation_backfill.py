@@ -967,6 +967,7 @@ class AdvantageLabel:
     advantage: float
     weight: float
     features: dict[str, float]
+    price_basis: str = "legacy_path_estimate"
 
 
 def _safety_price(position: Position) -> float | None:
@@ -1029,10 +1030,10 @@ def _path_features(position: Position, snap: Snapshot, prev_net: float | None) -
     )
 
 
-def advantage_labels_for(position: Position, bars: list[tuple[float, float, float, float, float]], *, as_of: float) -> tuple[list[AdvantageLabel], Counter]:
+def advantage_labels_for(position: Position, bars: list[tuple[float, float, float, float, float]], *, as_of: float, quote_lookup=None) -> tuple[list[AdvantageLabel], Counter]:
     """One label per stored horizon. Missing marks are omitted, not filled in."""
     skipped: Counter = Counter()
-    drafts: list[tuple[Snapshot, int, float, float, dict[str, float]]] = []
+    drafts: list[tuple[Snapshot, int, float, float, dict[str, float], str]] = []
     prev_net: float | None = None
     for snap in position.snapshots:
         if snap.time > as_of:
@@ -1042,6 +1043,23 @@ def advantage_labels_for(position: Position, bars: list[tuple[float, float, floa
         found = False
         for horizon in horizons_for(position.engine):
             marked = _price_at_horizon(position, snap, horizon, bars, as_of=as_of)
+            price_basis = "legacy_path_estimate"
+            if quote_lookup is not None:
+                # Preserve the existing catastrophic-protection counterfactual.
+                # A later market bid cannot erase an earlier estimated safety exit.
+                safety = _safety_price(position)
+                protective_exit = (
+                    marked is not None and safety is not None
+                    and marked[0] <= safety
+                    and marked[1] <= as_of
+                )
+                price_basis = "approximate_safety_exit" if protective_exit else "approximate_path_mark"
+                target = snap.time + horizon
+                if not protective_exit and target <= as_of:
+                    observed = quote_lookup(position.symbol, target, min(as_of, target + 90.0))
+                    if observed is not None:
+                        marked = observed
+                        price_basis = "observed_bid_mark"
             if marked is None:
                 skipped[(position.engine, "horizon_unavailable")] += 1
                 continue
@@ -1053,7 +1071,7 @@ def advantage_labels_for(position: Position, bars: list[tuple[float, float, floa
             if not math.isfinite(advantage):
                 skipped[(position.engine, "non_finite_label")] += 1
                 continue
-            drafts.append((snap, horizon, label_time, advantage, features))
+            drafts.append((snap, horizon, label_time, advantage, features, price_basis))
             found = True
         if not found:
             skipped[(position.engine, "snapshot_without_future")] += 1
@@ -1071,7 +1089,7 @@ def advantage_labels_for(position: Position, bars: list[tuple[float, float, floa
     total = sum(gap_of[moment] for moment in present)
     counts: Counter = Counter(item[0].time for item in drafts)
     labels: list[AdvantageLabel] = []
-    for snap, horizon, label_time, advantage, features in drafts:
+    for snap, horizon, label_time, advantage, features, price_basis in drafts:
         share = (gap_of[snap.time] / total) / counts[snap.time] if total else 0.0
         labels.append(
             AdvantageLabel(
@@ -1086,6 +1104,7 @@ def advantage_labels_for(position: Position, bars: list[tuple[float, float, floa
                 advantage=advantage,
                 weight=share,
                 features=features,
+                price_basis=price_basis,
             )
         )
     return labels, skipped
@@ -1582,8 +1601,8 @@ def fold_advantages_once(db_path: str, labels: list[AdvantageLabel]) -> int:
                     """
                     INSERT OR IGNORE INTO continuation_advantage_log (
                         engine_id, trade_id, snapshot_time, horizon, symbol, setup, regime,
-                        features_json, advantage, weight, label_time, feature_version
-                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+                        features_json, advantage, weight, label_time, feature_version, price_basis
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
                     """,
                     (
                         item.engine,
@@ -1598,6 +1617,7 @@ def fold_advantages_once(db_path: str, labels: list[AdvantageLabel]) -> int:
                         float(item.weight),
                         float(item.label_time),
                         ADVANTAGE_VERSION,
+                        item.price_basis,
                     ),
                 )
                 if cur.rowcount == 1:
@@ -1732,8 +1752,26 @@ def fold_verified_paper_advantages(market_db: str, *, now: float | None = None) 
         span[position.symbol] = (min(start, position.entry_time), max(end, moment))
     bars_cache = {symbol: ohlcv_bars_1m(market_db, symbol, start, end + 120.0) for symbol, (start, end) in span.items()}
     labels: list[AdvantageLabel] = []
+    from backend.services.decision_book_tape import observed_quote_bid_between
+
+    quote_cache = {}
+
+    def quote_lookup(symbol, start, end):
+        key = (symbol, start, end)
+        if key not in quote_cache:
+            quote_cache[key] = observed_quote_bid_between(market_db, symbol, start, end)
+        return quote_cache[key]
+
     for position in positions:
-        found, _skipped = advantage_labels_for(position, bars_cache.get(position.symbol, []), as_of=moment)
+        # A closed-bar approximation remains available for historical
+        # periods without book coverage; do not consume an unfinished candle.
+        closed_bars = [
+            bar for bar in bars_cache.get(position.symbol, [])
+            if bar[0] + 60.0 <= moment
+        ]
+        found, _skipped = advantage_labels_for(
+            position, closed_bars, as_of=moment, quote_lookup=quote_lookup,
+        )
         labels.extend(found)
     if not labels:
         return 0

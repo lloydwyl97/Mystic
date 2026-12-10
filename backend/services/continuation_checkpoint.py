@@ -71,6 +71,7 @@ def ensure_event_columns(conn: sqlite3.Connection) -> None:
         ("weight", "REAL"),
         ("label_time", "REAL"),
         ("feature_version", "TEXT"),
+        ("price_basis", "TEXT"),
     ):
         if name not in have:
             conn.execute(f"ALTER TABLE continuation_advantage_log ADD COLUMN {name} {decl}")
