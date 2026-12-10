@@ -416,3 +416,30 @@ def test_day_structure_posterior_learns_realized_net_not_later_candle(tmp_path) 
         assert rows[0]["price_basis"] == "executable_fill"
         assert rows[0]["closed_at"] == entry + 600.0
         assert abs(rows[0]["net_return"] - (-10.0 / 100.05)) < 1e-10
+
+def test_early_managed_horizon_prefers_observed_bid_to_candle(tmp_path) -> None:
+    from backend.config.trading_economics import TAKER_FEE
+    from backend.services.decision_book_tape import record_paper_executable
+    from backend.services.verified_paper_execution import _closed_paper_roundtrips
+
+    paper = tmp_path / "paper.db"
+    market = tmp_path / "market.db"
+    entry = 1_700_000_000.0
+    horizon = entry + 3600.0
+    _paper_book(paper, exit_reason="DAY_V2_LEARNED_CONTINUATION", exit_price=90.0, exit_pnl=-10.0)
+    _minute_bar(market, horizon, 110.0)
+    assert record_paper_executable(
+        str(market), symbol="BTCUSDT", ts=horizon + 10,
+        bid=95.0, ask=95.01, role="quote", source="paper_executable_quote",
+    )
+    assert record_paper_executable(
+        str(market), symbol="BTCUSDT", ts=horizon + 5,
+        bid=80.0, role="fill_SELL", opportunity="other",
+        engine="DAY_V2", source="paper_executable_fill",
+    )
+    rows = _closed_paper_roundtrips(paper, horizon + 120.0, market)
+    assert len(rows) == 1
+    assert rows[0]["price_basis"] == "observed_bid_mark"
+    assert rows[0]["closed_at"] == horizon + 10
+    assert abs(rows[0]["net_return"] - (95.0 * (1 - TAKER_FEE) - 100.05) / 100.05) < 1e-10
+    assert not _closed_paper_roundtrips(paper, horizon + 9.0, market)

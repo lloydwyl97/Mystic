@@ -385,12 +385,11 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 # the actual net of that completed policy, not a hypothetical mark.
                 structure_policy = str(drow[1]) == DAY and str(drow[3]) in STRUCTURE_SETUPS
                 if not structure_policy and not counts_for_fixed_horizon(db, opp):
-                    from backend.services.paper_position_management import horizon_mark_return, verified_horizon_seconds
+                    from backend.services.paper_position_management import horizon_mark_return, horizon_quote_return, verified_horizon_seconds
 
                     if market_path is None:
                         continue
-                    rebuilt = horizon_mark_return(
-                        str(market_path),
+                    horizon_args = dict(
                         symbol=sym,
                         entry_time=float(legs[0][5] or 0.0),
                         entry_price=float(legs[0][3] or 0.0),
@@ -399,10 +398,16 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                         horizon_sec=verified_horizon_seconds(str(drow[1] or "")),
                         before=float(before),
                     )
+                    rebuilt = horizon_quote_return(str(market_path), **horizon_args)
+                    price_basis = "observed_bid_mark"
+                    if rebuilt is None:
+                        # Keep the existing approximate historical contract
+                        # explicitly attributed when no observed book exists.
+                        rebuilt = horizon_mark_return(str(market_path), **horizon_args)
+                        price_basis = "approximate_1m_close"
                     if rebuilt is None:
                         continue
                     net_return, closed_at = rebuilt
-                    price_basis = "approximate_1m_close"
                 out.append(
                     {
                         "opportunity": opp,
