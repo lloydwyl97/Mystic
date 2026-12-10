@@ -202,8 +202,8 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
     assert all(s.symbol == "BTCUSDT" and s.setup not in signals.ALL_VERIFIED_SETUPS for s in btc.values())
     assert signals.evaluate_paper_btc_signals(str(market), bar, now_ts=bar + 241) == {}
     monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_: btc)
-    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_: [])
-    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_: [])
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_, **_kw: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_, **_kw: [])
     monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
@@ -298,8 +298,8 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
         paper.DAY: [SimpleNamespace(bar_open_ts=bar - 60), SimpleNamespace(bar_open_ts=bar)],
         paper.SCALP: [SimpleNamespace(bar_open_ts=bar)],
     }
-    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda _: signals[paper.DAY])
-    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda _: signals[paper.SCALP])
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda _, **_kw: signals[paper.DAY])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda _, **_kw: signals[paper.SCALP])
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     seen = []
 
@@ -594,3 +594,30 @@ async def test_completed_partial_exit_training_uses_whole_lot(tmp_path, monkeypa
     assert row["net_profit_pct"] == pytest.approx(-1.04 / 20.02)
     assert row["exit_price"] == pytest.approx(9.5)
     assert row["gross_pnl_pct"] == pytest.approx(-0.05)
+
+@pytest.mark.asyncio
+async def test_all_paper_signal_families_use_shared_decision_bar_cutoff(tmp_path, monkeypatch):
+    from backend.services.day_v2 import config
+    from backend.services import paper_position_management as position_management
+
+    bar = int(time.time()) // 60 * 60 - 120
+    runner = paper.VerifiedPaper(tmp_path / "market.db", cash=100, latency={})
+    seen = {}
+    monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
+    monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
+    monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_: {})
+
+    def evaluator(name):
+        def evaluate(*args, now_ts):
+            seen[name] = now_ts
+            return []
+        return evaluate
+
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", evaluator("DAY"))
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", evaluator("SCALP"))
+    monkeypatch.setattr(position_management, "structure_day_signals", evaluator("structure"))
+    monkeypatch.setattr(position_management, "discovery_day_signals", evaluator("discovery"))
+    blocked, candidates = await runner._entry_inputs(bar)
+    assert not blocked
+    assert set(candidates) == {paper.DAY, paper.SCALP}
+    assert seen == dict.fromkeys(("DAY", "SCALP", "structure", "discovery"), bar + 60.0)
