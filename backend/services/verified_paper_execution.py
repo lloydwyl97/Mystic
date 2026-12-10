@@ -1189,12 +1189,16 @@ class VerifiedPaper:
         from backend.services.day_v2.config import DAY_V2_ENABLED
 
         blocked = await asyncio.to_thread(_operator_blocks, self.market)
+        # The shared bar clock can lag the freshest individual symbol. A
+        # decision stamped at bar+60 must not use any subsequently closed bar.
+        # BTC already caps its data at bar+60 and retains its wall-clock check.
+        decision_cutoff = min(time.time(), float(bar) + 60.0)
         btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar)
         candidates = {}
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
-            signals = await asyncio.to_thread(evaluator, str(self.market))
+            signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=decision_cutoff)
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
             if engine in btc:
                 signals.append(btc[engine])
@@ -1203,7 +1207,13 @@ class VerifiedPaper:
             from backend.services.paper_position_management import discovery_day_signals, structure_day_signals
 
             present = {getattr(sig, "opportunity_id", None) for sig in candidates[DAY]}
-            for extra in (*structure_day_signals(str(self.market), int(bar)), *discovery_day_signals(str(self.market), int(bar))):
+            structure = await asyncio.to_thread(
+                structure_day_signals, str(self.market), int(bar), now_ts=decision_cutoff,
+            )
+            discovery = await asyncio.to_thread(
+                discovery_day_signals, str(self.market), int(bar), now_ts=decision_cutoff,
+            )
+            for extra in (*structure, *discovery):
                 if extra.opportunity_id not in present:
                     candidates[DAY].append(extra)
                     present.add(extra.opportunity_id)
