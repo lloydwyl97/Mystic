@@ -102,6 +102,44 @@ def verified_horizon_seconds(engine_id: str) -> int:
     return 1800 if str(engine_id or "").upper() == "SCALP_V2" else 3600
 
 
+def horizon_quote_return(
+    market_db: str,
+    *,
+    symbol: str,
+    entry_time: float,
+    entry_price: float,
+    quantity: float,
+    entry_fee: float,
+    horizon_sec: int,
+    before: float,
+) -> tuple[float, float] | None:
+    """Fixed-horizon return marked at an observed bid, not a hypothetical fill."""
+    from backend.config.trading_economics import TAKER_FEE
+    from backend.services.decision_book_tape import observed_quote_bid_between
+
+    target = float(entry_time) + int(horizon_sec)
+    if not (entry_price > 0 and quantity > 0 and target < float(before)):
+        return None
+    observed = observed_quote_bid_between(
+        market_db,
+        symbol,
+        target,
+        min(float(before), target + 90.0),
+    )
+    if observed is None:
+        return None
+    bid, label_time = observed
+    # Match the causal cutoff on completed paper fills.
+    if label_time >= float(before):
+        return None
+    basis = quantity * entry_price + max(0.0, entry_fee)
+    proceeds = quantity * bid
+    net = proceeds - proceeds * float(TAKER_FEE) - basis
+    if basis <= 0 or not math.isfinite(net):
+        return None
+    return net / basis, label_time
+
+
 def horizon_mark_return(
     market_db: str,
     *,

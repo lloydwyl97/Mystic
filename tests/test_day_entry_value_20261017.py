@@ -151,6 +151,26 @@ def test_opportunity_labels_fold_once_with_path_weight(tmp_path, monkeypatch):
     assert d["entry_expected_policy_net"] == pytest.approx(-canonical_roundtrip_cost_pct())
 
 
+def test_refused_opportunity_prefers_observed_bid_over_higher_candle(tmp_path, monkeypatch):
+    from backend.services.decision_book_tape import record_paper_executable
+
+    db = _opportunity_db(tmp_path)
+    install_day_surface(db)
+    target = T0 + 900.0
+    assert record_paper_executable(db, symbol="BTCUSDT", ts=target + 10.0, bid=90.0, ask=90.02, role="quote", source="paper_executable_quote")
+    monkeypatch.setattr(cb, "_LAST_FOLD", 0.0)
+    as_of = target + 120.0
+    folded = cb.fold_recent_advantages(db, now=as_of)
+    assert folded == 2
+    with sqlite3.connect(db) as conn:
+        rows = conn.execute("SELECT advantage, label_time, price_basis FROM continuation_advantage_log WHERE horizon=900").fetchall()
+    assert len(rows) == 2
+    for advantage, label_time, basis in rows:
+        assert basis == "observed_bid_mark"
+        assert label_time == target + 10.0
+        assert advantage < 0.0
+
+
 def test_fresh_entry_has_zero_excursion_tilt_while_open_position_uses_ridge(tmp_path):
     db = str(tmp_path / "ridge_fresh.db")
     install_day_surface(db)

@@ -593,6 +593,47 @@ def _ensure_table_at(db_path: str) -> None:
         )
 
 
+def observed_quote_bid_between(
+    db_path: str,
+    symbol: str,
+    start: float,
+    end: float,
+) -> tuple[float, float] | None:
+    """Return the first observed quote bid and its actual timestamp, never a fill.
+
+    The supplied window bounds the observation; the result is a quoted
+    liquidation mark, not proof that a position of arbitrary size could fill.
+    """
+    try:
+        sym = _bus(symbol)
+        if not sym or not (math.isfinite(start) and math.isfinite(end)) or end < start:
+            return None
+        lo = datetime.fromtimestamp(float(start), timezone.utc).isoformat()
+        hi = datetime.fromtimestamp(float(end), timezone.utc).isoformat()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                f"""
+                SELECT ts_utc, best_bid FROM {TABLE}
+                WHERE book_source=? AND symbol=? AND best_bid>0
+                  AND ts_utc>=? AND ts_utc<=?
+                ORDER BY ts_utc, id LIMIT 1
+                """,
+                (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        stamp = datetime.fromisoformat(str(row[0])).timestamp()
+        bid = float(row[1])
+        if not (start <= stamp <= end and math.isfinite(bid) and bid > 0):
+            return None
+        return bid, stamp
+    except (sqlite3.Error, TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
 def executable_bid_between(db_path: str, symbol: str, start: float, end: float) -> float | None:
     """Prefer observed bids; fall back only to attributed primary-ledger sell fills.
 

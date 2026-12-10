@@ -388,11 +388,29 @@ def test_verified_paper_hold_updates_the_surface_once(tmp_path) -> None:
     )
     conn.commit()
     conn.close()
+    from backend.services.decision_book_tape import record_paper_executable
+
     _minute_bar(market, entry + 60.0 + 900.0, 101.0)
+    target = entry + 60.0 + 900.0
+    assert record_paper_executable(
+        str(market),
+        symbol="BTCUSDT",
+        ts=target + 10.0,
+        bid=99.0,
+        ask=99.01,
+        role="quote",
+        source="paper_executable_quote",
+    )
     first = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
     second = fold_verified_paper_advantages(str(market), now=entry + 60.0 + 900.0 + 120.0)
     assert first >= 1
     assert second == 0
+    with sqlite3.connect(market) as db:
+        row = db.execute("SELECT advantage, label_time, price_basis FROM continuation_advantage_log WHERE trade_id='vpaper:OPP' AND horizon=900").fetchone()
+    assert row is not None
+    assert abs(row[0] - (-0.01)) < 1e-10
+    assert row[1] == target + 10.0
+    assert row[2] == "observed_bid_mark"
 
 
 def test_day_structure_posterior_learns_realized_net_not_later_candle(tmp_path) -> None:
@@ -416,3 +434,41 @@ def test_day_structure_posterior_learns_realized_net_not_later_candle(tmp_path) 
         assert rows[0]["price_basis"] == "executable_fill"
         assert rows[0]["closed_at"] == entry + 600.0
         assert abs(rows[0]["net_return"] - (-10.0 / 100.05)) < 1e-10
+
+
+def test_early_managed_horizon_prefers_observed_bid_to_candle(tmp_path) -> None:
+    from backend.config.trading_economics import TAKER_FEE
+    from backend.services.decision_book_tape import record_paper_executable
+    from backend.services.verified_paper_execution import _closed_paper_roundtrips
+
+    paper = tmp_path / "paper.db"
+    market = tmp_path / "market.db"
+    entry = 1_700_000_000.0
+    horizon = entry + 3600.0
+    _paper_book(paper, exit_reason="DAY_V2_LEARNED_CONTINUATION", exit_price=90.0, exit_pnl=-10.0)
+    _minute_bar(market, horizon, 110.0)
+    assert record_paper_executable(
+        str(market),
+        symbol="BTCUSDT",
+        ts=horizon + 10,
+        bid=95.0,
+        ask=95.01,
+        role="quote",
+        source="paper_executable_quote",
+    )
+    assert record_paper_executable(
+        str(market),
+        symbol="BTCUSDT",
+        ts=horizon + 5,
+        bid=80.0,
+        role="fill_SELL",
+        opportunity="other",
+        engine="DAY_V2",
+        source="paper_executable_fill",
+    )
+    rows = _closed_paper_roundtrips(paper, horizon + 120.0, market)
+    assert len(rows) == 1
+    assert rows[0]["price_basis"] == "observed_bid_mark"
+    assert rows[0]["closed_at"] == horizon + 10
+    assert abs(rows[0]["net_return"] - (95.0 * (1 - TAKER_FEE) - 100.05) / 100.05) < 1e-10
+    assert not _closed_paper_roundtrips(paper, horizon + 9.0, market)
