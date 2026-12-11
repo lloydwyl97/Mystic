@@ -970,12 +970,15 @@ async def get_portfolio_status() -> dict[str, Any]:
         except Exception as exc:
             status["continuation_checkpoint"] = {"error": str(exc)[:200]}
 
+        from backend.services.verified_paper_authority import apply_status_authority
+
+        status = apply_status_authority(status, DATABASE_PATH)
         # Ensure we show non-zero equity from adopted data
         return {
             "success": True,
             "data": status,
             "pnl_presentation": pnl_presentation,
-            "canonical_source": "portfolio_engine_ledger",
+            "canonical_source": status.get("authoritative_book") or "portfolio_engine_ledger",
             "adopted_equity": status.get("total_equity", engine._total_equity),
             "adopted_cash": status.get("cash_balance", engine.cash_balance),
             "adopted_positions": engine._count_live_slots(),
@@ -1748,7 +1751,9 @@ async def get_dashboard_canonical() -> dict[str, Any]:
         md_meta_readiness_fields["ai_can_act"] = None  # Lite meta only; probe endpoint authorizes counts
         md_meta_readiness_fields["dashboard_note"] = "Call GET /api/portfolio-engine/market-data-readiness for full live Binance checks."
 
-        merged = dict(payload)
+        from backend.services.verified_paper_authority import apply_dashboard_authority
+
+        merged = apply_dashboard_authority(dict(payload), DATABASE_PATH)
         merged["market_data_readiness_dashboard"] = md_meta_readiness_fields
 
         return {
@@ -2732,9 +2737,13 @@ async def get_operator_status() -> dict[str, Any]:
             # For now, use SQLite as canonical source
             pass
 
+        from backend.services.verified_paper_authority import apply_status_authority
+
+        status = apply_status_authority(status, DATABASE_PATH)
         return {
             "success": True,
             "data": status,
+            "canonical_source": status.get("authoritative_book") or "portfolio_engine_ledger",
         }
     except Exception as e:
         logger.exception(f"Error getting operator status: {e}")

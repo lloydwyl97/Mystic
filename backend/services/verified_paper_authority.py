@@ -1,0 +1,396 @@
+"""Verified-paper account is the paper-trading status authority.
+
+The portfolio ledger stays intact and is returned beside it as a separate
+historical book. This module does not reset cash, lower the 7% line, or
+place an order.
+"""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any
+
+from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRACTION, account_failsafe_tripped
+from backend.services.strategy_version import DAY_STRATEGY_VERSION, SCALP_STRATEGY_VERSION, current_code_sha
+
+_SQLITE_HEADER = b"SQLite format 3"
+
+
+def _sqlite_file(path: Path) -> bool:
+    try:
+        with path.open("rb") as handle:
+            return handle.read(15) == _SQLITE_HEADER
+    except OSError:
+        return False
+
+
+def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
+    """Read-only view of the verified paper book. None when the ledger is absent."""
+    from backend.config.trading_economics import TAKER_FEE
+    from backend.services.verified_paper_execution import VerifiedPaper, _connect, ledger_path
+
+    path = ledger_path(market_path)
+    if not path.is_file():
+        return None
+    now = datetime.now(timezone.utc)
+    day = now.strftime("%Y-%m-%d")
+    with _connect(path, read_only=True) as db:
+        account, equity = VerifiedPaper._equity(db)
+        realized = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND counts_toward_realized=1").fetchone()[0] or 0.0)
+        fees = float(db.execute("SELECT COALESCE(SUM(fee),0) FROM paper_trades").fetchone()[0] or 0.0)
+        buys = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='BUY'").fetchone()[0] or 0)
+        sells = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL'").fetchone()[0] or 0)
+        wins = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND pnl>0").fetchone()[0] or 0)
+        daily = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND timestamp>=?", (day,)).fetchone()[0] or 0.0)
+        positions = [dict(row) for row in VerifiedPaper._positions(db)]
+    principal = float(account["principal"])
+    cash = float(account["cash"])
+    high = float(account["high"])
+    equity_f = float(equity)
+    resume_equity = high * float(EQUITY_CIRCUIT_BREAKER_FRACTION)
+    daily_frozen = daily <= -0.025 * equity_f
+    equity_frozen = equity_f <= resume_equity
+    failsafe = account_failsafe_tripped(equity_f, principal)
+    if failsafe:
+        block = "PAPER_ACCOUNT_FAILSAFE"
+    elif equity_frozen or daily_frozen:
+        block = "PAPER_ACCOUNT_BREAKER"
+    else:
+        block = ""
+    active = [row for row in positions if not row["dust"]]
+    dust = [row for row in positions if row["dust"]]
+    mark_value = sum(float(row["quantity"]) * float(row["mark"]) for row in positions)
+    unrealized = sum(float(row["quantity"]) * (float(row["mark"]) * (1.0 - float(TAKER_FEE)) - float(row["entry_price"])) - float(row["remaining_entry_fee"] or 0.0) for row in positions)
+    drawdown = (high - equity_f) / high if high > 0 else 0.0
+    rows = []
+    for row in positions:
+        qty = float(row["quantity"])
+        entry = float(row["entry_price"])
+        mark = float(row["mark"])
+        unreal = qty * (mark * (1.0 - float(TAKER_FEE)) - entry) - float(row["remaining_entry_fee"] or 0.0)
+        hold_min = max(0.0, now.timestamp() - float(row["opened"] or now.timestamp())) / 60.0
+        rows.append(
+            {
+                "symbol": row["symbol"],
+                "setup": row["setup"],
+                "sleeve": "DUST" if row["dust"] else str(row["engine_id"]),
+                "quantity": qty,
+                "entry_price": entry,
+                "average_price": entry,
+                "current_price": mark,
+                "unrealized_pnl": unreal,
+                "net_pnl_pct": (mark / entry - 1.0) if entry > 0 else 0.0,
+                "hold_minutes": hold_min,
+                "why_selected": row["exit_reason"] or row["engine_id"],
+                "engine_exit_preview": {"next_engine_exit": row["exit_reason"] or "hold"},
+                "dust": bool(row["dust"]),
+            }
+        )
+    return {
+        "book": "verified_paper",
+        "principal": principal,
+        "cash_balance": cash,
+        "total_equity": equity_f,
+        "account_equity": equity_f,
+        "operational_equity": equity_f,
+        "positions_value": mark_value,
+        "realized_pnl": realized,
+        "unrealized_pnl": unrealized,
+        "fees": fees,
+        "high_water_mark": high,
+        "drawdown_fraction": drawdown,
+        "buys": buys,
+        "sells": sells,
+        "winning_sells": wins,
+        "losing_sells": sells - wins,
+        "active_positions": len(active),
+        "dust_positions": len(dust),
+        "position_rows": rows,
+        "entry_permitted": block == "",
+        "trading_paused": block != "",
+        "pause_reason": block or None,
+        "entry_block": block or None,
+        "active_breaker": block or None,
+        "effective_entry_permitted": block == "",
+        "effective_entry_state": "PAUSE" if block else "RESUME",
+        "equity_circuit_breaker_active": equity_frozen,
+        "daily_loss_freeze_active": daily_frozen,
+        "failsafe_active": failsafe,
+        "account_status": "PAPER ENTRY PAUSED" if block else "HEALTHY",
+        "kill_switch": "PAUSE_BUYS" if block else "RESUME",
+        "blocking_reason": block or None,
+        "no_trade_reason": block or None,
+        "entry_recovery": {
+            "mechanism": "equity_above_high_water_fraction",
+            "fraction": float(EQUITY_CIRCUIT_BREAKER_FRACTION),
+            "high_water_mark": high,
+            "resume_equity": resume_equity,
+            "equity": equity_f,
+            "shortfall": max(0.0, resume_equity - equity_f),
+            "reset_required": False,
+            "losses_preserved": True,
+        },
+    }
+
+
+def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
+    """Point operator fields at the paper book and keep the ledger copy."""
+    from backend.services.verified_paper_execution import enabled
+
+    if not enabled():
+        return payload
+    view = read_verified_paper_view(market_path)
+    if view is None:
+        return payload
+    legacy_keys = (
+        "cash_balance",
+        "total_equity",
+        "account_equity",
+        "operational_equity",
+        "principal",
+        "realized_pnl",
+        "unrealized_pnl",
+        "positions_value",
+        "trading_paused",
+        "pause_reason",
+        "effective_entry_permitted",
+        "effective_entry_state",
+        "active_breaker",
+        "blocking_reason",
+        "no_trade_reason",
+        "account_status",
+        "equity_circuit_breaker_active",
+        "daily_loss_freeze_active",
+        "failsafe_active",
+        "kill_switch",
+        "day_entry_enabled",
+    )
+    payload["legacy_portfolio_ledger"] = {"book": "portfolio_engine_ledger", **{key: payload.get(key) for key in legacy_keys if key in payload}}
+    for key in (
+        "cash_balance",
+        "total_equity",
+        "account_equity",
+        "operational_equity",
+        "realized_pnl",
+        "unrealized_pnl",
+        "positions_value",
+        "trading_paused",
+        "pause_reason",
+        "effective_entry_permitted",
+        "effective_entry_state",
+        "active_breaker",
+        "blocking_reason",
+        "no_trade_reason",
+        "account_status",
+        "equity_circuit_breaker_active",
+        "daily_loss_freeze_active",
+        "failsafe_active",
+        "kill_switch",
+    ):
+        if key in view:
+            payload[key] = view[key]
+    payload["principal"] = view["principal"]
+    payload["authoritative_book"] = "verified_paper"
+    payload["high_water_mark"] = view["high_water_mark"]
+    payload["drawdown_fraction"] = view["drawdown_fraction"]
+    payload["entry_recovery"] = view["entry_recovery"]
+    payload["open_positions_count"] = view["active_positions"]
+    payload["day_entry_enabled"] = view["entry_permitted"]
+    return payload
+
+
+def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
+    """Same split for the dashboard snapshot the header and position table read."""
+    from backend.services.verified_paper_execution import enabled
+
+    if not enabled():
+        return snapshot
+    view = read_verified_paper_view(market_path)
+    if view is None:
+        return snapshot
+    snapshot["legacy_portfolio_ledger"] = {
+        "book": "portfolio_engine_ledger",
+        "risk": snapshot.get("risk"),
+        "operator": snapshot.get("operator"),
+        "positions": snapshot.get("positions"),
+        "performance": (snapshot.get("performance") or {}).get("performance"),
+    }
+    risk = dict(snapshot.get("risk") or {})
+    risk.update(
+        {
+            "account_status": view["account_status"],
+            "trading_paused": view["trading_paused"],
+            "pause_reason": view["pause_reason"],
+            "total_equity": view["total_equity"],
+            "cash_balance": view["cash_balance"],
+            "positions_value": view["positions_value"],
+            "available_balance": view["cash_balance"],
+        }
+    )
+    snapshot["risk"] = risk
+    operator = dict(snapshot.get("operator") or {})
+    operator.update(
+        {
+            "cash_balance": view["cash_balance"],
+            "total_equity": view["total_equity"],
+            "principal": view["principal"],
+            "account_status": view["account_status"],
+            "trading_paused": view["trading_paused"],
+            "pause_reason": view["pause_reason"],
+            "effective_entry_permitted": view["effective_entry_permitted"],
+            "effective_entry_state": view["effective_entry_state"],
+            "active_breaker": view["active_breaker"],
+            "blocking_reason": view["blocking_reason"],
+            "no_trade_reason": view["no_trade_reason"],
+            "equity_circuit_breaker_active": view["equity_circuit_breaker_active"],
+            "daily_loss_freeze_active": view["daily_loss_freeze_active"],
+            "failsafe_active": view["failsafe_active"],
+            "kill_switch": view["kill_switch"],
+            "open_positions_count": view["active_positions"],
+            "authoritative_book": "verified_paper",
+        }
+    )
+    snapshot["operator"] = operator
+    performance = dict(snapshot.get("performance") or {})
+    block = dict(performance.get("performance") or {})
+    wins = view["winning_sells"]
+    losses = view["losing_sells"]
+    closed = wins + losses
+    block.update(
+        {
+            "realized_pnl": view["realized_pnl"],
+            "unrealized_pnl": view["unrealized_pnl"],
+            "total_pnl": view["realized_pnl"] + view["unrealized_pnl"],
+            "total_equity": view["total_equity"],
+            "principal": view["principal"],
+            "cash_balance": view["cash_balance"],
+            "positions_value": view["positions_value"],
+            "total_trades": view["sells"],
+            "winning_trades": wins,
+            "losing_trades": losses,
+            "win_rate": (wins / closed) if closed else 0.0,
+        }
+    )
+    performance["performance"] = block
+    snapshot["performance"] = performance
+    snapshot["positions"] = {
+        "positions": view["position_rows"],
+        "count": view["active_positions"],
+        "dust_count": view["dust_positions"],
+        "source": "verified_paper",
+    }
+    snapshot["authoritative_book"] = "verified_paper"
+    snapshot["entry_recovery"] = view["entry_recovery"]
+    return snapshot
+
+
+def reconcile_execution_chains(db: sqlite3.Connection) -> int:
+    """Insert a chain for a paper buy that predates the chain table. Existing rows stay."""
+    inserted = 0
+    buys = list(
+        db.execute(
+            """
+            SELECT id, opportunity, engine_id, symbol, setup, filled
+            FROM paper_trades WHERE side='BUY'
+            """
+        )
+    )
+    for buy in buys:
+        opportunity = str(buy["opportunity"])
+        if db.execute("SELECT 1 FROM paper_execution_chain WHERE opportunity=?", (opportunity,)).fetchone():
+            continue
+        sells = list(db.execute("SELECT id, filled FROM paper_trades WHERE opportunity=? AND side='SELL' ORDER BY filled, id", (opportunity,)))
+        position = db.execute("SELECT dust FROM paper_positions WHERE opportunity=?", (opportunity,)).fetchone()
+        closed = bool(sells) and (position is None or int(position["dust"] or 0) == 1)
+        if closed:
+            status = "ROUND_TRIP_CLOSED"
+        elif sells:
+            status = "EXIT_PARTIAL"
+        else:
+            status = "ENTRY_FILLED"
+        prediction = f"legacy-paper:{opportunity}"
+        closed_at = float(sells[-1]["filled"]) if closed and sells else None
+        db.execute(
+            """
+            INSERT INTO paper_execution_chain(
+                opportunity, prediction_id, decision_id, engine_id, strategy, symbol, setup,
+                decision_at, sealed_forecast_at, model_digest, decision_result,
+                entry_order_id, entry_fill_id, exit_order_ids_json, exit_fill_ids_json,
+                chain_status, closed_at, learning_id, entry_context_json
+            ) VALUES (
+                ?, ?, ?, ?, ?, ?, ?,
+                ?, NULL, NULL, 'PAPER_FILLED',
+                ?, ?, ?, ?,
+                ?, ?, ?, NULL
+            )
+            """,
+            (
+                opportunity,
+                prediction,
+                prediction,
+                str(buy["engine_id"]),
+                "day" if "DAY" in str(buy["engine_id"]) else "scalp",
+                str(buy["symbol"]),
+                str(buy["setup"]),
+                int(float(buy["filled"] or 0)),
+                f"paper-buy:{prediction}:{int(buy['id'])}",
+                int(buy["id"]),
+                json.dumps([int(row["id"]) for row in sells]),
+                json.dumps([int(row["id"]) for row in sells]),
+                status,
+                closed_at,
+                f"paper-learn:{prediction}:{opportunity}" if closed else None,
+            ),
+        )
+        inserted += 1
+    return inserted
+
+
+def record_deployed_provenance(market_path: str | Path) -> str | None:
+    """Record this process's code SHA. Historical strategy boundaries are not updated.
+
+    An empty or non-database path is left untouched so comparison sentinels stay empty.
+    """
+    path = Path(market_path)
+    if not _sqlite_file(path):
+        return None
+    from backend.services.verified_alpha_signals import SCALP_VERIFIED_MAX_HOLD_MIN
+
+    sha = current_code_sha()
+    recorded = datetime.now(timezone.utc).isoformat()
+    configured = os.getenv("SCALP_HOLD_MAX_MINUTES", "").strip()
+    try:
+        conn = sqlite3.connect(path, timeout=15)
+    except sqlite3.Error:
+        return None
+    try:
+        conn.execute(
+            """
+            CREATE TABLE IF NOT EXISTS strategy_deploy_provenance (
+                code_sha TEXT PRIMARY KEY,
+                recorded_at TEXT NOT NULL,
+                day_strategy_version TEXT NOT NULL,
+                scalp_strategy_version TEXT NOT NULL,
+                scalp_verified_hold_min REAL NOT NULL,
+                scalp_configured_hold_min TEXT
+            )
+            """
+        )
+        conn.execute(
+            """
+            INSERT OR IGNORE INTO strategy_deploy_provenance
+            VALUES (?, ?, ?, ?, ?, ?)
+            """,
+            (sha, recorded, DAY_STRATEGY_VERSION, SCALP_STRATEGY_VERSION, float(SCALP_VERIFIED_MAX_HOLD_MIN), configured or None),
+        )
+        conn.commit()
+    except sqlite3.Error:
+        conn.rollback()
+        return None
+    finally:
+        conn.close()
+    return sha

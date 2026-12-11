@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 64;
+const DASHBOARD_VERSION = 65;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -1541,8 +1541,11 @@ function updateVerifiedPaper(data, stale) {
     setCardText("verified-paper-equity", data.initialized ? money(data.equity) : "--");
     setCardText("verified-paper-cash", data.initialized ? money(data.cash) : "--");
     const authTag = data.adaptive_authority === "ACTIVE_PAPER" ? " · ACTIVE_PAPER" : "";
+    const entryText = data.entry_permitted === false
+        ? `Entry paused · ${data.entry_block || "PAPER_ACCOUNT_BREAKER"}`
+        : `Monitoring${authTag}`;
     setCardText("verified-paper-health", !data.initialized ? "Starting" :
-        (stale || !data.heartbeat || Date.now() / 1000 - data.heartbeat > 120 ? "Heartbeat stale" : `Monitoring${authTag}`));
+        (stale || !data.heartbeat || Date.now() / 1000 - data.heartbeat > 120 ? "Heartbeat stale" : entryText));
     for (const [engine, label] of [["DAY_V2", "day"], ["SCALP_V2", "scalp"]]) {
         const stats = data.engines?.[engine];
         setCardText(`verified-paper-${label}`, stats ?

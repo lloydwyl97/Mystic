@@ -1,0 +1,162 @@
+"""The paper book, not the legacy ledger, is the operator status."""
+
+from __future__ import annotations
+
+import sqlite3
+from pathlib import Path
+
+from backend.services.spread_book_telemetry import book_payload
+from backend.services.verified_paper_authority import (
+    apply_dashboard_authority,
+    apply_status_authority,
+    read_verified_paper_view,
+    reconcile_execution_chains,
+    record_deployed_provenance,
+)
+from backend.services.verified_paper_execution import SCHEMA, VerifiedPaper
+
+
+def _enable(monkeypatch) -> None:
+    monkeypatch.setenv("MYSTIC_VERIFIED_PAPER_ENABLED", "true")
+    monkeypatch.setenv("MYSTIC_TRADING_MODE", "paper")
+    monkeypatch.setenv("TRADING_MODE", "paper")
+    monkeypatch.setenv("EXECUTION_MODE", "paper")
+    monkeypatch.setenv("LIVE_EXECUTION", "false")
+    monkeypatch.setenv("LIVE_TRADES_ALLOWED", "false")
+    monkeypatch.setenv("FULL_LIVE_CONFIRMED", "false")
+    monkeypatch.setenv("SCALP_LIVE", "false")
+    monkeypatch.setenv("SCALP_LIVE_ARMED", "false")
+
+
+def _ledger(tmp_path: Path) -> Path:
+    market = tmp_path / "mystic_trading.db"
+    sqlite3.connect(market).close()
+    paper = VerifiedPaper(market)
+    with sqlite3.connect(paper.path) as db:
+        db.execute("UPDATE paper_account SET principal=?, cash=?, high=? WHERE id=1", (957.97726954, 889.43698483, 957.97726954))
+        db.commit()
+    return market
+
+
+def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    payload = apply_status_authority(
+        {
+            "cash_balance": 957.98,
+            "total_equity": 961.92,
+            "principal": 1046.64,
+            "effective_entry_permitted": True,
+            "account_status": "HEALTHY",
+            "trading_paused": False,
+        },
+        market,
+    )
+    assert payload["authoritative_book"] == "verified_paper"
+    assert payload["cash_balance"] == 889.43698483
+    assert payload["total_equity"] < 890.92
+    assert payload["effective_entry_permitted"] is False
+    assert payload["active_breaker"] == "PAPER_ACCOUNT_BREAKER"
+    assert payload["legacy_portfolio_ledger"]["total_equity"] == 961.92
+    assert payload["legacy_portfolio_ledger"]["book"] == "portfolio_engine_ledger"
+    assert payload["entry_recovery"]["reset_required"] is False
+    assert payload["entry_recovery"]["shortfall"] > 0
+
+
+def test_dashboard_snapshot_names_the_legacy_book(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    snapshot = apply_dashboard_authority(
+        {
+            "risk": {"cash_balance": 957.98, "total_equity": 961.92, "account_status": "HEALTHY", "trading_paused": False},
+            "operator": {"effective_entry_permitted": True, "kill_switch": "RESUME"},
+            "positions": {"positions": [{"symbol": "SOL/USDT"}], "count": 1, "source": "portfolio_engine_canonical"},
+            "performance": {"performance": {"realized_pnl": 973.98, "principal": 1046.64}},
+        },
+        market,
+    )
+    assert snapshot["risk"]["cash_balance"] == 889.43698483
+    assert snapshot["risk"]["trading_paused"] is True
+    assert snapshot["operator"]["effective_entry_permitted"] is False
+    assert snapshot["positions"]["source"] == "verified_paper"
+    assert snapshot["performance"]["performance"]["realized_pnl"] == 0.0
+    assert snapshot["legacy_portfolio_ledger"]["risk"]["total_equity"] == 961.92
+
+
+def test_authority_is_inactive_when_paper_is_disabled(tmp_path, monkeypatch):
+    monkeypatch.setenv("MYSTIC_VERIFIED_PAPER_ENABLED", "false")
+    market = _ledger(tmp_path)
+    payload = {"cash_balance": 961.92, "effective_entry_permitted": True}
+    assert apply_status_authority(payload, market)["cash_balance"] == 961.92
+
+
+def test_missing_chain_is_rebuilt_once(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    paper = VerifiedPaper(market).path
+    with sqlite3.connect(paper) as db:
+        db.row_factory = sqlite3.Row
+        db.execute(
+            """
+            INSERT INTO paper_trades(
+                engine_id, symbol, setup, side, quantity, price, fee, timestamp, submitted, filled,
+                opportunity, exit_reason, pnl, counts_toward_realized, is_synthetic, mode
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("DAY_V2", "SOLUSDT", "BTC_LEAD_LAG_CATCHUP", "BUY", 1, 60, 0.01, "2026-12-04T15:01:00+00:00", 1, 1, "OPP1", None, None, 0, 0, "paper"),
+        )
+        db.execute(
+            """
+            INSERT INTO paper_trades(
+                engine_id, symbol, setup, side, quantity, price, fee, timestamp, submitted, filled,
+                opportunity, exit_reason, pnl, counts_toward_realized, is_synthetic, mode
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            ("DAY_V2", "SOLUSDT", "BTC_LEAD_LAG_CATCHUP", "SELL", 1, 59, 0.01, "2026-12-04T16:01:00+00:00", 2, 2, "OPP1", "DAY_V2_LEARNED_CONTINUATION", -1.5, 1, 0, "paper"),
+        )
+        assert reconcile_execution_chains(db) == 1
+        assert reconcile_execution_chains(db) == 0
+        row = db.execute("SELECT chain_status, entry_fill_id FROM paper_execution_chain WHERE opportunity='OPP1'").fetchone()
+        assert row["chain_status"] == "ROUND_TRIP_CLOSED"
+        assert row["entry_fill_id"] is not None
+        db.commit()
+    view = read_verified_paper_view(market)
+    assert view["realized_pnl"] == -1.5
+    assert view["sells"] == 1
+
+
+def test_provenance_does_not_touch_an_empty_sentinel_or_old_boundaries(tmp_path):
+    empty = tmp_path / "market.db"
+    empty.write_bytes(b"")
+    assert record_deployed_provenance(empty) is None
+    assert empty.read_bytes() == b""
+
+    market = tmp_path / "mystic_trading.db"
+    with sqlite3.connect(market) as db:
+        db.execute(
+            """
+            CREATE TABLE strategy_version_boundaries (
+                engine_id TEXT, strategy_version TEXT, entry_contract_version TEXT,
+                exit_contract_version TEXT, code_sha TEXT, started_at_utc TEXT
+            )
+            """
+        )
+        db.execute("INSERT INTO strategy_version_boundaries VALUES ('DAY_V2','v','e','x','2dbf59d','2026-09-30T03:20:09+00:00')")
+        db.commit()
+    assert record_deployed_provenance(market)
+    first = sqlite3.connect(market).execute("SELECT recorded_at, scalp_verified_hold_min FROM strategy_deploy_provenance").fetchone()
+    record_deployed_provenance(market)
+    second = sqlite3.connect(market).execute("SELECT recorded_at, scalp_verified_hold_min FROM strategy_deploy_provenance").fetchone()
+    assert first == second
+    assert second[1] == 30.0
+    assert sqlite3.connect(market).execute("SELECT code_sha FROM strategy_version_boundaries").fetchone()[0] == "2dbf59d"
+
+
+def test_spread_bps_use_the_mid_and_not_a_percent_label():
+    btc = book_payload(bid=46224.92, ask=46225.67, source="test", timestamp=1_797_000_000)
+    eth = book_payload(bid=1429.25, ask=1429.45, source="test", timestamp=1_797_000_000)
+    assert btc["spread_bps"] == round((46225.67 - 46224.92) / ((46224.92 + 46225.67) / 2) * 10000, 6)
+    assert eth["spread_bps"] == round((1429.45 - 1429.25) / ((1429.25 + 1429.45) / 2) * 10000, 6)
+    assert btc["spread_bps"] < 0.2
+    assert 1.3 < eth["spread_bps"] < 1.5
+    assert SCHEMA

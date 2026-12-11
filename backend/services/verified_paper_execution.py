@@ -961,6 +961,9 @@ class VerifiedPaper:
             if "entry_context_json" not in cols:
                 db.execute("ALTER TABLE paper_execution_chain ADD COLUMN entry_context_json TEXT")
             db.execute("INSERT OR IGNORE INTO paper_account VALUES (1,?,?,?,?,NULL,NULL)", (seed, seed, seed, time.time()))
+            from backend.services.verified_paper_authority import reconcile_execution_chains
+
+            reconcile_execution_chains(db)
 
     async def _market_input(self, fn, *args, **kwargs):
         if self._shared_inputs is not None:
@@ -1831,6 +1834,9 @@ def status(market_path):
             }
         chain_summary = dict(db.execute("SELECT chain_status, count(*) FROM paper_execution_chain GROUP BY chain_status").fetchall()) if chain_exists else {}
         from backend.services.paper_policy_comparison import comparison_status
+        from backend.services.verified_paper_authority import read_verified_paper_view
+
+        authority = read_verified_paper_view(market_path) or {}
 
         return {
             "enabled": is_enabled,
@@ -1844,6 +1850,12 @@ def status(market_path):
             "principal": account["principal"],
             "cash": account["cash"],
             "equity": equity,
+            "realized_pnl": authority.get("realized_pnl"),
+            "high_water_mark": authority.get("high_water_mark"),
+            "drawdown_fraction": authority.get("drawdown_fraction"),
+            "entry_permitted": authority.get("entry_permitted"),
+            "entry_block": authority.get("entry_block"),
+            "entry_recovery": authority.get("entry_recovery"),
             "heartbeat": account["heartbeat"],
             "last_bar": account["last_bar"],
             "engines": counts,

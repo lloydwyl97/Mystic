@@ -2433,6 +2433,9 @@ class PortfolioEngineIntegration:
             return None
         if getattr(self, "_verified_paper", None) is None:
             self._verified_paper = VerifiedPaper(self.engine.db_path, compare=True)
+            from backend.services.verified_paper_authority import record_deployed_provenance
+
+            record_deployed_provenance(self.engine.db_path)
         return self._verified_paper
 
     async def _verified_alpha_bar_loop(self) -> None:
