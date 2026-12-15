@@ -814,3 +814,37 @@ def test_live_status_verified_paper_mode_reports_active_paper_without_shadow(tmp
     assert st["open_scalp_positions"] == 1
     assert st["pnl_summary"]["today"]["sells"] == 1
     assert st["pnl_summary"]["today"]["realized_pnl_usd"] == pytest.approx(5.58)
+
+
+def _paper_scalp_status(tmp_path, monkeypatch, *, cash, high):
+    from backend.services import verified_paper_execution as vpe
+    from backend.services.scalp_v2.live_dashboard import live_status
+
+    for k in ("LIVE_EXECUTION", "LIVE_TRADES_ALLOWED", "FULL_LIVE_CONFIRMED", "SCALP_LIVE", "SCALP_LIVE_ARMED"):
+        monkeypatch.setenv(k, "false")
+    monkeypatch.delenv("SCALP_STRUCTURAL_MODE", raising=False)
+    monkeypatch.setenv("TRADING_MODE", "paper")
+    monkeypatch.setenv("MYSTIC_TRADING_MODE", "paper")
+    monkeypatch.setenv("EXECUTION_MODE", "paper")
+    monkeypatch.setenv("MYSTIC_VERIFIED_PAPER_ENABLED", "true")
+    monkeypatch.setattr(vpe, "enabled", lambda: True)
+    market_db = tmp_path / "mystic_trading.db"
+    market_db.touch()
+    vp_db = tmp_path / "verified_paper_execution.db"
+    with vpe._connect(vp_db) as db, db:
+        db.executescript(vpe.SCHEMA)
+        db.execute("INSERT INTO paper_account VALUES (1, ?, ?, ?, 0, 0, 0)", (high, cash, high))
+        db.execute("INSERT INTO paper_decisions VALUES ('opp-old','SCALP_V2','XRPUSDT','BTC_LEAD_LAG_SCALP',1000,1000,'PAPER_ACCOUNT_BREAKER')")
+    return live_status(str(market_db), _SyncRedis(_beat_hash(3.0)))
+
+
+def test_cleared_paper_account_is_not_reported_as_the_current_scalp_blocker(tmp_path, monkeypatch):
+    st = _paper_scalp_status(tmp_path, monkeypatch, cash=1000.0, high=1000.0)
+    assert st["entry_armed"] is True
+    assert st["top_blocker"] is None
+    assert st["latest_cycle"]["decisions"][0]["reason"] == "PAPER_ACCOUNT_BREAKER"
+
+
+def test_active_paper_account_breaker_stays_the_scalp_blocker(tmp_path, monkeypatch):
+    st = _paper_scalp_status(tmp_path, monkeypatch, cash=800.0, high=1000.0)
+    assert st["top_blocker"] == "PAPER_ACCOUNT_BREAKER"

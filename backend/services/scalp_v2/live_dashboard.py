@@ -93,6 +93,26 @@ def _cycle_verdict(decisions: list[dict[str, Any]]) -> tuple[str | None, str | N
     return overall, (reasons.most_common(1)[0][0] if reasons else None)
 
 
+def _paper_account_breaker_active(path) -> bool:
+    """Read-only copy of the verified-paper account pause. Does not move the high-water mark."""
+    try:
+        from backend.config.trading_economics import TAKER_FEE
+        from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRACTION, account_failsafe_tripped
+        from backend.services.verified_paper_execution import _connect, _iso
+
+        with _connect(path, read_only=True) as db:
+            account = db.execute("SELECT * FROM paper_account WHERE id=1").fetchone()
+            if account is None:
+                return True
+            value = db.execute("SELECT COALESCE(SUM(mark*quantity*(1-?)),0) FROM paper_positions", (TAKER_FEE,)).fetchone()[0]
+            equity = float(account["cash"]) + float(value)
+            high = max(equity, float(account["high"] or 0.0))
+            daily = db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE timestamp>=?", (_iso(time.time())[:10],)).fetchone()[0]
+        return bool(daily <= -0.025 * equity or equity <= high * EQUITY_CIRCUIT_BREAKER_FRACTION or account_failsafe_tripped(equity, account["principal"]))
+    except Exception:
+        return True
+
+
 def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
     from backend.services.binance_scalp.config import get_scalp_config
     from backend.services.binance_scalp.structural_mode import live_entry_enabled
@@ -213,6 +233,9 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
         }
 
     entry_capable = bool(live_armed or vp_active)
+    verdict_decisions = cycle["decisions"]
+    if vp_active and vp_path is not None and not _paper_account_breaker_active(vp_path):
+        verdict_decisions = [d for d in verdict_decisions if str(d.get("reason") or "") != "PAPER_ACCOUNT_BREAKER"]
     if not active:
         op_mode, blocked = "runner_dead", ("SCALP_V2_LOOP_HEARTBEAT_STALE" if age is not None else "SCALP_V2_LOOP_NEVER_BEAT")
     elif not entry_capable:
@@ -223,7 +246,7 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
         op_mode, blocked = "max_open_positions_reached", "SCALP_MAX_OPEN_POSITIONS"
     else:
         op_mode, blocked = "entry_scan_active", None
-    overall, top_blocker = _cycle_verdict(cycle["decisions"])
+    overall, top_blocker = _cycle_verdict(verdict_decisions)
     out: dict[str, Any] = {
         "runner_active": active,
         "engine": "scalp",
