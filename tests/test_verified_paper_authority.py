@@ -49,6 +49,9 @@ def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
             "effective_entry_permitted": True,
             "account_status": "HEALTHY",
             "trading_paused": False,
+            "day_mode_display": "DAY LIVE",
+            "scalp_mode_display": "SCALP DISABLED",
+            "operator_mode_labels": {"day": "DAY LIVE", "scalp": "SCALP DISABLED"},
         },
         market,
     )
@@ -61,6 +64,10 @@ def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
     assert payload["legacy_portfolio_ledger"]["book"] == "portfolio_engine_ledger"
     assert payload["entry_recovery"]["reset_required"] is False
     assert payload["entry_recovery"]["shortfall"] > 0
+    assert payload["day_mode_display"] == "DAY PAPER"
+    assert payload["scalp_mode_display"] == "SCALP PAPER"
+    assert payload["operator_mode_labels"] == {"day": "DAY PAPER", "scalp": "SCALP PAPER"}
+    assert payload["account_execution_mode"] == "paper"
 
 
 def test_dashboard_snapshot_names_the_legacy_book(tmp_path, monkeypatch):
@@ -81,6 +88,9 @@ def test_dashboard_snapshot_names_the_legacy_book(tmp_path, monkeypatch):
     assert snapshot["positions"]["source"] == "verified_paper"
     assert snapshot["performance"]["performance"]["realized_pnl"] == 0.0
     assert snapshot["legacy_portfolio_ledger"]["risk"]["total_equity"] == 961.92
+    assert snapshot["operator"]["mode"] == "PAPER"
+    assert snapshot["day_mode_display"] == "DAY PAPER"
+    assert snapshot["scalp_mode_display"] == "SCALP PAPER"
 
 
 def test_authority_is_inactive_when_paper_is_disabled(tmp_path, monkeypatch):

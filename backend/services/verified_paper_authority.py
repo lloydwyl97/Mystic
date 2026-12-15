@@ -137,6 +137,21 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     }
 
 
+def _verified_paper_mode_labels() -> dict[str, Any]:
+    """Paper execution labels for both engines.
+
+    The portfolio status builder used to hardcode DAY LIVE and to report the
+    retired structural-scalp mode. With the structural mode unset that string
+    is SCALP DISABLED, while SCALP_V2 is still evaluating paper candidates.
+    """
+    return {
+        "day_mode_display": "DAY PAPER",
+        "scalp_mode_display": "SCALP PAPER",
+        "operator_mode_labels": {"day": "DAY PAPER", "scalp": "SCALP PAPER"},
+        "account_execution_mode": "paper",
+    }
+
+
 def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
     """Point operator fields at the paper book and keep the ledger copy."""
     from backend.services.verified_paper_execution import enabled
@@ -200,6 +215,7 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["entry_recovery"] = view["entry_recovery"]
     payload["open_positions_count"] = view["active_positions"]
     payload["day_entry_enabled"] = view["entry_permitted"]
+    payload.update(_verified_paper_mode_labels())
     return payload
 
 
@@ -235,6 +251,10 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
     operator = dict(snapshot.get("operator") or {})
     operator.update(
         {
+            "mode": "PAPER",
+            "day_mode_display": "DAY PAPER",
+            "scalp_mode_display": "SCALP PAPER",
+            "operator_mode_labels": {"day": "DAY PAPER", "scalp": "SCALP PAPER"},
             "cash_balance": view["cash_balance"],
             "total_equity": view["total_equity"],
             "principal": view["principal"],
@@ -285,6 +305,7 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
     }
     snapshot["authoritative_book"] = "verified_paper"
     snapshot["entry_recovery"] = view["entry_recovery"]
+    snapshot.update(_verified_paper_mode_labels())
     return snapshot
 
 

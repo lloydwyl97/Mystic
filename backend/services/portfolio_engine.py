@@ -985,6 +985,24 @@ class ExitType(Enum):
     DUST_WRITEOFF = "DUST_WRITEOFF"
 
 
+def _operator_mode_fields() -> dict[str, Any]:
+    """Operator labels follow account mode, not the legacy structural-scalp switch.
+
+    A paper account with SCALP_STRUCTURAL_MODE unset resolves the retired
+    structural process to DISABLED. SCALP_V2 still runs in the verified paper
+    loop. The status label has to say that, or the console reports an engine
+    as disabled while it is accepting paper candidates.
+    """
+    from backend.services.operator_account_status import account_operator_labels
+
+    labels = account_operator_labels()
+    return {
+        "day_mode_display": labels["day_mode_display"],
+        "scalp_mode_display": labels["scalp_mode_display"],
+        "operator_mode_labels": labels["operator_mode_labels"],
+    }
+
+
 def _resolve_scalp_mode_display() -> str:
     """Return the human-readable SCALP mode label for the status API.
 
@@ -25764,9 +25782,7 @@ class PortfolioEngine:
                 for sym, row in (getattr(self, "_entry_reservations", None) or {}).items()
             ],
             "reservations_count": len(getattr(self, "_entry_reservations", None) or {}),
-            "day_mode_display": "DAY LIVE",
-            "scalp_mode_display": _resolve_scalp_mode_display(),
-            "operator_mode_labels": {"day": "DAY LIVE", "scalp": _resolve_scalp_mode_display()},
+            **_operator_mode_fields(),
             "forward_scorecard_baseline": self._forward_scorecard_baseline_payload(account_equity),
             **get_live_test_api_fields(),
         }

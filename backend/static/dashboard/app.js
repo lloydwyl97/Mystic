@@ -2859,7 +2859,9 @@ function updateExecutionMode(data) {
             badge.className = "header__mode header__mode--clickable live";
             badge.dataset.effectiveMode = "live";
         } else {
-            badge.textContent = "PAPER";
+            const dayLabel = d.day_mode_display || "DAY PAPER";
+            const scalpLabel = d.scalp_mode_display || "SCALP PAPER";
+            badge.textContent = dayLabel + " · " + scalpLabel;
             badge.className = "header__mode header__mode--clickable paper";
             badge.dataset.effectiveMode = "paper";
         }
@@ -2889,7 +2891,9 @@ function updateOperator(data) {
             badge.className = "header__mode header__mode--clickable live";
             badge.dataset.effectiveMode = "live";
         } else {
-            badge.textContent = "PAPER";
+            const dayLabel = d.day_mode_display || "DAY PAPER";
+            const scalpLabel = d.scalp_mode_display || "SCALP PAPER";
+            badge.textContent = dayLabel + " · " + scalpLabel;
             badge.className = "header__mode header__mode--clickable paper";
             badge.dataset.effectiveMode = "paper";
         }
