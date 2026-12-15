@@ -1,7 +1,6 @@
 """Adaptive, MFE-distribution-informed profit targets and giveback triggers (items p6/p7).
 
-Companion to `day_adaptive_trail.py` (which adapts trail *width*). This
-module adapts the profit *target* and the giveback *trigger* from the same
+This module adapts the profit *target* and the giveback *trigger* from the same
 kind of real per-arm history, via `mfe_mae_distribution_learner.py`.
 
 Scope and honesty note: a full "benchmark grid" re-optimization of target
@@ -72,8 +71,7 @@ def _min_pct(name: str, default: float) -> float:
 
 def adaptive_target_pct_for_arm(symbol: str, setup: str, regime: str) -> dict[str, Any]:
     """Return {target_pct, source, n_obs, stratum} using the arm's real
-    winning-trade MFE distribution (p60 by default — same balance point
-    day_adaptive_trail.py uses for giveback). Falls back honestly to
+    winning-trade MFE distribution (p60 by default). Falls back honestly to
     {source: "insufficient_data"} when there isn't enough arm history —
     callers must keep their existing fixed target in that case."""
     if not adaptive_targets_enabled():

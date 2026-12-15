@@ -10,7 +10,7 @@ table — no new write path, no new ingestion plumbing.
 
 Stratification cascades from most to least specific until a stratum has
 enough samples (mirrors the sample-size-backoff pattern already used by
-`day_adaptive_trail.py` and `market_role_outcome_learner.get_learning_stats`):
+`market_role_outcome_learner.get_learning_stats`):
 
     (strategy, symbol, vol_bucket, momentum_bucket)
       -> (strategy, symbol, vol_bucket)

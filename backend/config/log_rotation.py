@@ -78,7 +78,6 @@ def configure_all_rotating_handlers(
     loggers_config = {
         "backend": "backend.log",
         "backend.agents.strategy_agent": "ai_strategy_generator_core.log",
-        "backend.agents.agent_orchestrator": "agent_orchestrator.log",
         "backend.memory_monitor": "memory_monitor.log",
         "backend.process_memory_profiler": "process_memory.log",
         "uvicorn": "uvicorn.log",

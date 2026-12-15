@@ -316,8 +316,8 @@ def test_bull_trail_widening_is_gone():
     assert not hasattr(dce, "_bull_trail_mfe_threshold")
 
 
-def test_adaptive_trail_width_override_has_no_consumer():
-    """day_adaptive_trail exposes a per-arm width, but nothing may consume it."""
+def test_adaptive_trail_width_override_is_gone():
+    """The unwired per-arm trail width is not part of the exit path."""
     import subprocess
 
     out = subprocess.run(
@@ -325,7 +325,7 @@ def test_adaptive_trail_width_override_has_no_consumer():
         capture_output=True,
         text=True,
     ).stdout.split()
-    assert out == ["backend/services/day_adaptive_trail.py"], f"unexpected consumers: {out}"
+    assert out == []
 
 
 # --------------------------------------------------------------------------

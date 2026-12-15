@@ -100,7 +100,7 @@ def unified_contract_manifest() -> list[FamilySpec]:
             "day",
             "diagnostic_only",
             0.0,
-            "day_feature_stack_v2.py (feeds sizing/targets/exits, not ctx_multiplier — see day_adaptive_targets.py / scalp_dynamic_sizing.py)",
+            "day_feature_stack_v2.py (feeds sizing/targets/exits, not ctx_multiplier — see day_adaptive_targets.py)",
             "day_feature_stack_v2.py",
         ),
         FamilySpec(
@@ -202,7 +202,6 @@ def unified_contract_manifest() -> list[FamilySpec]:
             "scalp_strategy_router.py env SCALP_MTF_5M_CONFLICT_RANK_MULT",
             "scalp_strategy_router.py",
         ),
-        FamilySpec("scalp_dynamic_sizing", "scalp", "sizing", 1.0, "scalp_dynamic_sizing.compute_scalp_position_size (multiplicative combined factor)", "scalp_dynamic_sizing.py"),
         FamilySpec(
             "calibration_confidence_mult",
             "scalp",
@@ -210,10 +209,6 @@ def unified_contract_manifest() -> list[FamilySpec]:
             float(os.getenv("CALIBRATION_DEGRADED_CONFIDENCE_MULT", "0.85")),
             "ai_calibration_tracker.calibration_confidence_multiplier (env CALIBRATION_DEGRADED_CONFIDENCE_MULT; 1.0 unless Brier/ECE measured degraded)",
             "ai_calibration_tracker.py",
-        ),
-        FamilySpec("scalp_execution_style", "scalp", "exit", 0.0, "scalp_execution_selector.py — chooses order type, not a size/decision input", "scalp_execution_selector.py"),
-        FamilySpec(
-            "day_adaptive_trail", "day", "exit", 0.0, "day_adaptive_trail.py — ratchet-only override, no numeric weight (replaces fixed tier when arm history supports it)", "day_adaptive_trail.py"
         ),
         FamilySpec("day_adaptive_target", "day", "exit", 0.0, "day_adaptive_targets.py — tighten-only additional target candidate (MFE-percentile)", "day_adaptive_targets.py"),
         FamilySpec(

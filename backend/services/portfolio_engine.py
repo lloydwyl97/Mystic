@@ -15687,51 +15687,6 @@ class PortfolioEngine:
             exit_trigger,
         )
 
-    async def execute_legacy_inventory_cleanup(self, symbol: str) -> dict[str, Any] | None:
-        """Close pre-router legacy DAY inventory; excluded from new-regime scoreboard."""
-        from backend.services.day_trade_thesis import EXIT_LEGACY_INVENTORY_CLEANUP
-
-        ns = normalize_symbol(symbol)
-        if ns not in self.open_positions:
-            await self._load_positions_from_sqlite()
-        position = self.open_positions.get(ns)
-        if position is None or float(position.quantity or 0) <= 0:
-            logger.warning("LEGACY_CLEANUP_SKIP: no open position for %s", ns)
-            return None
-
-        mark, _src, _age, _ok = await self._resolve_fresh_mark_for_sell(ns)
-        if not mark or mark <= 0:
-            mark = float(self._position_mark_prices.get(ns) or position.entry_price or 0)
-        if mark <= 0:
-            logger.error("LEGACY_CLEANUP_SKIP: no mark for %s", ns)
-            return None
-
-        qty = float(position.quantity or 0)
-        entry = float(position.entry_price or 0)
-        entry_ts = float(position.entry_time or 0)
-        logger.info(
-            "LEGACY_INVENTORY_CLEANUP_EXIT symbol=%s qty=%.8f entry=%.8f mark=%.8f legacy=%s",
-            ns,
-            qty,
-            entry,
-            mark,
-            bool(getattr(position, "legacy_pre_regime_router", False)),
-        )
-        result = await self.execute_sell_fifo(
-            ns,
-            qty,
-            mark,
-            ExitType.MANUAL,
-            EXIT_LEGACY_INVENTORY_CLEANUP,
-            force_sell=True,
-            engine_id=str(getattr(position, "engine_id", "") or ""),
-        )
-        if result:
-            result["legacy_cleanup"] = True
-            result["entry_time"] = entry_ts
-            result["exit_reason"] = EXIT_LEGACY_INVENTORY_CLEANUP
-        return result
-
     async def execute_sell_fifo(
         self,
         symbol: str,

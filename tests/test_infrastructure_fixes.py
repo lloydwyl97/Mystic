@@ -3,8 +3,6 @@ import os
 from pathlib import Path
 from types import SimpleNamespace
 
-from sqlalchemy.sql.elements import TextClause
-
 
 def test_db_default_path_and_engine_singleton(monkeypatch):
     from backend import database_schema
@@ -63,58 +61,6 @@ def test_live_execution_flag_reads_named_environment_variable(monkeypatch):
     assert live_test_mode._live_execution_flag_value() is True
     monkeypatch.setenv("LIVE_EXECUTION", "false")
     assert live_test_mode._live_execution_flag_value() is False
-
-
-def test_performance_monitor_uses_async_shared_redis_without_closing(monkeypatch):
-    from backend import performance_monitor as module
-
-    class FakeRedis:
-        closed = False
-
-        async def get(self, key):
-            if key == "paper_trading:stats":
-                return '{"total_trades": 3, "win_rate": 0.5}'
-            return None
-
-        async def scan_iter(self, **_kwargs):
-            yield "paper:position:BTCUSDT"
-
-        async def hgetall(self, _key):
-            return {"quantity": "2", "current_price": "10"}
-
-        def close(self):
-            self.closed = True
-            raise AssertionError("shared Redis client must not be closed")
-
-    redis = FakeRedis()
-    monkeypatch.setattr(module, "REDIS_AVAILABLE", True)
-    monkeypatch.setattr(module, "get_redis_service", lambda: redis)
-
-    stats = asyncio.run(module.PerformanceMonitor()._get_redis_trading_stats())
-    assert stats["total_trades"] == 3
-    assert stats["active_positions"] == 1
-    assert stats["portfolio_value"] == 20
-    assert redis.closed is False
-
-
-def test_performance_monitor_database_probe_uses_sqlalchemy_text(monkeypatch):
-    from backend import performance_monitor as module
-
-    executed = []
-
-    class FakeSession:
-        def __enter__(self):
-            return self
-
-        def __exit__(self, *_args):
-            return False
-
-        def execute(self, statement):
-            executed.append(statement)
-
-    monkeypatch.setattr(module, "SessionLocal", FakeSession)
-    assert asyncio.run(module.PerformanceMonitor()._check_database_connectivity()) is True
-    assert isinstance(executed[0], TextClause)
 
 
 def test_user_stream_starts_with_lazy_trading_client_when_live(monkeypatch):

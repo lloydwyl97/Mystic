@@ -21,12 +21,7 @@ try:
 except ImportError:
     process_memory_profiler = None
 
-# Service auto-restart DISABLED (user request - not important)
-# try:
-#     from backend.services.service_auto_restart import service_auto_restart
-# except ImportError:
-#     service_auto_restart = None
-service_auto_restart = None  # DISABLED
+service_auto_restart = None
 
 try:
     from backend.services.memory_leak_analyzer import memory_leak_analyzer

@@ -92,12 +92,7 @@ try:
 except (ImportError, ModuleNotFoundError):
     configure_all_rotating_handlers = None  # type: ignore[assignment]
 
-# Service auto-restart import - DISABLED (user request - not important)
-# try:
-#     from backend.services.service_auto_restart import service_auto_restart
-# except (ImportError, ModuleNotFoundError):
-#     service_auto_restart = None  # type: ignore[assignment]
-service_auto_restart = None  # DISABLED
+service_auto_restart = None
 
 # Data service imports (for startup in create_app)
 try:
