@@ -161,6 +161,66 @@ async def _market_role_outcome_sync_loop() -> None:
         await asyncio.sleep(_SCALP_INGEST_INTERVAL_SEC)
 
 
+async def _verified_paper_counterfactual_loop() -> None:
+    """Resolve matured VerifiedPaper rejected/skipped decisions & HOLD observations every 5 minutes."""
+    from pathlib import Path
+
+    while True:
+        try:
+            from backend.database_schema import DATABASE_PATH
+            from backend.services.autonomous_research.counterfactual_learning import (
+                resolve_verified_paper_counterfactuals,
+            )
+
+            db_path = str(DATABASE_PATH)
+            paper_db = Path(db_path).resolve().with_name("verified_paper_execution.db")
+            if paper_db.is_file():
+                res = await asyncio.to_thread(resolve_verified_paper_counterfactuals, str(paper_db), db_path)
+                if any(res.get(k, 0) > 0 for k in ("resolved_decisions", "resolved_holds", "backfilled_errors")):
+                    logger.info(
+                        "PAPER_COUNTERFACTUAL_RESOLVE decisions=%d holds=%d forecast_errors=%d",
+                        res.get("resolved_decisions", 0),
+                        res.get("resolved_holds", 0),
+                        res.get("backfilled_errors", 0),
+                    )
+        except Exception as exc:
+            logger.debug("PAPER_COUNTERFACTUAL_RESOLVE_SKIPPED %s", exc)
+        await asyncio.sleep(_SCALP_INGEST_INTERVAL_SEC)
+
+
+async def _autonomous_strategy_research_loop() -> None:
+    """Periodic autonomous strategy discovery, evolution & purged-holdout validation loop (30m cadence)."""
+    from pathlib import Path
+
+    await asyncio.sleep(20)  # allow startup ingestion to settle before first research pass
+    while True:
+        try:
+            from backend.database_schema import DATABASE_PATH
+            from backend.services.autonomous_research.discovery_and_evolution import run_autonomous_research_cycle
+
+            db_path = str(DATABASE_PATH)
+            paper_db = Path(db_path).resolve().with_name("verified_paper_execution.db")
+            res = await asyncio.to_thread(
+                run_autonomous_research_cycle,
+                db_path,
+                str(paper_db) if paper_db.is_file() else None,
+                generations=3,
+                per_family=2,
+            )
+            logger.info(
+                "AUTONOMOUS_RESEARCH_CYCLE run_id=%s tested=%s dev_passed=%s holdout_validated=%s promoted=%s elapsed=%.2fs",
+                res.get("run_id"),
+                res.get("tested_candidates"),
+                res.get("dev_passed_count"),
+                res.get("holdout_validated_count"),
+                res.get("promoted_count"),
+                float(res.get("elapsed_sec") or 0.0),
+            )
+        except Exception as exc:
+            logger.debug("AUTONOMOUS_RESEARCH_CYCLE_SKIPPED %s", exc)
+        await asyncio.sleep(_MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC)
+
+
 async def main() -> None:
     from backend.utils.process_singleton import AI_LEARNING_PIDFILE, ProcessAlreadyRunning, acquire_process_singleton
 
@@ -185,6 +245,8 @@ async def main() -> None:
         asyncio.ensure_future(_calibration_tracking_loop())
         asyncio.ensure_future(_multi_target_ml_retrain_loop())
         asyncio.ensure_future(_market_role_outcome_sync_loop())
+        asyncio.ensure_future(_verified_paper_counterfactual_loop())
+        asyncio.ensure_future(_autonomous_strategy_research_loop())
         while True:
             await asyncio.sleep(60)
     except KeyboardInterrupt:

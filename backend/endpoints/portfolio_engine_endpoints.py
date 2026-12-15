@@ -2214,6 +2214,22 @@ async def get_verified_paper_status() -> dict[str, Any]:
     return {"success": True, "data": await asyncio.to_thread(status, DATABASE_PATH)}
 
 
+@router.get("/autonomous-research")
+async def get_autonomous_research_endpoint() -> dict[str, Any]:
+    """Read-only status of autonomous strategy discovery, purged validation, regime & counterfactual learning."""
+    from pathlib import Path
+
+    from backend.services.autonomous_research.discovery_and_evolution import get_autonomous_research_status
+
+    paper_db = Path(DATABASE_PATH).resolve().with_name("verified_paper_execution.db")
+    data = await asyncio.to_thread(
+        get_autonomous_research_status,
+        str(DATABASE_PATH),
+        str(paper_db) if paper_db.is_file() else None,
+    )
+    return {"success": True, "data": data}
+
+
 def _write_env_vars(updates: dict) -> None:
     """Read .env, update/append key=value lines, write back."""
     env_path = os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(__file__))), ".env")

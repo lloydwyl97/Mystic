@@ -1691,6 +1691,25 @@ def fold_verified_paper_advantages(market_db: str, *, now: float | None = None) 
             )
         )
         buys = {str(row["opportunity"]): row for row in source.execute("SELECT opportunity, price, filled, fee FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled, id")}
+        pt_cols = {str(r[1]) for r in source.execute("PRAGMA table_info(paper_trades)")}
+        qty_expr = "quantity" if "quantity" in pt_cols else "1.0 AS quantity"
+        exr_expr = "exit_reason" if "exit_reason" in pt_cols else "'' AS exit_reason"
+        syn_pred = "AND COALESCE(is_synthetic,0)=0" if "is_synthetic" in pt_cols else ""
+        sells_by_opp: dict[str, list[sqlite3.Row]] = {}
+        for srow in source.execute(f"SELECT opportunity, {qty_expr}, price, filled, {exr_expr} FROM paper_trades WHERE UPPER(side)='SELL' {syn_pred} ORDER BY filled, id"):
+            if float(srow["filled"] or 0.0) <= moment:
+                sells_by_opp.setdefault(str(srow["opportunity"]), []).append(srow)
+        open_opps: set[str] = set()
+        if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_positions'").fetchone():
+            open_opps = {str(r[0]) for r in source.execute("SELECT opportunity FROM paper_positions WHERE COALESCE(dust,0)=0")}
+        regimes_by_opp: dict[str, str] = {}
+        if source.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_execution_chain'").fetchone():
+            for crow in source.execute("SELECT opportunity, entry_context_json FROM paper_execution_chain WHERE entry_context_json IS NOT NULL"):
+                try:
+                    cdict = json.loads(crow[1] or "{}")
+                    regimes_by_opp[str(crow[0])] = str(cdict.get("regime_primary") or cdict.get("mtf_state") or "")
+                except ValueError:
+                    continue
         grouped: dict[str, list[sqlite3.Row]] = {}
         for row in source.execute("SELECT opportunity, evaluated_at, features_json FROM paper_position_decisions ORDER BY evaluated_at"):
             grouped.setdefault(str(row["opportunity"]), []).append(row)
@@ -1739,22 +1758,28 @@ def fold_verified_paper_advantages(market_db: str, *, now: float | None = None) 
         engine = str(state["engine_id"] or "").upper()
         if engine != DAY_ENGINE:
             continue
+        opp_sells = sells_by_opp.get(opportunity) or []
+        is_closed = bool(opp_sells) and (opportunity not in open_opps)
+        ex_time = float(opp_sells[-1]["filled"]) if is_closed else None
+        ex_qty = sum(float(s["quantity"] or 0.0) for s in opp_sells) if is_closed else 0.0
+        ex_price = (sum(float(s["quantity"] or 0.0) * float(s["price"] or 0.0) for s in opp_sells) / ex_qty) if (is_closed and ex_qty > 0) else None
+        ex_reason = str(opp_sells[-1]["exit_reason"] or "") if is_closed else ""
         positions.append(
             Position(
                 engine=engine,
                 trade_id=f"vpaper:{opportunity}",
                 symbol=str(state["symbol"] or ""),
                 setup=str(state["setup"] or ""),
-                regime="",
+                regime=regimes_by_opp.get(opportunity, ""),
                 entry_price=entry,
                 entry_time=entered,
-                exit_time=None,
-                exit_price=None,
-                exit_reason="",
+                exit_time=ex_time,
+                exit_price=ex_price,
+                exit_reason=ex_reason,
                 atr=float(state["atr_15m"] or 0.0),
                 anchor=float(state["anchor"] or 0.0),
                 snapshots=snapshots,
-                closed=False,
+                closed=is_closed,
             )
         )
     if not positions:

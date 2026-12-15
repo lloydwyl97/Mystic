@@ -594,3 +594,61 @@ async def test_completed_partial_exit_training_uses_whole_lot(tmp_path, monkeypa
     assert row["net_profit_pct"] == pytest.approx(-1.04 / 20.02)
     assert row["exit_price"] == pytest.approx(9.5)
     assert row["gross_pnl_pct"] == pytest.approx(-0.05)
+
+
+@pytest.mark.asyncio
+async def test_order_boundary_blocks_entry_when_continuation_already_commands_exit(tmp_path, paper_mode, monkeypatch):
+    """Regression: never buy a candidate whose own exit controller already evaluates 'exit' on the arrival book."""
+    from backend.services import paper_position_management as ppm
+
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0})
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 50.0, 0.01
+
+    async def preflight(**_kwargs):
+        return SimpleNamespace(
+            passed=True,
+            book_age_sec=0.01,
+            best_bid=49.98,
+            best_ask=50.0,
+            expected_avg_fill=50.0,
+            protected_limit_price=50.05,
+            executable_qty=10.0,
+            spread_pct=0.0004,
+            price_impact_pct=0.0,
+        )
+
+    async def arrival(symbol, *, priority):
+        return SimpleNamespace(last_update_id=11, asks=[[50.0, 10.0]], bids=[[49.98, 10.0]])
+
+    runner.filters.get_symbol_filters = get_filters
+    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    monkeypatch.setattr(paper, "run_protected_preflight", preflight)
+    monkeypatch.setattr(paper, "_fetch_order_book", arrival)
+    monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH, "book_age_ms": 5.0})
+
+    now_bar = int(time.time()) // 60 * 60
+    bad_sig = SimpleNamespace(symbol="SOLUSDT", setup="STRUCTURED_PULLBACK_RECLAIM", opportunity_id="bad-cont", atr_15m=0.5, bar_close_ts=now_bar)
+    good_sig = SimpleNamespace(symbol="ETHUSDT", setup="RANGE_BOUNCE", opportunity_id="good-cont", atr_15m=5.0, bar_close_ts=now_bar)
+
+    def fake_terminal(_mkt, *, symbol, unrealized_net, **_kw):
+        return (unrealized_net - 0.0005) if symbol == "SOLUSDT" else (unrealized_net + 0.0020)
+
+    monkeypatch.setattr(ppm, "continuation_terminal", fake_terminal)
+    await runner._candidate(paper.DAY, bad_sig, ask, cfg, False)
+    await runner._candidate(paper.DAY, good_sig, ask, cfg, False)
+
+    with closing(sqlite3.connect(runner.path)) as db:
+        decs = dict(db.execute("SELECT opportunity, result FROM paper_decisions").fetchall())
+        open_syms = [r[0] for r in db.execute("SELECT symbol FROM paper_positions").fetchall()]
+    assert decs["bad-cont"] == "EDGE_DECAYED_AT_ORDER"
+    assert decs["good-cont"] == "PAPER_FILLED"
+    assert open_syms == ["ETHUSDT"]

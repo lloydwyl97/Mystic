@@ -917,6 +917,13 @@ def sync_historical_outcomes_to_role_learner(
                             if ctx_json is None:
                                 continue
                             strat = "scalp" if "SCALP" in str(legs[0][7] or "").upper() else "day"
+                            mfe_v = None
+                            mae_v = None
+                            if "paper_position_state" in ptables:
+                                st_r = pconn.execute("SELECT mfe, mae FROM paper_position_state WHERE opportunity=?", (opp,)).fetchone()
+                                if st_r is not None:
+                                    mfe_v = float(st_r[0]) if st_r[0] is not None else None
+                                    mae_v = float(st_r[1]) if st_r[1] is not None else None
                             record_trade_outcome(
                                 trading_db_path,
                                 trade_id=tid,
@@ -926,8 +933,8 @@ def sync_historical_outcomes_to_role_learner(
                                 realized_pnl_pct=net / basis,
                                 hold_seconds=max(0, round(exit_ts - entry_ts)),
                                 exit_reason=str(legs[-1][9] or "PAPER_VERIFIED_CLOSE"),
-                                mfe_pct=None,
-                                mae_pct=None,
+                                mfe_pct=mfe_v,
+                                mae_pct=mae_v,
                                 market_regime=reg,
                                 context_snapshot_json=ctx_json,
                                 execution_mode="paper",

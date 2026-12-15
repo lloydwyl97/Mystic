@@ -452,6 +452,23 @@ def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | N
     bars = _load_closed_1m_bars(db_path, symbol, limit=75, as_of=min(moment, bar_open + 60))
     if not _btc_market_healthy(bars, moment) or round(bars[-1][0]) != bar_open or bars[-1][5] <= 0:
         return {}
+    frozen_btc = _compute_frozen_spec_features(bars, bars, bar_open)
+    if isinstance(frozen_btc, dict):
+        alt_r5: list[float] = []
+        alt_r15: list[float] = []
+        for asym in ALT_UNIVERSE:
+            abars = _load_closed_1m_bars(db_path, asym, limit=20, as_of=min(moment, bar_open + 60))
+            if len(abars) >= 16 and round(abars[-1][0]) == bar_open:
+                r5 = _aligned_return(abars, 5)
+                r15 = _aligned_return(abars, 15)
+                if r5 is not None:
+                    alt_r5.append(r5)
+                if r15 is not None:
+                    alt_r15.append(r15)
+        if alt_r5:
+            frozen_btc["rs5"] = float(frozen_btc["b5"] - sum(alt_r5) / len(alt_r5))
+        if alt_r15:
+            frozen_btc["rs15"] = float(frozen_btc["b15"] - sum(alt_r15) / len(alt_r15))
     signals = {}
     for engine, setup, lookback, direction, threshold in (
         ("DAY_V2", DAY_PAPER_BTC_SETUP, 15, 1, DAY_BTC_15M_MIN_RET),
@@ -471,7 +488,7 @@ def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | N
             atr_15m=_estimate_atr_15m(bars),
             detail=f"btc{lookback}m={move * 1e4:+.1f}bp paper_only",
             opportunity_id=_make_opportunity_id(engine, symbol, setup, bar_open),
-            frozen_features=_compute_frozen_spec_features(bars, bars, bar_open),
+            frozen_features=dict(frozen_btc) if frozen_btc is not None else None,
         )
     return signals
 

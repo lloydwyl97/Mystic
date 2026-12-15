@@ -374,7 +374,8 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 if basis <= 0.0:
                     continue
                 net_usd = sum(float(x[6] or 0.0) for x in legs[1:] if x[1] == "SELL")
-                strat = PAPER_SERIES.get(str(drow[3] or ""))
+                setup_raw = str(drow[3] or "")
+                strat = PAPER_SERIES.get(setup_raw) or (setup_raw if setup_raw.startswith("AUTO_") else None)
                 if not strat:
                     continue
                 net_return = net_usd / basis
@@ -383,7 +384,7 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 # A structure setup has its own managed lifecycle, not the verified
                 # 60-minute lead-lag contract. Its active setup posterior must learn
                 # the actual net of that completed policy, not a hypothetical mark.
-                structure_policy = str(drow[1]) == DAY and str(drow[3]) in STRUCTURE_SETUPS
+                structure_policy = str(drow[1]) == DAY and (setup_raw in STRUCTURE_SETUPS or setup_raw.startswith("AUTO_"))
                 if not structure_policy and not counts_for_fixed_horizon(db, opp):
                     from backend.services.paper_position_management import horizon_mark_return, horizon_quote_return, verified_horizon_seconds
 
@@ -631,6 +632,9 @@ def _causal_mtf_from_db(db: sqlite3.Connection, as_of_epoch: float) -> dict[str,
     return out
 
 
+_RT_FEATURE_CACHE: dict[tuple[str, int, str, int], tuple[tuple[float, ...], tuple[float, ...]]] = {}
+
+
 def _inline_causal_paper_models(
     signals,
     decision: int,
@@ -649,20 +653,31 @@ def _inline_causal_paper_models(
     cost_val = float(FROZEN_SPEC["training_cost_bps"]) / 1e4
     bars_1m = {}
     mtf_by_grid: dict[int, dict[str, dict]] = {}
+    resolved_mkt = ""
+    mkt_ino = 0
 
-    if market_path is not None and market_path.is_file():
+    if market_path is not None and market_path.is_file() and market_path.stat().st_size > 0:
         try:
-            with _connect(market_path.resolve(), read_only=True) as mdb:
-                has_ohlcv = mdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_ohlcv'").fetchone() is not None
-                if has_ohlcv:
-                    min_dec = min([int(decision), *[int(r["decision_at"]) for r in closed_roundtrips if r["decision_at"] > 0]])
-                    bars_1m = _load_bars(mdb, since_epoch=max(0, min_dec - 4500), until_epoch=int(decision) - 60)
-                    for r in closed_roundtrips:
-                        grid = int(math.floor(max(0.0, r["decision_at"] - 60.0) / 900.0) * 900)
-                        if grid > 0 and grid not in mtf_by_grid:
-                            mtf_by_grid[grid] = _causal_mtf_from_db(mdb, float(grid))
+            mp = market_path.resolve()
+            st_info = mp.stat()
+            resolved_mkt = str(mp)
+            mkt_ino = int(st_info.st_ino)
+            uncached_rts = [r for r in closed_roundtrips if r["decision_at"] > 0 and (resolved_mkt, mkt_ino, str(r["opportunity"]), round(r["decision_at"])) not in _RT_FEATURE_CACHE]
+            need_sig_bars = any(not (isinstance(getattr(s, "frozen_features", None), dict) and all(k in s.frozen_features for k in base_keys)) for s in signals)
+            if uncached_rts or need_sig_bars:
+                with _connect(mp, read_only=True) as mdb:
+                    has_ohlcv = mdb.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_ohlcv'").fetchone() is not None
+                    if has_ohlcv:
+                        min_dec = min([int(decision), *[int(r["decision_at"]) for r in uncached_rts]]) if uncached_rts else int(decision)
+                        bars_1m = _load_bars(mdb, since_epoch=max(0, min_dec - 4500), until_epoch=int(decision) - 60)
+                        for r in uncached_rts:
+                            grid = int(math.floor(max(0.0, r["decision_at"] - 60.0) / 900.0) * 900)
+                            if grid > 0 and grid not in mtf_by_grid:
+                                mtf_by_grid[grid] = _causal_mtf_from_db(mdb, float(grid))
         except Exception:
             bars_1m = {}
+
+    from backend.services.autonomous_research.discovery_and_evolution import get_promoted_strategy_prior
 
     strat_posts: dict[str, _OnlineRidgePosterior] = {}
     strat_ids: dict[str, list[str]] = {}
@@ -675,20 +690,35 @@ def _inline_causal_paper_models(
     def _get_strat_post(st: str) -> _OnlineRidgePosterior:
         if st not in strat_posts:
             prior = STRATEGY_FIXED_FORECAST.get(st, 0.0)
+            if st.startswith("AUTO_") and resolved_mkt:
+                auto_prior, _ = get_promoted_strategy_prior(resolved_mkt, st)
+                prior = auto_prior
             strat_posts[st] = _OnlineRidgePosterior(prior, combined_scales, ridge_val, cost_val)
             strat_ids[st] = []
         return strat_posts[st]
 
+    zero_bx = (0.0,) * len(base_keys)
+    zero_mx = (0.0,) * len(MTF_CONTEXT_SCALES)
     for rt in closed_roundtrips:
         st = rt["strategy"]
         eng = rt["engine_id"]
         sym = rt["symbol"]
-        bopen = round(rt["decision_at"]) - 60
-        fd = _extract_feature_dict(bars_1m, sym, bopen) if bars_1m and bopen > 0 else None
-        bx = tuple(float(fd[k]) for k in base_keys) if fd is not None else (0.0,) * len(base_keys)
-        grid = int(math.floor(max(0.0, float(bopen)) / 900.0) * 900)
-        m_entry = (mtf_by_grid.get(grid) or {}).get(sym)
-        mx = tuple(m_entry["vector"]) if isinstance(m_entry, dict) and m_entry.get("vector") is not None else (0.0,) * len(MTF_CONTEXT_SCALES)
+        dec_key = round(rt["decision_at"])
+        cache_key = (resolved_mkt, mkt_ino, str(rt["opportunity"]), dec_key) if resolved_mkt else None
+        cached_pair = _RT_FEATURE_CACHE.get(cache_key) if cache_key is not None else None
+        if cached_pair is not None:
+            bx, mx = cached_pair
+        else:
+            bopen = dec_key - 60
+            fd = _extract_feature_dict(bars_1m, sym, bopen) if bars_1m and bopen > 0 else None
+            bx = tuple(float(fd[k]) for k in base_keys) if fd is not None else zero_bx
+            grid = int(math.floor(max(0.0, float(bopen)) / 900.0) * 900)
+            m_entry = (mtf_by_grid.get(grid) or {}).get(sym)
+            mx = tuple(m_entry["vector"]) if isinstance(m_entry, dict) and m_entry.get("vector") is not None else zero_mx
+            if cache_key is not None and (bx != zero_bx or mx != zero_mx):
+                if len(_RT_FEATURE_CACHE) > 8192:
+                    _RT_FEATURE_CACHE.clear()
+                _RT_FEATURE_CACHE[cache_key] = (bx, mx)
         sp = _get_strat_post(st)
         sp.update(bx + mx, float(rt["net_return"]))
         strat_ids[st].append(rt["opportunity"])
@@ -698,7 +728,8 @@ def _inline_causal_paper_models(
 
     computed: dict[str, dict] = {}
     for sig in signals:
-        st = PAPER_SERIES.get(sig.setup) or "DAY"
+        raw_setup = str(getattr(sig, "setup", "") or "")
+        st = PAPER_SERIES.get(raw_setup) or (raw_setup if raw_setup.startswith("AUTO_") else "DAY")
         eng = getattr(sig, "engine_id", None) or (DAY if "DAY" in st else SCALP)
         base_sym = sig.symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
         ff = getattr(sig, "frozen_features", None)
@@ -843,13 +874,19 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         else {}
     )
 
+    from backend.services.autonomous_research.counterfactual_learning import get_counterfactual_forecast_adjustment
+    from backend.services.autonomous_research.regime_intelligence import classify_causal_regime, compute_regime_entry_adjustment
     from backend.services.market_role_outcome_learner import get_active_paper_role_adjustment
 
+    mkt_ready = market_path is not None and Path(market_path).is_file() and Path(market_path).stat().st_size > 0
+    pap_ready = paper_path is not None and Path(paper_path).is_file() and Path(paper_path).stat().st_size > 0
+    regime_cache: dict[str, object] = {}
     role_dbs = [p for p in (paper_path, market_path) if p is not None]
     audit = {}
     for sig in signals:
         strategy = str(PAPER_SERIES.get(sig.setup) or sig.setup)
-        eng_family = "day" if ("DAY" in strategy or getattr(sig, "engine_id", "") == DAY) else "scalp"
+        eng_id = str(getattr(sig, "engine_id", "") or (DAY if "DAY" in strategy else SCALP))
+        eng_family = "day" if ("DAY" in strategy or eng_id == DAY) else "scalp"
         pred_id = canonical_prediction_id(strategy, sig.symbol, int(decision))
 
         if sig.opportunity_id in sealed_rows:
@@ -890,13 +927,30 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             market_mtf_map=market_mtf_map,
         )
         role_learned_adj, role_samples = get_active_paper_role_adjustment(role_dbs, sig.symbol, eng_family, mtf_ctx) if role_dbs else (0.0, 0)
+        regime_snap = None
+        if mkt_ready:
+            if sig.symbol not in regime_cache:
+                regime_cache[sig.symbol] = classify_causal_regime(str(Path(market_path).resolve()), sig.symbol, float(decision) - 60.0)
+            regime_snap = regime_cache[sig.symbol]
+        regime_adj = compute_regime_entry_adjustment(regime_snap, setup=sig.setup, engine_id=eng_id) if regime_snap is not None else 0.0
+        cf_adj, cf_meta = (
+            get_counterfactual_forecast_adjustment(
+                str(Path(paper_path).resolve()),
+                engine_id=eng_id,
+                symbol=sig.symbol,
+                setup=sig.setup,
+                before_epoch=float(decision),
+            )
+            if pap_ready
+            else (0.0, {"confirmed_samples": 0, "counterfactual_samples": 0})
+        )
         continuation_adv = _continuation_rank_adjustment(market_path, sig, float(decision))
         # Only a continuation that is worse than the posterior moves the rank.
         # Adding the whole advantage would count the expected return twice.
         continuation_pull = 0.0
         if continuation_adv is not None:
             continuation_pull = min(0.0, float(continuation_adv) - float(posterior_est))
-        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + continuation_pull
+        expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + float(regime_adj) + float(cf_adj) + continuation_pull
 
         entry_audit = {
             "prediction_id": pred_id,
@@ -905,6 +959,11 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             "mtf_live_adjustment": mtf_live_adj,
             "role_learned_adjustment": role_learned_adj,
             "role_learned_samples": role_samples,
+            "regime_adjustment": regime_adj,
+            "regime_primary": getattr(regime_snap, "primary_label", None),
+            "counterfactual_adjustment": cf_adj,
+            "confirmed_forecast_error_samples": int(cf_meta.get("confirmed_samples") or 0),
+            "counterfactual_samples": int(cf_meta.get("counterfactual_samples") or 0),
             "continuation_advantage": continuation_adv,
             "continuation_rank_pull": continuation_pull,
             "predictive_sd": uncertainty,
@@ -1210,6 +1269,21 @@ class VerifiedPaper:
                 if extra.opportunity_id not in present:
                     candidates[DAY].append(extra)
                     present.add(extra.opportunity_id)
+        if self.market.is_file() and self.market.stat().st_size > 0:
+            from backend.services.autonomous_research.discovery_and_evolution import evaluate_active_autonomous_signals
+
+            for eng_key in list(candidates.keys()):
+                present_ids = {getattr(sig, "opportunity_id", None) for sig in candidates[eng_key]}
+                auto_sigs = await asyncio.to_thread(
+                    evaluate_active_autonomous_signals,
+                    str(self.market),
+                    engine_id=eng_key,
+                    bar_open_ts=int(bar),
+                )
+                for auto_sig in auto_sigs:
+                    if auto_sig.opportunity_id not in present_ids:
+                        candidates[eng_key].append(auto_sig)
+                        present_ids.add(auto_sig.opportunity_id)
         return blocked, candidates
 
     def _bar_due(self, bar):
@@ -1238,6 +1312,25 @@ class VerifiedPaper:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
                 await self._candidate(engine, sig, resolve_ask, cfg, blocked)
+            if not self.structural and int(bar) % 900 == 0 and self.market.is_file() and self.market.stat().st_size > 0:
+                emitted_syms = {str(getattr(s, "symbol", "")) for s in structural}
+                if len(emitted_syms) < 4:
+                    from backend.services.autonomous_research.counterfactual_learning import record_bar_hold_observation
+                    from backend.services.verified_alpha_signals import _load_closed_1m_bars
+
+                    for hsym in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
+                        if hsym in emitted_syms:
+                            continue
+                        hbars = await asyncio.to_thread(_load_closed_1m_bars, str(self.market), hsym, limit=2, as_of=float(bar + 60))
+                        if hbars and hbars[-1][4] > 0:
+                            await asyncio.to_thread(
+                                record_bar_hold_observation,
+                                str(self.path),
+                                engine_id=engine,
+                                symbol=hsym,
+                                bar_open_ts=int(bar),
+                                ref_price=float(hbars[-1][4]),
+                            )
         with _connect(self.path) as db, db:
             db.execute("UPDATE paper_account SET last_bar=? WHERE id=1", (bar,))
 
@@ -1308,22 +1401,57 @@ class VerifiedPaper:
                 else:
 
                     async def boundary(pre):
-                        from backend.config.protected_execution import ORDERBOOK_MAX_AGE_SEC
-                        from backend.services.day_order_flow_tape import read_tape
-
                         stamp = time.time()
-                        tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
-                        floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
-                        edge = edge_at_order_boundary(
-                            verified_scalp_executable_edge(),
-                            arm_price=ask,
-                            best_ask=max(pre.best_ask, floor or 0),
-                            spread_pct=pre.spread_pct,
-                            impact_pct=pre.price_impact_pct,
-                        )
-                        return edge is not None and edge["eligible"]
+                        if engine == SCALP:
+                            from backend.config.protected_execution import ORDERBOOK_MAX_AGE_SEC
+                            from backend.services.day_order_flow_tape import read_tape
 
-                    fill, result = await self._try_fill(sig.symbol, "BUY", qty, ask, filters, budget=budget, boundary=boundary if engine == SCALP else None)
+                            tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
+                            floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
+                            edge = edge_at_order_boundary(
+                                verified_scalp_executable_edge(),
+                                arm_price=ask,
+                                best_ask=max(pre.best_ask, floor or 0),
+                                spread_pct=pre.spread_pct,
+                                impact_pct=pre.price_impact_pct,
+                            )
+                            if edge is None or not edge["eligible"]:
+                                return False
+                        if not self.structural:
+                            from backend.services.adaptive_learning import learned_hold_or_exit
+                            from backend.services.paper_position_management import (
+                                MANAGED_LIFECYCLES,
+                                continuation_terminal,
+                                lifecycle_for,
+                            )
+
+                            if lifecycle_for(engine, sig.setup) in MANAGED_LIFECYCLES:
+                                entry_px = float(getattr(pre, "expected_avg_fill", 0.0) or getattr(pre, "best_ask", 0.0) or ask or 0.0)
+                                mark_px = float(getattr(pre, "best_bid", 0.0) or entry_px)
+                                if entry_px > 0 and mark_px > 0:
+                                    cost_rt = 2.0 * float(TAKER_FEE)
+                                    unrealized_now = mark_px / entry_px - 1.0 - cost_rt
+                                    term_now = await asyncio.to_thread(
+                                        continuation_terminal,
+                                        str(self.market),
+                                        engine_id=engine,
+                                        symbol=sig.symbol,
+                                        setup=sig.setup,
+                                        entry=entry_px,
+                                        mark=mark_px,
+                                        unrealized_net=unrealized_now,
+                                        mfe=0.0,
+                                        mae=max(0.0, 1.0 - mark_px / entry_px),
+                                        high_water=entry_px,
+                                        age_sec=0.0,
+                                        now=stamp,
+                                    )
+                                    if learned_hold_or_exit(expected_terminal_net=term_now, unrealized_net=unrealized_now) == "exit":
+                                        return False
+                        return True
+
+                    use_boundary = boundary if (engine == SCALP or not self.structural) else None
+                    fill, result = await self._try_fill(sig.symbol, "BUY", qty, ask, filters, budget=budget, boundary=use_boundary)
 
         decision_epoch = round(float(sig.bar_close_ts))
         strategy = PAPER_SERIES.get(sig.setup) or sig.setup
@@ -1331,7 +1459,7 @@ class VerifiedPaper:
         sealed_at, model_digest, sealed_model = _lookup_sealed_forecast(self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch)
         decision_outcome = "PAPER_FILLED" if fill else result
 
-        entry_ctx_json = None
+        entry_ctx_dict: dict = {}
         if fill and not self.structural:
             try:
                 sealed_mtf = sealed_model.get("mtf_context") if isinstance(sealed_model, dict) and isinstance(sealed_model.get("mtf_context"), dict) else None
@@ -1341,17 +1469,34 @@ class VerifiedPaper:
                         market_mtf = _causal_mtf_from_db(mdb, float(decision_epoch) - 60.0)
                 ctx_dict, _ = _resolve_causal_mtf_context(sig.symbol, decision_epoch, sealed_mtf=sealed_mtf, market_mtf_map=market_mtf)
                 if ctx_dict:
-                    entry_ctx_json = json.dumps(ctx_dict, separators=(",", ":"), default=str)
+                    entry_ctx_dict.update(ctx_dict)
             except Exception:
-                entry_ctx_json = None
+                entry_ctx_dict = {}
 
         with _connect(self.path) as db, db:
-            if model_digest is None and not self.structural:
+            if not self.structural:
                 pr_row = db.execute("SELECT forecasts_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?", (engine, decision_epoch)).fetchone()
                 if pr_row and pr_row[0]:
                     pr_meta = (json.loads(pr_row[0]) or {}).get(sig.opportunity_id) or {}
-                    sealed_at = pr_meta.get("sealed_at", sealed_at)
-                    model_digest = pr_meta.get("model_digest", model_digest)
+                    if model_digest is None:
+                        sealed_at = pr_meta.get("sealed_at", sealed_at)
+                        model_digest = pr_meta.get("model_digest", model_digest)
+                    if fill and pr_meta:
+                        for f_key in (
+                            "expected_net",
+                            "posterior_estimate",
+                            "continuation_advantage",
+                            "continuation_rank_pull",
+                            "role_learned_adjustment",
+                            "regime_adjustment",
+                            "regime_primary",
+                            "counterfactual_adjustment",
+                            "forecast_source",
+                            "active_arm",
+                        ):
+                            if f_key in pr_meta and f_key not in entry_ctx_dict:
+                                entry_ctx_dict[f_key] = pr_meta[f_key]
+            entry_ctx_json = json.dumps(entry_ctx_dict, separators=(",", ":"), default=str) if entry_ctx_dict else None
             db.execute(
                 "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
                 (
@@ -1509,8 +1654,15 @@ class VerifiedPaper:
         engine, symbol, setup, price = p["engine_id"], p["symbol"], p["setup"], p["entry_price"]
         exit_setup = BTC_PAPER_EXIT_SETUP.get(setup, setup)
         cost = 2 * TAKER_FEE
+        prior_net = None
         with _connect(self.path) as db, db:
             state = update_excursion(db, p["opportunity"], mark, price, cost)
+            prev_row = db.execute(
+                "SELECT unrealized_net FROM paper_position_decisions WHERE opportunity=? AND evaluated_at<=? ORDER BY evaluated_at DESC LIMIT 1",
+                (p["opportunity"], float(now) - 4.0),
+            ).fetchone()
+            if prev_row and prev_row[0] is not None:
+                prior_net = float(prev_row[0])
         managed = bool(state and state.get("lifecycle") in MANAGED_LIFECYCLES)
         highest = float(state["high_water"]) if managed else price
         atr = float(state["atr_15m"] or 0.0) if managed else 0.0
@@ -1533,6 +1685,7 @@ class VerifiedPaper:
                 high_water=highest,
                 age_sec=max(0.0, now - float(p["opened"] or now)),
                 now=now,
+                prev_net=prior_net,
             )
             with _connect(self.path) as db, db:
                 db.execute("UPDATE paper_position_state SET continuation_net=? WHERE opportunity=?", (terminal, p["opportunity"]))
@@ -1715,26 +1868,51 @@ class VerifiedPaper:
                     exit_reason=str(reason),
                     now=now,
                 )
+        if fully_closed and not self.structural and tot_pnl_pct is not None:
+            try:
+                from backend.services.autonomous_research.counterfactual_learning import record_confirmed_forecast_error
+
+                parsed_c = json.loads(ctx_snap) if ctx_snap else {}
+                pred_net = parsed_c.get("expected_net")
+                with _connect(self.path) as db, db:
+                    record_confirmed_forecast_error(
+                        db,
+                        opportunity=p["opportunity"],
+                        engine_id=engine,
+                        symbol=symbol,
+                        setup=setup,
+                        regime_label=str(parsed_c.get("regime_primary") or parsed_c.get("mtf_state") or "unknown"),
+                        exit_reason=str(reason or ""),
+                        predicted_net=float(pred_net) if pred_net is not None else None,
+                        realized_net=float(tot_pnl_pct),
+                        mfe_pct=float(state["mfe"]) if (managed and state and state.get("mfe") is not None) else None,
+                        mae_pct=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
+                        hold_seconds=max(0.0, float(exit_filled) - float(p["opened"] or exit_filled)),
+                        closed_at=float(exit_filled),
+                    )
+            except Exception:
+                logger.debug("PAPER_FORECAST_ERROR_LOG_SKIPPED", exc_info=True)
         if fully_closed and not self.structural and tot_pnl_pct is not None and ctx_snap:
             try:
                 from backend.services.market_role_outcome_learner import record_trade_outcome
 
                 parsed_ctx = json.loads(ctx_snap)
-                record_trade_outcome(
-                    str(self.path),
-                    trade_id=f"paper-close:{p['opportunity']}",
-                    buy_trade_id=p["opportunity"],
-                    symbol=symbol,
-                    strategy="day" if engine == DAY else "scalp",
-                    realized_pnl_pct=float(tot_pnl_pct),
-                    hold_seconds=max(0, round(float(exit_filled) - float(p["opened"]))),
-                    exit_reason=str(reason),
-                    mfe_pct=None,
-                    mae_pct=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
-                    market_regime=str(parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime") or "unknown"),
-                    context_snapshot_json=ctx_snap,
-                    execution_mode="paper",
-                )
+                if parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime"):
+                    record_trade_outcome(
+                        str(self.path),
+                        trade_id=f"paper-close:{p['opportunity']}",
+                        buy_trade_id=p["opportunity"],
+                        symbol=symbol,
+                        strategy="day" if engine == DAY else "scalp",
+                        realized_pnl_pct=float(tot_pnl_pct),
+                        hold_seconds=max(0, round(float(exit_filled) - float(p["opened"]))),
+                        exit_reason=str(reason),
+                        mfe_pct=float(state["mfe"]) if (managed and state and state.get("mfe") is not None) else None,
+                        mae_pct=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
+                        market_regime=str(parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime") or "unknown"),
+                        context_snapshot_json=ctx_snap,
+                        execution_mode="paper",
+                    )
             except Exception:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
 

@@ -174,3 +174,27 @@ def test_corrected_model_refolds_without_overwriting_old_payload(tmp_path):
     assert terminal is not None and terminal > -0.0004
     signal = SimpleNamespace(engine_id=vc.ENGINE, symbol="XRPUSDT", setup="BTC_LEAD_LAG_SCALP", close_price=1.0)
     assert _continuation_rank_adjustment(market, signal, opened + 200) is not None
+
+
+def test_terminal_1800s_contract_horizon_folds_and_overrides_short_noise(tmp_path) -> None:
+    """Regression: when > entered must not starve the 30-minute (1800s) contract horizon."""
+    from backend.services.decision_book_tape import record_paper_executable
+
+    _book(tmp_path, setup="BTC_LEAD_LAG_SCALP", entry=1.0, mark=1.0, later=0.998)
+    market = str(tmp_path / "mystic_trading.db")
+    opened = 1_700_000_040.0
+    # Short 2m horizon dips (-20 bps), while full 30m contract catches up (+80 bps).
+    assert record_paper_executable(market, symbol="XRPUSDT", ts=opened + 150.0, bid=0.998, ask=0.9985, role="quote")
+    assert record_paper_executable(market, symbol="XRPUSDT", ts=opened + 1805.0, bid=1.008, ask=1.0085, role="quote")
+    folded = vc.fold(market, now=opened + 1900.0)
+    assert folded == 2
+    payload = vc.load_model(market)
+    assert payload is not None
+    assert payload["horizons"]["1800"]["n"] == 1.0
+    early_state = {"net": -0.0006, "mfe": 0.0, "mae": 0.0002, "giveback": 0.0, "age_min": 0.5}
+    adv_early = vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", early_state)
+    assert adv_early is not None and adv_early > 0.0
+    # Past half the contract (age_min = 20 > 15), only sub-contract horizons remain.
+    late_state = dict(early_state, age_min=20.0)
+    adv_late = vc.advantage(market, "XRPUSDT", "BTC_LEAD_LAG_SCALP", late_state)
+    assert adv_late is not None and adv_late < 0.0

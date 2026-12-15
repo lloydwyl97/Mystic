@@ -43,8 +43,8 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         realized = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND counts_toward_realized=1").fetchone()[0] or 0.0)
         fees = float(db.execute("SELECT COALESCE(SUM(fee),0) FROM paper_trades").fetchone()[0] or 0.0)
         buys = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='BUY'").fetchone()[0] or 0)
-        sells = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL'").fetchone()[0] or 0)
-        wins = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND pnl>0").fetchone()[0] or 0)
+        sells = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0").fetchone()[0] or 0)
+        wins = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0 AND pnl>0").fetchone()[0] or 0)
         daily = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND timestamp>=?", (day,)).fetchone()[0] or 0.0)
         positions = [dict(row) for row in VerifiedPaper._positions(db)]
     principal = float(account["principal"])
@@ -71,6 +71,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         qty = float(row["quantity"])
         entry = float(row["entry_price"])
         mark = float(row["mark"])
+        basis = qty * entry + max(0.0, float(row["remaining_entry_fee"] or 0.0))
         unreal = qty * (mark * (1.0 - float(TAKER_FEE)) - entry) - float(row["remaining_entry_fee"] or 0.0)
         hold_min = max(0.0, now.timestamp() - float(row["opened"] or now.timestamp())) / 60.0
         rows.append(
@@ -83,7 +84,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
                 "average_price": entry,
                 "current_price": mark,
                 "unrealized_pnl": unreal,
-                "net_pnl_pct": (mark / entry - 1.0) if entry > 0 else 0.0,
+                "net_pnl_pct": (unreal / basis) if basis > 0 else 0.0,
                 "hold_minutes": hold_min,
                 "why_selected": row["exit_reason"] or row["engine_id"],
                 "engine_exit_preview": {"next_engine_exit": row["exit_reason"] or "hold"},

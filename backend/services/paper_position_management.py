@@ -85,9 +85,9 @@ def ensure_position_tables(conn: sqlite3.Connection) -> None:
 def lifecycle_for(engine_id: str, setup: str) -> str:
     """Lifecycle stamped on a position opened after this deployment."""
     name = str(setup or "").strip().upper()
-    if name in STRUCTURE_SETUPS:
+    if name in STRUCTURE_SETUPS or (name.startswith("AUTO_") and str(engine_id) == "DAY_V2"):
         return LIFECYCLE_DAY_STRUCTURE
-    if str(engine_id) == "SCALP_V2" or name in SCALP_VERIFIED_SETUPS:
+    if str(engine_id) == "SCALP_V2" or name in SCALP_VERIFIED_SETUPS or name.startswith("AUTO_"):
         return LIFECYCLE_SCALP
     if name in DAY_VERIFIED_SETUPS or str(engine_id) == "DAY_V2":
         return LIFECYCLE_DAY_VERIFIED
@@ -382,6 +382,7 @@ def continuation_terminal(
     high_water: float,
     age_sec: float,
     now: float,
+    prev_net: float | None = None,
 ) -> float | None:
     """Terminal net of holding, in the same units as unrealized net.
 
@@ -403,7 +404,7 @@ def continuation_terminal(
     if ready is None:
         return None
     try:
-        from backend.services.continuation_surface import state_features
+        from backend.services.continuation_surface import read_live_exit_micro, state_features
 
         features = state_features(
             entry=entry,
@@ -412,27 +413,36 @@ def continuation_terminal(
             mfe=mfe,
             mae=mae,
             high_water=high_water,
-            prev_net=None,
+            prev_net=prev_net,
             age_sec=age_sec,
         )
         engine = str(engine_id or "").upper()
+        from backend.services.autonomous_research.regime_intelligence import (
+            classify_causal_regime,
+            compute_regime_continuation_adjustment,
+        )
+
+        regime_snap = classify_causal_regime(market_path, symbol, now) if symbol else None
+        regime_label = regime_snap.primary_label if regime_snap is not None else ""
         if engine == "SCALP_V2":
             from backend.services.scalp_v2 import continuation_value, verified_continuation
 
             if verified_continuation.covers(setup):
                 advantage = verified_continuation.advantage(market_path, symbol, setup, features)
             else:
-                read = continuation_value.value(market_path, symbol, setup, "", features, {})
+                read = continuation_value.value(market_path, symbol, setup, regime_label, features, {})
                 advantage = None if read is None else read.get("advantage")
         else:
             from backend.services.continuation_surface import installed_aggregator, surface_advantage
 
+            if symbol:
+                features.update(read_live_exit_micro(symbol, now_ts=now))
             advantage = surface_advantage(
                 market_path,
                 engine_id,
                 symbol,
                 setup,
-                "",
+                regime_label,
                 features,
                 now,
                 how=installed_aggregator(market_path, engine),
@@ -442,7 +452,11 @@ def continuation_terminal(
     if advantage is None:
         return None
     try:
-        value = float(advantage)
+        value = float(advantage) + compute_regime_continuation_adjustment(
+            regime_snap,
+            unrealized_net=float(unrealized_net),
+            age_sec=float(age_sec),
+        )
     except (TypeError, ValueError):
         return None
     if not math.isfinite(value):
@@ -480,6 +494,19 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         setup = str(found.get("setup_class") or "")
         if setup not in {EARLY_TREND, STRUCTURED_PULLBACK}:
             continue
+        if setup == STRUCTURED_PULLBACK:
+            # Immediate paper market orders require a completed reclaim off a prior 15m low,
+            # never a falling-knife new low or a red mid-pullback drift.
+            reclaim_req = float(found.get("reclaim_bps_req") or 0.0)
+            pullback_req = float(found.get("pullback_bps_req") or 0.0)
+            dist_low_15 = float(found.get("dist_low_15_bps") or 0.0)
+            ret_5 = float(found.get("ret_5") or 0.0)
+            prior_15 = bars[-15:-1] if len(bars) >= 15 else bars[:-1]
+            prior_low_held = bool(prior_15) and float(bars[-1]["low"]) >= min(float(b["low"]) for b in prior_15)
+            bar_reclaimed = len(bars) >= 2 and prior_low_held and float(bars[-1]["close"]) > float(bars[-1]["open"]) and float(bars[-1]["close"]) > float(bars[-2]["close"])
+            reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 3.5, pullback_req * 0.95)
+            if not (bar_reclaimed and ret_5 > 0.0 and reclaim_zone):
+                continue
         price = float(found.get("price") or bars[-1]["close"])
         width = float(found.get("atr") or atr or 0.0)
         if price <= 0 or width <= 0:
@@ -490,7 +517,8 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         objective = price + 2.0 * width
         if objective <= price:
             continue
-        opportunity = hashlib.sha256(f"{symbol}:{setup}:{round(anchor, 4)}".encode()).hexdigest()[:16].upper()
+        bucket = int(minute_bar_open) // 900
+        opportunity = hashlib.sha256(f"DAY_V2:{symbol}:{setup}:{bucket}".encode()).hexdigest()[:16].upper()
         out.append(
             VerifiedAlphaSignal(
                 engine_id="DAY_V2",
@@ -584,6 +612,8 @@ def _interval_bars(db_path: str, symbol: str, interval: str, bar_sec: int, as_of
         numeric = isinstance(sample, (int, float)) or sample_text.replace(".", "", 1).isdigit()
         if numeric:
             bound: float | str = float(as_of) * 1000.0 if float(sample) > 1e12 else float(as_of)
+        elif "T" in sample_text[:13]:
+            bound = datetime.fromtimestamp(as_of, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.999999Z")
         else:
             bound = datetime.fromtimestamp(as_of, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.999999")
         rows = conn.execute(

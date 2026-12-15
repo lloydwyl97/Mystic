@@ -1,0 +1,487 @@
+"""Causally Valid Learning from Confirmed Paper Executions, Forecast Errors & Counterfactuals.
+
+Satisfies Requirement 9:
+  - Distinguishes confirmed paper executions (`outcome_source = 'PAPER_BROKER_CONFIRMED'`) from
+    simulated counterfactual resolutions (`outcome_source = 'COUNTERFACTUAL_SIMULATED'`).
+  - Never manufactures broker fills or writes unconfirmed closes into `paper_trades`.
+  - Resolves forward net returns (marked at observed executable bid from `decision_book_tape` first,
+    or strictly closed 1m bars with honest fees + half-spread fallback) for:
+      1. Rejected / capacity-skipped / breaker-held opportunities in `paper_decisions`
+      2. Periodic `HOLD` bar states when no candidate fired (`paper_hold_observations`)
+  - Tracks forecast error (`realized_net - predicted_expected_net`) on confirmed round-trip closes
+    (`paper_forecast_error_log`) so `_paper_priority` shrinks systematic over-optimism or pessimism
+    per `(engine_id, setup, regime)` without introducing hard trading vetoes.
+"""
+
+from __future__ import annotations
+
+import json
+import math
+import sqlite3
+import time
+from typing import Any
+
+from backend.config.trading_economics import TAKER_FEE
+from backend.services.paper_position_management import (
+    horizon_mark_return,
+    horizon_quote_return,
+    verified_horizon_seconds,
+)
+
+COUNTERFACTUAL_SCHEMA = """
+CREATE TABLE IF NOT EXISTS paper_counterfactual_outcomes (
+    opportunity TEXT PRIMARY KEY,
+    engine_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    decision_result TEXT NOT NULL,
+    decision_at REAL NOT NULL,
+    horizon_sec INTEGER NOT NULL,
+    resolved_at REAL NOT NULL,
+    counterfactual_net_return REAL NOT NULL,
+    price_basis TEXT NOT NULL,
+    outcome_source TEXT NOT NULL DEFAULT 'COUNTERFACTUAL_SIMULATED'
+        CHECK(outcome_source = 'COUNTERFACTUAL_SIMULATED')
+);
+CREATE INDEX IF NOT EXISTS idx_paper_cf_lookup
+    ON paper_counterfactual_outcomes(engine_id, setup, symbol, resolved_at);
+
+CREATE TABLE IF NOT EXISTS paper_hold_observations (
+    hold_id TEXT PRIMARY KEY,
+    engine_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    bar_open_ts INTEGER NOT NULL,
+    regime_label TEXT,
+    ref_price REAL NOT NULL,
+    horizon_sec INTEGER NOT NULL,
+    resolved_at REAL,
+    counterfactual_net_return REAL,
+    price_basis TEXT,
+    outcome_source TEXT NOT NULL DEFAULT 'COUNTERFACTUAL_SIMULATED'
+        CHECK(outcome_source = 'COUNTERFACTUAL_SIMULATED')
+);
+CREATE INDEX IF NOT EXISTS idx_paper_hold_unres
+    ON paper_hold_observations(resolved_at, bar_open_ts);
+
+CREATE TABLE IF NOT EXISTS paper_forecast_error_log (
+    opportunity TEXT PRIMARY KEY,
+    engine_id TEXT NOT NULL,
+    symbol TEXT NOT NULL,
+    setup TEXT NOT NULL,
+    regime_label TEXT,
+    exit_reason TEXT,
+    predicted_net REAL,
+    realized_net REAL NOT NULL,
+    forecast_error REAL,
+    mfe_pct REAL,
+    mae_pct REAL,
+    hold_seconds REAL,
+    closed_at REAL NOT NULL,
+    outcome_source TEXT NOT NULL DEFAULT 'PAPER_BROKER_CONFIRMED'
+        CHECK(outcome_source = 'PAPER_BROKER_CONFIRMED')
+);
+CREATE INDEX IF NOT EXISTS idx_paper_ferr_lookup
+    ON paper_forecast_error_log(engine_id, setup, closed_at);
+"""
+
+
+def ensure_counterfactual_tables(conn: sqlite3.Connection) -> None:
+    conn.executescript(COUNTERFACTUAL_SCHEMA)
+
+
+def record_bar_hold_observation(
+    paper_db_path: str,
+    *,
+    engine_id: str,
+    symbol: str,
+    bar_open_ts: int,
+    ref_price: float,
+    regime_label: str = "",
+) -> bool:
+    """Record a 15m bar `HOLD` state (when no signal fired) for forward counterfactual resolution."""
+    if int(bar_open_ts) % 900 != 0 or not (math.isfinite(ref_price) and ref_price > 0):
+        return False
+    norm = str(symbol or "").strip().upper().replace("-", "").replace("/", "")
+    hold_id = f"HOLD:{engine_id}:{norm}:{int(bar_open_ts)}"
+    h_sec = verified_horizon_seconds(engine_id)
+    try:
+        conn = sqlite3.connect(str(paper_db_path), timeout=5.0)
+        try:
+            ensure_counterfactual_tables(conn)
+            with conn:
+                cur = conn.execute(
+                    """
+                    INSERT OR IGNORE INTO paper_hold_observations (
+                        hold_id, engine_id, symbol, bar_open_ts, regime_label,
+                        ref_price, horizon_sec, outcome_source
+                    ) VALUES (?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
+                    """,
+                    (hold_id, str(engine_id), norm, int(bar_open_ts), str(regime_label or ""), float(ref_price), int(h_sec)),
+                )
+                return cur.rowcount > 0
+        finally:
+            conn.close()
+    except sqlite3.Error:
+        return False
+
+
+def record_confirmed_forecast_error(
+    conn: sqlite3.Connection,
+    *,
+    opportunity: str,
+    engine_id: str,
+    symbol: str,
+    setup: str,
+    regime_label: str,
+    exit_reason: str,
+    predicted_net: float | None,
+    realized_net: float,
+    mfe_pct: float | None,
+    mae_pct: float | None,
+    hold_seconds: float,
+    closed_at: float,
+) -> None:
+    """Record confirmed paper round-trip outcome + forecast error (`realized_net - predicted_net`)."""
+    ensure_counterfactual_tables(conn)
+    pred_val = float(predicted_net) if (predicted_net is not None and math.isfinite(float(predicted_net))) else None
+    ferr = (float(realized_net) - pred_val) if pred_val is not None else None
+    conn.execute(
+        """
+        INSERT OR REPLACE INTO paper_forecast_error_log (
+            opportunity, engine_id, symbol, setup, regime_label, exit_reason,
+            predicted_net, realized_net, forecast_error, mfe_pct, mae_pct,
+            hold_seconds, closed_at, outcome_source
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_BROKER_CONFIRMED')
+        """,
+        (
+            str(opportunity),
+            str(engine_id),
+            str(symbol),
+            str(setup),
+            str(regime_label or "unknown"),
+            str(exit_reason or ""),
+            pred_val,
+            float(realized_net),
+            ferr,
+            float(mfe_pct) if (mfe_pct is not None and math.isfinite(float(mfe_pct))) else None,
+            float(mae_pct) if (mae_pct is not None and math.isfinite(float(mae_pct))) else None,
+            max(0.0, float(hold_seconds)),
+            float(closed_at),
+        ),
+    )
+
+
+def _entry_ref_price(market_db_path: str, symbol: str, decision_ts: float) -> float | None:
+    from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
+
+    try:
+        bars = ohlcv_bars_1m(market_db_path, symbol, float(decision_ts) - 180.0, float(decision_ts) + 60.0)
+    except (OSError, sqlite3.Error):
+        return None
+    best_px = None
+    for opened, op, _hi, _lo, cl in bars:
+        if abs((opened + 60.0) - float(decision_ts)) <= 65.0 and cl > 0:
+            best_px = float(cl)
+        elif abs(opened - float(decision_ts)) <= 30.0 and op > 0:
+            best_px = float(op)
+    return best_px
+
+
+def resolve_verified_paper_counterfactuals(
+    paper_db_path: str,
+    market_db_path: str,
+    *,
+    now_ts: float | None = None,
+    max_batch: int = 80,
+) -> dict[str, int]:
+    """Causally resolve matured rejected/skipped decisions & HOLD observations without touching `paper_trades`."""
+    moment = float(now_ts if now_ts is not None else time.time())
+    resolved_decisions = 0
+    resolved_holds = 0
+    backfilled_errors = 0
+
+    try:
+        pconn = sqlite3.connect(str(paper_db_path), timeout=10.0)
+        pconn.row_factory = sqlite3.Row
+    except sqlite3.Error:
+        return {"resolved_decisions": 0, "resolved_holds": 0, "backfilled_errors": 0}
+
+    try:
+        ensure_counterfactual_tables(pconn)
+        tables = {str(r[0]) for r in pconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+
+        # 1. Backfill any confirmed paper closes missing from `paper_forecast_error_log`
+        if {"paper_trades", "paper_execution_chain"} <= tables:
+            unlogged = pconn.execute(
+                """
+                SELECT c.opportunity, c.engine_id, c.symbol, c.setup, c.closed_at, c.entry_context_json
+                FROM paper_execution_chain c
+                LEFT JOIN paper_forecast_error_log f ON f.opportunity = c.opportunity
+                WHERE c.chain_status = 'ROUND_TRIP_CLOSED' AND c.closed_at IS NOT NULL AND f.opportunity IS NULL
+                ORDER BY c.closed_at DESC LIMIT ?
+                """,
+                (int(max_batch),),
+            ).fetchall()
+            with pconn:
+                for row in unlogged:
+                    opp = str(row["opportunity"])
+                    legs = pconn.execute(
+                        "SELECT side, quantity, price, fee, pnl, filled, exit_reason FROM paper_trades WHERE opportunity=? AND COALESCE(is_synthetic,0)=0 ORDER BY filled, id",
+                        (opp,),
+                    ).fetchall()
+                    if len(legs) < 2 or str(legs[0]["side"]) != "BUY":
+                        continue
+                    b_qty = float(legs[0]["quantity"] or 0.0)
+                    s_qty = sum(float(x["quantity"] or 0.0) for x in legs[1:] if str(x["side"]) == "SELL")
+                    if b_qty <= 0 or s_qty <= 0:
+                        continue
+                    basis = (b_qty * float(legs[0]["price"] or 0.0) + float(legs[0]["fee"] or 0.0)) * (s_qty / b_qty)
+                    if basis <= 0:
+                        continue
+                    net_usd = sum(float(x["pnl"] or 0.0) for x in legs[1:] if str(x["side"]) == "SELL")
+                    realized_pct = net_usd / basis
+                    ctx = {}
+                    if row["entry_context_json"]:
+                        try:
+                            ctx = json.loads(row["entry_context_json"])
+                        except ValueError:
+                            ctx = {}
+                    pred_net = ctx.get("expected_net")
+                    st_row = pconn.execute("SELECT mfe, mae FROM paper_position_state WHERE opportunity=?", (opp,)).fetchone() if "paper_position_state" in tables else None
+                    record_confirmed_forecast_error(
+                        pconn,
+                        opportunity=opp,
+                        engine_id=str(row["engine_id"]),
+                        symbol=str(row["symbol"]),
+                        setup=str(row["setup"]),
+                        regime_label=str(ctx.get("regime_primary") or ctx.get("mtf_state") or "unknown"),
+                        exit_reason=str(legs[-1]["exit_reason"] or ""),
+                        predicted_net=float(pred_net) if pred_net is not None else None,
+                        realized_net=realized_pct,
+                        mfe_pct=float(st_row["mfe"]) if (st_row and st_row["mfe"] is not None) else None,
+                        mae_pct=float(st_row["mae"]) if (st_row and st_row["mae"] is not None) else None,
+                        hold_seconds=max(0.0, float(row["closed_at"]) - float(legs[0]["filled"] or row["closed_at"])),
+                        closed_at=float(row["closed_at"]),
+                    )
+                    backfilled_errors += 1
+
+        # 2. Resolve matured non-filled opportunities in `paper_decisions`
+        if "paper_decisions" in tables:
+            pending_decs = pconn.execute(
+                """
+                SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.result
+                FROM paper_decisions d
+                LEFT JOIN paper_counterfactual_outcomes cf ON cf.opportunity = d.opportunity
+                WHERE d.result != 'PAPER_FILLED'
+                  AND cf.opportunity IS NULL
+                  AND d.decision_at <= ?
+                ORDER BY d.decision_at DESC
+                LIMIT ?
+                """,
+                (moment - 1860.0, int(max_batch)),
+            ).fetchall()
+
+            to_insert: list[tuple[Any, ...]] = []
+            for drow in pending_decs:
+                eng = str(drow["engine_id"] or "DAY_V2")
+                h_sec = verified_horizon_seconds(eng)
+                dec_ts = float(drow["decision_at"] or 0.0)
+                if dec_ts <= 0 or (dec_ts + h_sec + 60.0) > moment:
+                    continue
+                sym = str(drow["symbol"] or "")
+                ref_px = _entry_ref_price(market_db_path, sym, dec_ts)
+                if ref_px is None or ref_px <= 0:
+                    continue
+                # Include realistic entry ask spread/slippage (1.5 bps) + entry taker fee
+                eff_entry = ref_px * 1.00015
+                qty = 62.5 / eff_entry
+                entry_fee = 62.5 * float(TAKER_FEE)
+                rebuilt = horizon_quote_return(
+                    market_db_path,
+                    symbol=sym,
+                    entry_time=dec_ts,
+                    entry_price=eff_entry,
+                    quantity=qty,
+                    entry_fee=entry_fee,
+                    horizon_sec=h_sec,
+                    before=moment,
+                )
+                basis_tag = "observed_bid_mark"
+                if rebuilt is None:
+                    rebuilt = horizon_mark_return(
+                        market_db_path,
+                        symbol=sym,
+                        entry_time=dec_ts,
+                        entry_price=eff_entry,
+                        quantity=qty,
+                        entry_fee=entry_fee,
+                        horizon_sec=h_sec,
+                        before=moment,
+                    )
+                    basis_tag = "closed_1m_bar"
+                if rebuilt is None:
+                    continue
+                cf_net, label_ts = rebuilt
+                to_insert.append(
+                    (
+                        str(drow["opportunity"]),
+                        eng,
+                        sym,
+                        str(drow["setup"] or ""),
+                        str(drow["result"] or ""),
+                        dec_ts,
+                        int(h_sec),
+                        float(label_ts),
+                        float(cf_net),
+                        basis_tag,
+                    )
+                )
+            if to_insert:
+                with pconn:
+                    pconn.executemany(
+                        """
+                        INSERT OR IGNORE INTO paper_counterfactual_outcomes (
+                            opportunity, engine_id, symbol, setup, decision_result,
+                            decision_at, horizon_sec, resolved_at, counterfactual_net_return,
+                            price_basis, outcome_source
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
+                        """,
+                        to_insert,
+                    )
+                resolved_decisions = len(to_insert)
+
+        # 3. Resolve matured `HOLD` bar observations
+        pending_holds = pconn.execute(
+            """
+            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec
+            FROM paper_hold_observations
+            WHERE resolved_at IS NULL AND (bar_open_ts + 60 + horizon_sec) < ?
+            ORDER BY bar_open_ts DESC LIMIT ?
+            """,
+            (moment, int(max_batch // 2)),
+        ).fetchall()
+        hold_updates: list[tuple[float, float, str, str]] = []
+        for hrow in pending_holds:
+            entry_ts = float(hrow["bar_open_ts"]) + 60.0
+            eff_entry = float(hrow["ref_price"]) * 1.00015
+            if eff_entry <= 0:
+                continue
+            qty = 62.5 / eff_entry
+            entry_fee = 62.5 * float(TAKER_FEE)
+            rebuilt = horizon_quote_return(
+                market_db_path,
+                symbol=str(hrow["symbol"]),
+                entry_time=entry_ts,
+                entry_price=eff_entry,
+                quantity=qty,
+                entry_fee=entry_fee,
+                horizon_sec=int(hrow["horizon_sec"]),
+                before=moment,
+            )
+            basis_tag = "observed_bid_mark"
+            if rebuilt is None:
+                rebuilt = horizon_mark_return(
+                    market_db_path,
+                    symbol=str(hrow["symbol"]),
+                    entry_time=entry_ts,
+                    entry_price=eff_entry,
+                    quantity=qty,
+                    entry_fee=entry_fee,
+                    horizon_sec=int(hrow["horizon_sec"]),
+                    before=moment,
+                )
+                basis_tag = "closed_1m_bar"
+            if rebuilt is None:
+                continue
+            cf_net, label_ts = rebuilt
+            hold_updates.append((float(label_ts), float(cf_net), basis_tag, str(hrow["hold_id"])))
+        if hold_updates:
+            with pconn:
+                pconn.executemany(
+                    "UPDATE paper_hold_observations SET resolved_at=?, counterfactual_net_return=?, price_basis=? WHERE hold_id=?",
+                    hold_updates,
+                )
+            resolved_holds = len(hold_updates)
+    except sqlite3.Error:
+        pass
+    finally:
+        pconn.close()
+
+    return {
+        "resolved_decisions": resolved_decisions,
+        "resolved_holds": resolved_holds,
+        "backfilled_errors": backfilled_errors,
+    }
+
+
+def get_counterfactual_forecast_adjustment(
+    paper_db_path: str | None,
+    *,
+    engine_id: str,
+    symbol: str,
+    setup: str,
+    before_epoch: float,
+) -> tuple[float, dict[str, Any]]:
+    """Compute strictly causal (`resolved_at / closed_at < before_epoch`) adaptive forecast calibration.
+
+    Combines:
+      1. Confirmed forecast-error shrinkage (`1.0x` weight, `PAPER_BROKER_CONFIRMED`): corrects systematic
+         bias where `predicted_net` consistently over/under-predicted realized net on confirmed fills.
+      2. Counterfactual missed-opportunity expectation (`0.20x` down-weighted `COUNTERFACTUAL_SIMULATED`):
+         informs setups that were repeatedly skipped due to slot/breaker/cooldown limits without ever
+         treating simulated counterfactuals as confirmed fills.
+
+    Bounded strictly to `[-3.5, +3.5]` bps so it refines ranking without acting as a hard veto.
+    """
+    meta = {"confirmed_samples": 0, "counterfactual_samples": 0, "mean_forecast_error": 0.0, "cf_mean_net": 0.0}
+    if not paper_db_path:
+        return 0.0, meta
+    try:
+        conn = sqlite3.connect(f"file:{paper_db_path}?mode=ro", uri=True, timeout=3.0)
+    except sqlite3.Error:
+        return 0.0, meta
+    try:
+        tables = {str(r[0]) for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        adj = 0.0
+        if "paper_forecast_error_log" in tables:
+            rows = conn.execute(
+                """
+                SELECT forecast_error, realized_net FROM paper_forecast_error_log
+                WHERE engine_id=? AND setup=? AND closed_at < ? AND outcome_source='PAPER_BROKER_CONFIRMED'
+                ORDER BY closed_at DESC LIMIT 40
+                """,
+                (str(engine_id), str(setup), float(before_epoch)),
+            ).fetchall()
+            ferrs = [float(r[0]) for r in rows if r[0] is not None and math.isfinite(float(r[0]))]
+            meta["confirmed_samples"] = len(rows)
+            if len(ferrs) >= 3:
+                mean_err = sum(ferrs) / len(ferrs)
+                meta["mean_forecast_error"] = round(mean_err, 6)
+                shrink = len(ferrs) / (len(ferrs) + 8.0)
+                adj += 0.35 * shrink * mean_err
+
+        if "paper_counterfactual_outcomes" in tables:
+            cf_rows = conn.execute(
+                """
+                SELECT counterfactual_net_return FROM paper_counterfactual_outcomes
+                WHERE engine_id=? AND setup=? AND symbol=? AND resolved_at < ?
+                  AND outcome_source='COUNTERFACTUAL_SIMULATED'
+                ORDER BY resolved_at DESC LIMIT 50
+                """,
+                (str(engine_id), str(setup), str(symbol), float(before_epoch)),
+            ).fetchall()
+            cf_vals = [float(r[0]) for r in cf_rows if r[0] is not None and math.isfinite(float(r[0]))]
+            meta["counterfactual_samples"] = len(cf_vals)
+            if len(cf_vals) >= 5:
+                cf_mean = sum(cf_vals) / len(cf_vals)
+                meta["cf_mean_net"] = round(cf_mean, 6)
+                # Strictly 0.20x weight vs confirmed fills
+                cf_shrink = len(cf_vals) / (len(cf_vals) + 15.0)
+                adj += 0.20 * cf_shrink * cf_mean
+
+        bounded = float(max(-0.00035, min(0.00035, adj)))
+        return bounded, meta
+    except sqlite3.Error:
+        return 0.0, meta
+    finally:
+        conn.close()

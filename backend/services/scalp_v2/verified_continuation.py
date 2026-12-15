@@ -107,6 +107,22 @@ def _solve(stats: dict[str, Any], x: np.ndarray) -> tuple[float, float] | None:
     return float(x @ beta), float(stats.get("n") or 0.0)
 
 
+def _horizon_target(entered: float, when: float, horizon: int, hold_sec: float) -> float | None:
+    """Target timestamp for ``horizon`` within the 30-minute contract.
+
+    Sub-contract horizons measure ``when + horizon`` when that stays inside
+    ``entered + hold_sec``. The terminal contract horizon (``horizon >= hold_sec``)
+    measures ``entered + hold_sec`` while at least half of ``hold_sec`` remains,
+    so ``when > entered`` does not starve the 30-minute horizon of all labels.
+    """
+    if float(horizon) >= hold_sec - 1e-6:
+        if (entered + hold_sec) - when < hold_sec * 0.5 - 1e-6:
+            return None
+        return entered + hold_sec
+    target = when + float(horizon)
+    return target if target <= entered + hold_sec + 1e-6 else None
+
+
 def advantage(db_path: str, symbol: str, setup: str, state: dict[str, float]) -> float | None:
     """Best informed horizon for this setup. None when this setup has no labels."""
     if not covers(setup):
@@ -123,7 +139,7 @@ def advantage(db_path: str, symbol: str, setup: str, state: dict[str, float]) ->
     best: float | None = None
     for horizon in HORIZONS:
         # A horizon that matures after the existing 30-minute contract is not remaining opportunity.
-        if age_sec + float(horizon) > hold_sec + 1e-6:
+        if _horizon_target(0.0, age_sec, horizon, hold_sec) is None:
             continue
         stats = (payload.get("horizons") or {}).get(str(horizon))
         if not isinstance(stats, dict):
@@ -238,14 +254,14 @@ def fold(db_path: str, *, now: float | None = None) -> int:
         }
         x = vector(snapshot, str(state["symbol"]), setup)
         for horizon in HORIZONS:
-            target_time = when + horizon
-            if target_time > moment or target_time > entered + hold_sec:
+            target_time = _horizon_target(entered, when, horizon, hold_sec)
+            if target_time is None or target_time > moment:
                 continue
             bid = executable_bid_between(
                 db_path,
                 str(state["symbol"]),
                 target_time,
-                min(moment, target_time + 90.0, entered + hold_sec),
+                min(moment, target_time + 90.0),
             )
             if bid is None or bid <= 0:
                 continue

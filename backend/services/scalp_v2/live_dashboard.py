@@ -294,8 +294,20 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
     return out
 
 
+def _verified_paper_scalp_db(db_path: str) -> str | None:
+    from pathlib import Path
+
+    from backend.services.verified_paper_execution import enabled as vp_enabled
+    from backend.services.verified_paper_execution import ledger_path
+
+    if not vp_enabled():
+        return None
+    vp = ledger_path(db_path)
+    return str(vp) if vp.is_file() and vp.stat().st_size > 0 else None
+
+
 def live_positions(db_path: str) -> dict[str, Any]:
-    from backend.config.trading_economics import canonical_roundtrip_cost_pct
+    from backend.config.trading_economics import TAKER_FEE, canonical_roundtrip_cost_pct
     from backend.services.exact_policy_capture import executable_book
 
     now = time.time()
@@ -303,6 +315,51 @@ def live_positions(db_path: str) -> dict[str, Any]:
     with closing(_connect_ro(db_path)) as conn:
         lots = open_lots(conn)
         setups = _setup_by_opportunity(conn)
+    if not lots:
+        vp_db = _verified_paper_scalp_db(db_path)
+        if vp_db:
+            with closing(_connect_ro(vp_db)) as vconn:
+                vrows = vconn.execute(
+                    "SELECT symbol, setup, opportunity, opened, quantity, entry_price, remaining_entry_fee, mark FROM paper_positions WHERE engine_id = ? AND COALESCE(dust, 0) = 0",
+                    (ENGINE_ID,),
+                ).fetchall()
+            vp_positions = []
+            vp_unreal = 0.0
+            for r in vrows:
+                qty = float(r["quantity"] or 0.0)
+                epx = float(r["entry_price"] or 0.0)
+                mk = float(r["mark"] or epx)
+                efee = float(r["remaining_entry_fee"] or 0.0)
+                basis = qty * epx + efee
+                net_usd = qty * (mk * (1.0 - float(TAKER_FEE)) - epx) - efee
+                net_pct = (net_usd / basis) if basis > 0 else 0.0
+                vp_unreal += net_usd
+                opened_ep = float(r["opened"] or 0.0)
+                vp_positions.append(
+                    {
+                        "symbol": r["symbol"],
+                        "setup": r["setup"],
+                        "quantity": qty,
+                        "entry_price": epx,
+                        "entry_time_epoch": opened_ep,
+                        "hold_seconds": round(max(0.0, now - opened_ep), 1) if opened_ep else None,
+                        "status": "OPEN",
+                        "lifecycle_state": "ACTIVE_PAPER",
+                        "lifecycle_reason": "SCALP_V2_MANAGED_CONTINUATION",
+                        "next_exit_trigger": "CONTINUATION_NEGATIVE_OR_HORIZON",
+                        "executable_net_pct": round(net_pct, 6),
+                        "executable_net_pnl_usd": round(net_usd, 4),
+                        "opportunity_id": r["opportunity"],
+                    }
+                )
+            return {
+                "engine": "scalp",
+                "engine_id": ENGINE_ID,
+                "mode": "paper",
+                "open_count": len(vp_positions),
+                "positions": vp_positions,
+                "ledger": {"unrealized_pnl": round(vp_unreal, 4)},
+            }
     positions = []
     total_unreal_usd = 0.0
     for lot in lots:
@@ -353,6 +410,41 @@ def live_trades(db_path: str, *, limit: int, days: int | None = None) -> dict[st
     params.append(int(limit))
     with closing(_connect_ro(db_path)) as conn:
         rows = conn.execute(sql, params).fetchall()
+    if not rows:
+        vp_db = _verified_paper_scalp_db(db_path)
+        if vp_db:
+            vp_sql = "SELECT id, symbol, setup, side, quantity, price, fee, pnl, exit_reason, timestamp, counts_toward_realized FROM paper_trades WHERE engine_id = ? AND COALESCE(is_synthetic, 0) = 0"
+            vp_params: list[Any] = [ENGINE_ID]
+            if days is not None:
+                vp_sql += " AND julianday(timestamp) >= julianday('now', ?)"
+                vp_params.append(f"-{int(days)} days")
+            vp_sql += " ORDER BY id DESC LIMIT ?"
+            vp_params.append(int(limit))
+            with closing(_connect_ro(vp_db)) as vconn:
+                vrows = vconn.execute(vp_sql, vp_params).fetchall()
+            vp_trades = []
+            for r in vrows:
+                notional = float(r["quantity"] or 0.0) * float(r["price"] or 0.0)
+                pnl_u = r["pnl"]
+                vp_trades.append(
+                    {
+                        "trade_id": f"vpaper-{r['id']}",
+                        "symbol": r["symbol"],
+                        "setup": r["setup"],
+                        "side": r["side"],
+                        "quantity": r["quantity"],
+                        "price": r["price"],
+                        "notional": round(notional, 6),
+                        "fee_usd": r["fee"],
+                        "pnl_usd": pnl_u,
+                        "pnl_pct": round(float(pnl_u) / notional, 6) if (pnl_u is not None and notional > 0) else None,
+                        "exit_reason": r["exit_reason"],
+                        "created_at": r["timestamp"],
+                        "timestamp": r["timestamp"],
+                        "counts_toward_realized": r["counts_toward_realized"],
+                    }
+                )
+            return {"engine": "scalp", "engine_id": ENGINE_ID, "mode": "paper", "count": len(vp_trades), "trades": vp_trades}
     trades = [
         {
             "trade_id": r["trade_id"],
@@ -382,12 +474,34 @@ def live_scoreboard(db_path: str, *, days: int) -> dict[str, Any]:
             "GROUP BY date(timestamp) ORDER BY day DESC LIMIT ?",
             (int(days),),
         ).fetchall()
+    if not rows:
+        vp_db = _verified_paper_scalp_db(db_path)
+        if vp_db:
+            with closing(_connect_ro(vp_db)) as vconn:
+                rows = vconn.execute(
+                    "SELECT date(timestamp) AS day, COUNT(*) AS trades, SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins, "
+                    "SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) AS losses, ROUND(SUM(pnl), 6) AS net_pnl "
+                    "FROM paper_trades WHERE engine_id = ? AND UPPER(side) = 'SELL' AND COALESCE(counts_toward_realized, 1) = 1 AND COALESCE(is_synthetic, 0) = 0 "
+                    "GROUP BY date(timestamp) ORDER BY day DESC LIMIT ?",
+                    (ENGINE_ID, int(days)),
+                ).fetchall()
     return {"engine": "scalp", "engine_id": ENGINE_ID, "days": days, "rows": [dict(r) for r in rows]}
 
 
 def live_closed_sell_count(db_path: str) -> int:
     with closing(_connect_ro(db_path)) as conn:
-        return int(conn.execute(f"SELECT COUNT(*) {_CLOSED_SELLS}").fetchone()[0])
+        cnt = int(conn.execute(f"SELECT COUNT(*) {_CLOSED_SELLS}").fetchone()[0])
+    if cnt == 0:
+        vp_db = _verified_paper_scalp_db(db_path)
+        if vp_db:
+            with closing(_connect_ro(vp_db)) as vconn:
+                cnt = int(
+                    vconn.execute(
+                        "SELECT COUNT(*) FROM paper_trades WHERE engine_id = ? AND UPPER(side) = 'SELL' AND COALESCE(counts_toward_realized, 1) = 1 AND COALESCE(is_synthetic, 0) = 0",
+                        (ENGINE_ID,),
+                    ).fetchone()[0]
+                )
+    return cnt
 
 
 def live_attribution(db_path: str, *, days: int | None = None) -> dict[str, Any]:
@@ -404,6 +518,57 @@ def live_attribution(db_path: str, *, days: int | None = None) -> dict[str, Any]
             acc[1] += float(r[2] or 0.0) * float(r[3] or 0.0)
         setups = _setup_by_opportunity(conn)
     rows = []
+    if not sells:
+        vp_db = _verified_paper_scalp_db(db_path)
+        if vp_db:
+            with closing(_connect_ro(vp_db)) as vconn:
+                vp_sells = vconn.execute(
+                    "SELECT id, symbol, setup, pnl, exit_reason, fee, filled, opportunity "
+                    "FROM paper_trades WHERE engine_id = ? AND UPPER(side) = 'SELL' "
+                    f"AND COALESCE(counts_toward_realized, 1) = 1 AND COALESCE(is_synthetic, 0) = 0 {window_sql} "
+                    "ORDER BY id DESC",
+                    (ENGINE_ID, *params),
+                ).fetchall()
+                vp_buys: dict[str, tuple[float, float, float]] = {}
+                for b in vconn.execute(
+                    "SELECT opportunity, fee, quantity, price, filled FROM paper_trades WHERE engine_id = ? AND UPPER(side) = 'BUY'",
+                    (ENGINE_ID,),
+                ):
+                    opp_b = str(b[0] or "")
+                    prev_f, prev_n, prev_t = vp_buys.get(opp_b, (0.0, 0.0, float(b[4] or 0.0)))
+                    vp_buys[opp_b] = (
+                        prev_f + float(b[1] or 0.0),
+                        prev_n + float(b[2] or 0.0) * float(b[3] or 0.0),
+                        min(prev_t, float(b[4] or prev_t)),
+                    )
+                has_chain = vconn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_execution_chain'").fetchone() is not None
+                regimes_by_opp: dict[str, str] = {}
+                if has_chain:
+                    import json as _json
+
+                    for cr in vconn.execute("SELECT opportunity, entry_context_json FROM paper_execution_chain WHERE engine_id = ?", (ENGINE_ID,)):
+                        try:
+                            cobj = _json.loads(cr[1] or "{}")
+                            regimes_by_opp[str(cr[0] or "")] = str(cobj.get("regime_primary") or cobj.get("mtf_state") or "unknown")
+                        except Exception:
+                            pass
+            for vs in vp_sells:
+                opp_s = str(vs["opportunity"] or "")
+                bfee, bnot, btime = vp_buys.get(opp_s, (0.0, 0.0, 0.0))
+                hold_s = max(0.0, float(vs["filled"] or 0.0) - btime) if btime > 0 else None
+                cbur = (bfee + float(vs["fee"] or 0.0)) / bnot if bnot > 0 else None
+                rows.append(
+                    {
+                        "trade_id": f"vpaper-{vs['id']}",
+                        "symbol": vs["symbol"],
+                        "pnl_usd": float(vs["pnl"] or 0.0),
+                        "exit_reason": vs["exit_reason"] or "unknown",
+                        "setup": vs["setup"] or "unknown",
+                        "regime": regimes_by_opp.get(opp_s) or "unknown",
+                        "hold_bucket": _hold_bucket(hold_s),
+                        "fee_burden_bucket": _fee_burden_bucket(cbur),
+                    }
+                )
     for s in sells:
         opp = str(s["scalp_opportunity_id"] or "")
         buy_fee, buy_notional = buys.get(opp, (0.0, 0.0)) if opp else (0.0, 0.0)
