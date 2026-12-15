@@ -172,7 +172,9 @@ async def test_order_book_request_uses_bare_symbol(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_binance_rest_client_endpoints_use_bare_symbol():
+async def test_binance_rest_client_endpoints_use_bare_symbol(monkeypatch):
+    monkeypatch.setattr(brc, "API_KEY", "test-key")
+    monkeypatch.setattr(brc, "API_SECRET", "test-secret")
     fake = SimpleNamespace(_request=AsyncMock(return_value={}))
     for engine in ENGINES:
         key = f"{engine}::SOL/USDT"

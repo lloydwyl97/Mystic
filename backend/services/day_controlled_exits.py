@@ -1430,8 +1430,32 @@ def evaluate_engine_managed_exit(
     if adaptive_loss is not None:
         return adaptive_loss
 
-    stop = effective_stop_price(entry, float(getattr(position, "stop_price", 0) or 0), invalid_level)
+    explicit_stop = float(getattr(position, "stop_price", 0) or 0)
+    stop = effective_stop_price(entry, explicit_stop, invalid_level)
     low = float(bar_low if bar_low is not None else current_price)
+    risk_floor_price = resolve_day_risk_floor_price(
+        entry_price=entry,
+        thesis_invalid_level=invalid_level,
+        prior_4h_low=0.0,
+        atr_pct=atr_pct,
+    )
+    tighter_stop = explicit_stop > 0 and explicit_stop < entry and (risk_floor_price <= 0 or explicit_stop >= risk_floor_price)
+    if tighter_stop and (current_price <= explicit_stop or low <= explicit_stop):
+        return {
+            "action": "sell",
+            "reason": EXIT_STOP_LOSS,
+            "net_pnl_pct": net_pnl_pct,
+            "hold_minutes": hold_minutes,
+            "detail": f"stop={explicit_stop:.8f}",
+        }
+    if risk_floor_price > 0 and (current_price <= risk_floor_price or low <= risk_floor_price):
+        return {
+            "action": "sell",
+            "reason": EXIT_DAY_RISK_FLOOR,
+            "net_pnl_pct": net_pnl_pct,
+            "hold_minutes": hold_minutes,
+            "detail": f"mark_at_or_below_risk_floor={risk_floor_price:.8f}",
+        }
     if stop > 0 and (current_price <= stop or low <= stop):
         return {
             "action": "sell",

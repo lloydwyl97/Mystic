@@ -2418,7 +2418,13 @@ class PortfolioEngineIntegration:
 
                 if cur_bar is None:
                     return False
-                await paper.entries(cur_bar, self._resolve_day_executable_price, get_scalp_config())
+                try:
+                    await asyncio.wait_for(
+                        paper.entries(cur_bar, self._resolve_day_executable_price, get_scalp_config()),
+                        timeout=30,
+                    )
+                except asyncio.TimeoutError:
+                    logger.warning("VERIFIED_ALPHA_BAR_TIMEOUT bar_open=%s", cur_bar)
             else:
                 await self._process_day_v2_verified_signals()
                 await self._process_scalp_v2_verified_signals()
@@ -2475,7 +2481,12 @@ class PortfolioEngineIntegration:
 
                         try:
                             await asyncio.wait_for(
-                                paper.exits({"DAY_V2": self._exit_monitor_interval, "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC)}),
+                                paper.exits(
+                                    {
+                                        "DAY_V2": min(float(self._exit_monitor_interval), 5.0),
+                                        "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC),
+                                    }
+                                ),
                                 timeout=25,
                             )
                         except asyncio.TimeoutError:

@@ -458,11 +458,11 @@ run_core_stack() {
 
     echo ""
     echo "=========================================="
-    echo "MYSTIC ${label} STACK STARTED (SCALP V2 + DAY V2 live)"
+    echo "MYSTIC ${label} STACK STARTED (DAY V2 + SCALP V2 paper)"
     echo "Dashboard: http://$(hostname -I | awk '{print $1}'):8000/dashboard/"
     echo "Services: Backend + LiveMD + Signal + Portfolio + Context + Learning"
-    echo "SCALP V2: live order authority via portfolio engine. Paper scalp removed."
-    echo "DAY V2:   live entry authority via direct entry (submit_day_v2_direct_entry)."
+    echo "SCALP V2: verified paper inside the portfolio engine. Live orders stay off."
+    echo "DAY V2:   verified paper inside the portfolio engine. Live orders stay off."
     echo "Ensure .env has EXTERNAL_SUPERVISOR_MODE=true"
     echo "=========================================="
 }
