@@ -8,6 +8,7 @@ from pathlib import Path
 from backend.services.spread_book_telemetry import book_payload
 from backend.services.verified_paper_authority import (
     apply_dashboard_authority,
+    apply_day_health_authority,
     apply_status_authority,
     read_verified_paper_view,
     reconcile_execution_chains,
@@ -57,6 +58,7 @@ def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
     )
     assert payload["authoritative_book"] == "verified_paper"
     assert payload["cash_balance"] == 889.43698483
+    assert payload["available_balance"] == 889.43698483
     assert payload["total_equity"] < 890.92
     assert payload["effective_entry_permitted"] is False
     assert payload["active_breaker"] == "PAPER_ACCOUNT_BREAKER"
@@ -68,6 +70,26 @@ def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
     assert payload["scalp_mode_display"] == "SCALP PAPER"
     assert payload["operator_mode_labels"] == {"day": "DAY PAPER", "scalp": "SCALP PAPER"}
     assert payload["account_execution_mode"] == "paper"
+
+
+def test_day_health_uses_the_paper_book_not_the_legacy_reject(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    paper = market.with_name("verified_paper_execution.db")
+    with sqlite3.connect(paper) as db:
+        db.execute(
+            "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
+            ("opp-1", "DAY_V2", "ETHUSDT", "PAPER_BTC_15M_IMPULSE", 10.0, 10.0, "PAPER_FILLED"),
+        )
+        db.commit()
+    health = apply_day_health_authority(
+        {"cash_balance": 957.9773, "capital_idle_reason": "LEGACY_SETUP_DISABLED", "open_positions_count": 0},
+        market,
+    )
+    assert health["cash_balance"] == 889.437
+    assert health["capital_idle_reason"] == "PAPER_FILLED"
+    assert health["legacy_idle_reason"] == "LEGACY_SETUP_DISABLED"
+    assert health["authoritative_book"] == "verified_paper"
 
 
 def test_dashboard_snapshot_names_the_legacy_book(tmp_path, monkeypatch):

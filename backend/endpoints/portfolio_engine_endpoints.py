@@ -390,11 +390,12 @@ async def get_pnl_reconciliation(force: bool = False) -> dict[str, Any]:
         from backend.services.live_exchange_equity import equity_basis_from_db
         from backend.services.live_pnl_reconciliation import (
             account_basis_for_presentation,
+            compact_reconciliation_payload,
             get_reconciliation,
             presentation_fields,
         )
 
-        recon = await get_reconciliation(str(DATABASE_PATH), force=bool(force))
+        recon = compact_reconciliation_payload(await get_reconciliation(str(DATABASE_PATH), force=bool(force)))
         ledger = {}
         try:
             conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True, timeout=5)
@@ -2789,6 +2790,9 @@ async def get_day_position_health() -> dict[str, Any]:
                     payload["capital_idle_reason"] = reason
         except Exception:
             pass
+        from backend.services.verified_paper_authority import apply_day_health_authority
+
+        payload = apply_day_health_authority(payload, DATABASE_PATH)
         return {"success": True, "data": payload}
     except Exception as e:
         logger.exception("Error getting day position health: %s", e)

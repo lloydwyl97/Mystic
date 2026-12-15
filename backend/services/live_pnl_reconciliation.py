@@ -708,6 +708,16 @@ def schedule_reconciliation_refresh(db_path: str) -> bool:
     return True
 
 
+def compact_reconciliation_payload(recon: dict[str, Any]) -> dict[str, Any]:
+    """Operator payload. Fill-level rows stay in the cache, not on the wire."""
+    out = dict(recon)
+    records = out.pop("unmatched_records", []) or []
+    groups = out.pop("unmatched_fill_groups", {}) or {}
+    out["unmatched_record_count"] = len(records) if isinstance(records, list) else 0
+    out["unmatched_fill_group_count"] = len(groups) if isinstance(groups, dict) else 0
+    return out
+
+
 async def get_reconciliation(db_path: str, *, force: bool = False, cached_only: bool = False) -> dict[str, Any]:
     """Cached reconciliation. Venue calls are rate limited, so reuse results.
 
@@ -860,12 +870,12 @@ def presentation_fields(
         "id_matched_rows": None if unfetched else int(recon.get("id_matched_rows") or 0),
         "unmatched_recorded_rows": None if unfetched else int(recon.get("unmatched_recorded_rows") or 0),
         "unmatched_venue_fills": None if unfetched else int(recon.get("unmatched_venue_fills") or 0),
-        "unmatched_records": list(recon.get("unmatched_records") or []),
+        "unmatched_record_count": None if unfetched else len(list(recon.get("unmatched_records") or [])),
         "exchange_fees_quote_usd": None if unfetched else float(recon.get("live_venue_fee_quote_usd") or 0.0),
         "reconciliation_window_start": str(recon.get("window_start") or ""),
         "reconciliation_window_end": str(recon.get("window_end") or ""),
         "qty_coverage_pct": None if unfetched else round(float(recon.get("qty_coverage_pct") or 0.0), 2),
-        "unmatched_fill_groups": dict(recon.get("unmatched_fill_groups") or {}),
+        "unmatched_fill_group_count": None if unfetched else len(dict(recon.get("unmatched_fill_groups") or {})),
         "reconciliation_stale": bool(recon.get("stale")),
         "reconciliation_error": str(recon.get("error") or ""),
         "notes": list(recon.get("notes") or []),

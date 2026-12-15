@@ -209,6 +209,7 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
         if key in view:
             payload[key] = view[key]
     payload["principal"] = view["principal"]
+    payload["available_balance"] = view["cash_balance"]
     payload["authoritative_book"] = "verified_paper"
     payload["high_water_mark"] = view["high_water_mark"]
     payload["drawdown_fraction"] = view["drawdown_fraction"]
@@ -217,6 +218,50 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["day_entry_enabled"] = view["entry_permitted"]
     payload.update(_verified_paper_mode_labels())
     return payload
+
+
+_LEGACY_IDLE = {"LEGACY_SETUP_DISABLED", "REJECTED:LEGACY_SETUP_DISABLED"}
+
+
+def _latest_day_paper_result(market_path: str | Path) -> str:
+    from backend.services.verified_paper_execution import _connect, ledger_path
+
+    path = ledger_path(market_path)
+    if not path.is_file():
+        return ""
+    with _connect(path, read_only=True) as db:
+        row = db.execute("SELECT result FROM paper_decisions WHERE engine_id='DAY_V2' ORDER BY decision_at DESC LIMIT 1").fetchone()
+    return str(row["result"] or "") if row else ""
+
+
+def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
+    """Point DAY health at the paper book.
+
+    The legacy decision log keeps writing LEGACY_SETUP_DISABLED for retired
+    setups. That row is not the paper engine's state, and the cash figure on
+    this payload is the untouched legacy principal.
+    """
+    from backend.services.verified_paper_execution import enabled
+
+    if not enabled():
+        return payload
+    view = read_verified_paper_view(market_path)
+    if view is None:
+        return payload
+    out = dict(payload)
+    out["cash_balance"] = round(float(view["cash_balance"]), 4)
+    out["authoritative_book"] = "verified_paper"
+    reason = str(out.get("capital_idle_reason") or "")
+    if reason in _LEGACY_IDLE:
+        out["legacy_idle_reason"] = reason
+        latest = _latest_day_paper_result(market_path)
+        if latest:
+            out["capital_idle_reason"] = latest
+        elif view["entry_permitted"]:
+            out["capital_idle_reason"] = "PAPER_ENTRIES_PERMITTED"
+        else:
+            out["capital_idle_reason"] = view["entry_block"] or reason
+    return out
 
 
 def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path) -> dict[str, Any]:

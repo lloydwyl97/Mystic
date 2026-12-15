@@ -20,6 +20,7 @@ from backend.services.live_pnl_reconciliation import (
     _qty_close,
     _reconcile_symbol,
     classify_unmatched_venue_fills,
+    compact_reconciliation_payload,
     presentation_fields,
     read_recorded_live,
 )
@@ -212,6 +213,26 @@ def test_presentation_primary_is_reconciled_live_not_paper_or_legacy() -> None:
     assert p["unmatched_venue_fills"] == 7
     assert p["exchange_fees_quote_usd"] == pytest.approx(2.11)
     assert p["reconciliation_window_start"] and p["reconciliation_window_end"]
+
+
+def test_operator_payload_keeps_counts_and_drops_fill_rows() -> None:
+    recon = {
+        "ok": True,
+        "error": "",
+        "live_reconciled_usd": -1.0,
+        "unmatched_records": [{"qty": 1.0}, {"qty": 2.0}],
+        "unmatched_fill_groups": {"dust": {"n": 1}},
+    }
+    compact = compact_reconciliation_payload(recon)
+    presented = presentation_fields(recon, is_live=True)
+    assert "unmatched_records" not in compact
+    assert "unmatched_fill_groups" not in compact
+    assert compact["unmatched_record_count"] == 2
+    assert compact["unmatched_fill_group_count"] == 1
+    assert "unmatched_records" not in presented
+    assert presented["unmatched_record_count"] == 2
+    assert presented["unmatched_fill_group_count"] == 1
+    assert recon["unmatched_records"][0]["qty"] == 1.0
 
 
 def test_presentation_falls_back_to_recorded_and_says_so_when_venue_unavailable() -> None:

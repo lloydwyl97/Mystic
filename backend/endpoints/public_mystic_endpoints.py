@@ -111,6 +111,10 @@ async def mystic_decisions() -> dict[str, Any]:
 
         health = load_health()
         if health:
+            from backend.database_schema import DATABASE_PATH
+            from backend.services.verified_paper_authority import apply_day_health_authority
+
+            health = apply_day_health_authority(health, DATABASE_PATH)
             day_decision = {
                 "idle_reason": health.get("capital_idle_reason"),
                 "open_positions": health.get("open_positions_count"),
