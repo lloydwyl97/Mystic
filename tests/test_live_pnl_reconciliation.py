@@ -222,6 +222,7 @@ def test_operator_payload_keeps_counts_and_drops_fill_rows() -> None:
         "live_reconciled_usd": -1.0,
         "unmatched_records": [{"qty": 1.0}, {"qty": 2.0}],
         "unmatched_fill_groups": {"dust": {"n": 1}},
+        "per_symbol": [{"symbol": "BTC/USDT", "venue_buy_fills": 4, "unmatched_records": [{"qty": 9.0}]}],
     }
     compact = compact_reconciliation_payload(recon)
     presented = presentation_fields(recon, is_live=True)
@@ -229,6 +230,9 @@ def test_operator_payload_keeps_counts_and_drops_fill_rows() -> None:
     assert "unmatched_fill_groups" not in compact
     assert compact["unmatched_record_count"] == 2
     assert compact["unmatched_fill_group_count"] == 1
+    assert compact["per_symbol"][0]["symbol"] == "BTC/USDT"
+    assert compact["per_symbol"][0]["venue_buy_fills"] == 4
+    assert "unmatched_records" not in compact["per_symbol"][0]
     assert "unmatched_records" not in presented
     assert presented["unmatched_record_count"] == 2
     assert presented["unmatched_fill_group_count"] == 1

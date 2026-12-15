@@ -708,13 +708,23 @@ def schedule_reconciliation_refresh(db_path: str) -> bool:
     return True
 
 
+def _without_fill_rows(row: dict[str, Any]) -> dict[str, Any]:
+    slim = dict(row)
+    slim.pop("unmatched_records", None)
+    slim.pop("unmatched_fill_groups", None)
+    return slim
+
+
 def compact_reconciliation_payload(recon: dict[str, Any]) -> dict[str, Any]:
     """Operator payload. Fill-level rows stay in the cache, not on the wire."""
-    out = dict(recon)
-    records = out.pop("unmatched_records", []) or []
-    groups = out.pop("unmatched_fill_groups", {}) or {}
+    out = _without_fill_rows(recon)
+    records = recon.get("unmatched_records") or []
+    groups = recon.get("unmatched_fill_groups") or {}
     out["unmatched_record_count"] = len(records) if isinstance(records, list) else 0
     out["unmatched_fill_group_count"] = len(groups) if isinstance(groups, dict) else 0
+    symbols = out.get("per_symbol")
+    if isinstance(symbols, list):
+        out["per_symbol"] = [_without_fill_rows(row) if isinstance(row, dict) else row for row in symbols]
     return out
 
 
