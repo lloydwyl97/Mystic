@@ -210,6 +210,7 @@ def _ensure_table() -> None:
             )
             conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_engine_ts ON {TABLE}(engine, ts_utc)")
             conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_symbol_ts ON {TABLE}(symbol, ts_utc)")
+            conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_identity ON {TABLE}(symbol, book_source, extras_json)")
 
     run_locked_retry(_create)
     _TABLE_READY = True
@@ -591,6 +592,7 @@ def _ensure_table_at(db_path: str) -> None:
             )
             """
         )
+        conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_identity ON {TABLE}(symbol, book_source, extras_json)")
 
 
 def observed_quote_bid_between(

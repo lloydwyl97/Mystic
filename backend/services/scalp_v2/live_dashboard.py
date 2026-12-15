@@ -233,9 +233,12 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
         }
 
     entry_capable = bool(live_armed or vp_active)
-    verdict_decisions = cycle["decisions"]
     if vp_active and vp_path is not None and not _paper_account_breaker_active(vp_path):
-        verdict_decisions = [d for d in verdict_decisions if str(d.get("reason") or "") != "PAPER_ACCOUNT_BREAKER"]
+        cycle = {
+            **cycle,
+            "decisions": [d for d in cycle["decisions"] if str(d.get("reason") or "") != "PAPER_ACCOUNT_BREAKER"],
+        }
+    verdict_decisions = cycle["decisions"]
     if not active:
         op_mode, blocked = "runner_dead", ("SCALP_V2_LOOP_HEARTBEAT_STALE" if age is not None else "SCALP_V2_LOOP_NEVER_BEAT")
     elif not entry_capable:

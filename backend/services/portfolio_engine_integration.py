@@ -2522,14 +2522,16 @@ class PortfolioEngineIntegration:
                     self.redis_client,
                     extra={"interval_sec": self._scalp_v2_entry_interval, "halt_reason": self._scalp_v2_halt_reason, "halt_until": self._scalp_v2_halt_until},
                 )
-                # SCALP labels and folds must not wait for a DAY bar with candidates.
+                # The fold can run for minutes. It must not delay the next beat,
+                # or the dashboard reports the runner dead while entries continue.
                 last = float(getattr(self, "_last_label_resolve", 0.0) or 0.0)
-                if time.time() - last >= LABEL_RESOLVE_INTERVAL_SEC:
+                pending = getattr(self, "_label_resolve_task", None)
+                if time.time() - last >= LABEL_RESOLVE_INTERVAL_SEC and (pending is None or pending.done()):
                     self._last_label_resolve = time.time()
                     engine = getattr(self, "engine", None)
                     db_path = getattr(engine, "db_path", None) if engine is not None else None
                     if db_path:
-                        await _asyncio.to_thread(resolve_learning_labels, str(db_path))
+                        self._label_resolve_task = _asyncio.create_task(_asyncio.to_thread(resolve_learning_labels, str(db_path)))
             except _asyncio.CancelledError:
                 break
             except Exception:

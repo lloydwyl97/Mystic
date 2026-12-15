@@ -842,7 +842,8 @@ def test_cleared_paper_account_is_not_reported_as_the_current_scalp_blocker(tmp_
     st = _paper_scalp_status(tmp_path, monkeypatch, cash=1000.0, high=1000.0)
     assert st["entry_armed"] is True
     assert st["top_blocker"] is None
-    assert st["latest_cycle"]["decisions"][0]["reason"] == "PAPER_ACCOUNT_BREAKER"
+    assert st["operational_summary"]["entry_blocked_reason"] is None
+    assert all(d.get("reason") != "PAPER_ACCOUNT_BREAKER" for d in st["latest_cycle"]["decisions"])
 
 
 def test_active_paper_account_breaker_stays_the_scalp_blocker(tmp_path, monkeypatch):

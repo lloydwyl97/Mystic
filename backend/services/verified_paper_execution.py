@@ -1464,7 +1464,8 @@ class VerifiedPaper:
             try:
                 from backend.services.decision_book_tape import record_paper_executable
 
-                record_paper_executable(
+                await asyncio.to_thread(
+                    record_paper_executable,
                     str(self.market),
                     symbol=symbol,
                     ts=observed_at,
