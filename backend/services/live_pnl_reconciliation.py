@@ -680,7 +680,10 @@ async def build_reconciliation(db_path: str) -> LivePnlReconciliation:
 
 
 UNFETCHED_RECONCILIATION = "reconciliation not yet fetched"
+FAILED_RECONCILIATION_REFRESH = "reconciliation refresh failed"
 _refresh_task: asyncio.Task[Any] | None = None
+_REFRESH_RETRY_SEC = 30.0
+_last_refresh_failure: tuple[float, dict[str, Any]] | None = None
 
 
 def schedule_reconciliation_refresh(db_path: str) -> bool:
@@ -693,16 +696,21 @@ def schedule_reconciliation_refresh(db_path: str) -> bool:
     task = _refresh_task
     if task is not None and not task.done():
         return False
+    if _last_refresh_failure is not None and time.monotonic() - _last_refresh_failure[0] < _REFRESH_RETRY_SEC:
+        return False
     try:
         loop = asyncio.get_running_loop()
     except RuntimeError:
         return False
 
     async def _run() -> None:
+        global _last_refresh_failure
         try:
-            await get_reconciliation(db_path)
+            result = await get_reconciliation(db_path)
+            _last_refresh_failure = (time.monotonic(), result) if result.get("error") else None
         except Exception:
             logger.warning("PNL_RECONCILIATION_REFRESH_FAILED", exc_info=True)
+            _last_refresh_failure = (time.monotonic(), LivePnlReconciliation(error=FAILED_RECONCILIATION_REFRESH).to_dict())
 
     _refresh_task = loop.create_task(_run(), name="pnl_reconciliation_refresh")
     return True
@@ -735,6 +743,7 @@ async def get_reconciliation(db_path: str, *, force: bool = False, cached_only: 
     dedicated reconciliation poll already fetched without itself waiting on
     four exchange round trips.
     """
+    global _last_refresh_failure
     now = time.time()
     cached = _cache.get("payload")
     if cached and not force and (now - float(_cache.get("at") or 0.0)) < CACHE_TTL_SEC:
@@ -743,7 +752,10 @@ async def get_reconciliation(db_path: str, *, force: bool = False, cached_only: 
         payload["cache_age_sec"] = round(now - float(_cache["at"]), 1)
         return payload
     if cached_only:
-        payload = dict(cached) if cached else LivePnlReconciliation(error=UNFETCHED_RECONCILIATION).to_dict()
+        failure = _last_refresh_failure[1] if _last_refresh_failure is not None else None
+        payload = dict(cached or failure or LivePnlReconciliation(error=UNFETCHED_RECONCILIATION).to_dict())
+        if failure is not None:
+            payload["error"] = failure.get("error")
         payload["cached"] = bool(cached)
         payload["stale"] = bool(cached)
         payload["cache_age_sec"] = round(now - float(_cache.get("at") or 0.0), 1) if cached else 0.0
@@ -754,6 +766,7 @@ async def get_reconciliation(db_path: str, *, force: bool = False, cached_only: 
     payload["cached"] = False
     payload["cache_age_sec"] = 0.0
     if result.ok:
+        _last_refresh_failure = None
         _cache["at"] = now
         _cache["payload"] = dict(payload)
     elif cached:
@@ -807,7 +820,7 @@ def presentation_fields(
     reconciliation_adjustment_usd: float | None = None,
 ) -> dict[str, Any]:
     """Separated live economic, completeness, correction and paper figures."""
-    unfetched = str(recon.get("error") or "") == UNFETCHED_RECONCILIATION
+    unfetched = str(recon.get("error") or "") in {UNFETCHED_RECONCILIATION, FAILED_RECONCILIATION_REFRESH} and not recon.get("cached")
     reconciled_ok = bool(recon.get("ok")) and not recon.get("error") and not unfetched
     fill_tape = float(recon.get("live_reconciled_usd") or 0.0) if reconciled_ok else None
     if unfetched:

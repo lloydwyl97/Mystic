@@ -443,6 +443,77 @@ def test_schedule_reconciliation_refresh_runs_once(monkeypatch: pytest.MonkeyPat
     assert called["n"] == 1
 
 
+def test_dashboard_reconciliation_poll_returns_before_cold_or_stale_refresh(monkeypatch: pytest.MonkeyPatch) -> None:
+    import time
+
+    from backend.endpoints import portfolio_engine_endpoints as endpoints
+    from backend.services import live_exchange_equity
+    from backend.services import live_pnl_reconciliation as mod
+
+    monkeypatch.setattr(mod, "_cache", {})
+    monkeypatch.setattr(mod, "_refresh_task", None)
+    monkeypatch.setattr(mod, "_last_refresh_failure", None)
+    monkeypatch.setattr(live_exchange_equity, "equity_basis_from_db", lambda *_args, **_kwargs: {})
+    monkeypatch.setattr(mod, "account_basis_for_presentation", lambda *_args, **_kwargs: {})
+
+    async def run() -> None:
+        release = asyncio.Event()
+        calls = 0
+
+        async def build(_db_path: str) -> mod.LivePnlReconciliation:
+            nonlocal calls
+            calls += 1
+            await release.wait()
+            return mod.LivePnlReconciliation(ok=True, live_reconciled_usd=12.0)
+
+        monkeypatch.setattr(mod, "build_reconciliation", build)
+        cold = await asyncio.wait_for(endpoints.get_pnl_reconciliation(cached_only=True), timeout=1)
+        assert cold["presentation"]["primary_result_usd"] is None
+        task = mod._refresh_task
+        assert task is not None and not task.done()
+        await endpoints.get_pnl_reconciliation(cached_only=True)
+        assert mod._refresh_task is task
+        release.set()
+        await task
+        warm = await endpoints.get_pnl_reconciliation(cached_only=True)
+        assert warm["presentation"]["primary_result_usd"] == 12.0
+        assert calls == 1
+
+        mod._cache["at"] = time.time() - mod.CACHE_TTL_SEC - 1
+        stale = await endpoints.get_pnl_reconciliation(cached_only=True)
+        assert stale["data"]["stale"] is True
+        assert stale["presentation"]["primary_result_usd"] == 12.0
+        assert mod._refresh_task is not None and mod._refresh_task is not task
+        await mod._refresh_task
+        assert calls == 2
+
+    asyncio.run(run())
+
+
+def test_cached_reconciliation_reports_failure_without_restarting_it_on_every_poll(monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.services import live_pnl_reconciliation as mod
+
+    monkeypatch.setattr(mod, "_cache", {})
+    monkeypatch.setattr(mod, "_refresh_task", None)
+    monkeypatch.setattr(mod, "_last_refresh_failure", None)
+
+    async def fail(_db_path: str) -> mod.LivePnlReconciliation:
+        return mod.LivePnlReconciliation(error="venue fetch failed: timeout", live_recorded_usd=1.5)
+
+    monkeypatch.setattr(mod, "build_reconciliation", fail)
+
+    async def run() -> None:
+        assert mod.schedule_reconciliation_refresh("/tmp/mystic.db")
+        assert mod._refresh_task is not None
+        await mod._refresh_task
+        result = await mod.get_reconciliation("/tmp/mystic.db", cached_only=True)
+        assert result["error"] == "venue fetch failed: timeout"
+        assert result["live_recorded_usd"] == 1.5
+        assert not mod.schedule_reconciliation_refresh("/tmp/mystic.db")
+
+    asyncio.run(run())
+
+
 def test_production_trailing_buy_timeout_is_900() -> None:
     """The 14400 value was an unproven strategy change and is reverted."""
     env = (REPO / "deploy" / "core_only_local.env").read_text()

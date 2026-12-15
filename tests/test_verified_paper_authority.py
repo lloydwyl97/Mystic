@@ -77,6 +77,7 @@ def test_day_health_uses_the_paper_book_not_the_legacy_reject(tmp_path, monkeypa
     market = _ledger(tmp_path)
     paper = market.with_name("verified_paper_execution.db")
     with sqlite3.connect(paper) as db:
+        db.execute("UPDATE paper_account SET high=cash")
         db.execute(
             "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
             ("opp-1", "DAY_V2", "ETHUSDT", "PAPER_BTC_15M_IMPULSE", 10.0, 10.0, "PAPER_FILLED"),
@@ -90,6 +91,37 @@ def test_day_health_uses_the_paper_book_not_the_legacy_reject(tmp_path, monkeypa
     assert health["capital_idle_reason"] == "PAPER_FILLED"
     assert health["legacy_idle_reason"] == "LEGACY_SETUP_DISABLED"
     assert health["authoritative_book"] == "verified_paper"
+
+
+def test_day_health_reports_current_account_block_ahead_of_previous_fill(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    with sqlite3.connect(market.with_name("verified_paper_execution.db")) as db:
+        db.execute("INSERT INTO paper_decisions VALUES ('opp-1','DAY_V2','BTCUSDT','setup',10,10,'PAPER_FILLED')")
+    health = apply_day_health_authority({"day_entry_enabled": True, "capital_deployable": True}, market)
+    assert health["capital_idle_reason"] == health["no_trade_reason"] == "PAPER_ACCOUNT_BREAKER"
+    assert health["day_entry_enabled"] is False
+    assert health["capital_deployable"] is False
+
+
+def test_day_health_keeps_operator_pause_and_does_not_repeat_a_cleared_reject(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    with sqlite3.connect(market.with_name("verified_paper_execution.db")) as db:
+        db.execute("UPDATE paper_account SET high=cash")
+        db.execute("INSERT INTO paper_decisions VALUES ('opp-1','DAY_V2','BTCUSDT','setup',10,10,'PAPER_ACCOUNT_BREAKER')")
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE portfolio_engine_ledger (id INTEGER, kill_switch_mode TEXT, kill_switch_reason TEXT)")
+        db.execute("INSERT INTO portfolio_engine_ledger VALUES (1,'PAUSE_BUYS','operator')")
+    paused = apply_day_health_authority({}, market)
+    assert paused["day_entry_enabled"] is False
+    assert paused["capital_idle_reason"] == "PAPER_OPERATOR_PAUSE"
+    with sqlite3.connect(market) as db:
+        db.execute("UPDATE portfolio_engine_ledger SET kill_switch_mode='RESUME'")
+    resumed = apply_day_health_authority({"capital_idle_reason": "PAPER_OPERATOR_PAUSE"}, market)
+    assert resumed["day_entry_enabled"] is True
+    assert resumed["capital_idle_reason"] == "PAPER_ENTRIES_PERMITTED"
+    assert resumed["latest_paper_decision"] == "PAPER_ACCOUNT_BREAKER"
 
 
 def test_dashboard_snapshot_names_the_legacy_book(tmp_path, monkeypatch):

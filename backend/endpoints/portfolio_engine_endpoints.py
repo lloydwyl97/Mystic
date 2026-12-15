@@ -373,7 +373,7 @@ def _read_position_lots_from_sqlite_sync() -> list[SimpleNamespace] | None:
 
 
 @router.get("/pnl-reconciliation")
-async def get_pnl_reconciliation(force: bool = False) -> dict[str, Any]:
+async def get_pnl_reconciliation(force: bool = False, cached_only: bool = False) -> dict[str, Any]:
     """Live result reconciled against Binance.US fills, separated from paper.
 
     ``paper_trades`` holds paper and live rows in one table and the stored
@@ -389,13 +389,18 @@ async def get_pnl_reconciliation(force: bool = False) -> dict[str, Any]:
         from backend.services.execution_mode_service import is_live_execution_allowed_sync
         from backend.services.live_exchange_equity import equity_basis_from_db
         from backend.services.live_pnl_reconciliation import (
+            UNFETCHED_RECONCILIATION,
             account_basis_for_presentation,
             compact_reconciliation_payload,
             get_reconciliation,
             presentation_fields,
+            schedule_reconciliation_refresh,
         )
 
-        recon = compact_reconciliation_payload(await get_reconciliation(str(DATABASE_PATH), force=bool(force)))
+        use_cache = cached_only and not force
+        raw = await get_reconciliation(str(DATABASE_PATH), force=force, cached_only=use_cache)
+        if use_cache and (raw.get("stale") or raw.get("error") == UNFETCHED_RECONCILIATION or not raw.get("ok")):
+            schedule_reconciliation_refresh(str(DATABASE_PATH))
         ledger = {}
         try:
             conn = sqlite3.connect(f"file:{DATABASE_PATH}?mode=ro", uri=True, timeout=5)
@@ -411,9 +416,9 @@ async def get_pnl_reconciliation(force: bool = False) -> dict[str, Any]:
             ledger = {}
         return {
             "success": True,
-            "data": recon,
+            "data": compact_reconciliation_payload(raw),
             "presentation": presentation_fields(
-                recon,
+                raw,
                 is_live=bool(is_live_execution_allowed_sync()),
                 **account_basis_for_presentation(
                     str(DATABASE_PATH),
@@ -2774,10 +2779,14 @@ async def get_day_position_health() -> dict[str, Any]:
     """
     try:
         from backend.services.day_position_health import load_health
+        from backend.services.verified_paper_authority import apply_day_health_authority
 
         payload = await asyncio.to_thread(load_health)
         if payload is None:
             return {"success": True, "data": None, "note": "no_telemetry_yet"}
+        payload = await asyncio.to_thread(apply_day_health_authority, payload, DATABASE_PATH)
+        if payload.get("authoritative_book") == "verified_paper":
+            return {"success": True, "data": payload}
         try:
             engine = get_portfolio_engine()
             cap = engine.get_trading_capability_status()
@@ -2790,9 +2799,6 @@ async def get_day_position_health() -> dict[str, Any]:
                     payload["capital_idle_reason"] = reason
         except Exception:
             pass
-        from backend.services.verified_paper_authority import apply_day_health_authority
-
-        payload = apply_day_health_authority(payload, DATABASE_PATH)
         return {"success": True, "data": payload}
     except Exception as e:
         logger.exception("Error getting day position health: %s", e)

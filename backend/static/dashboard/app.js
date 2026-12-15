@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 65;
+const DASHBOARD_VERSION = 66;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -59,10 +59,10 @@ const BACKGROUND_ENDPOINTS = [
     { path: "/api/portfolio-engine/invariants-detail", key: "invariantsDetail" },
     { path: "/api/portfolio-engine/learning-status?limit=20", key: "learningStatus" },
     { path: "/api/portfolio-engine/live-readiness", key: "liveReadiness" },
-    { path: "/api/portfolio-engine/model-panel", key: "modelPanel" },
+    { path: "/api/portfolio-engine/model-panel", key: "modelPanel", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/ai-diagnostics/missed-opportunities?limit=30", key: "missedOpportunities" },
     { path: "/api/portfolio-engine/trading-economics", key: "tradingEconomics" },
-    { path: "/api/portfolio-engine/pnl-reconciliation", key: "pnlReconciliation" },
+    { path: "/api/portfolio-engine/pnl-reconciliation?cached_only=true", key: "pnlReconciliation" },
     { path: "/api/portfolio-engine/scoreboard?days=7", key: "scoreboard7d" },
     { path: "/api/scalp/status", key: "scalpStatus", timeoutMs: SCALP_STATUS_TIMEOUT_MS },
     { path: "/api/context/market-role/summary", key: "marketRoleSummary" },
@@ -1848,13 +1848,11 @@ function updateDayHealth(res) {
     set("dh-trapped-days", d.trapped_position_days_max != null ? Number(d.trapped_position_days_max).toFixed(1) + "d" : "--");
 
     const pos = Array.isArray(d.positions) && d.positions.length ? d.positions[0] : null;
-    if (pos) {
-        set("dh-held-symbol", pos.symbol || "--");
-        set("dh-held-state", pos.state || "--");
-        set("dh-held-rank", pos.rs_rank != null ? String(pos.rs_rank) : "--");
-        set("dh-held-net", pos.net_pct != null ? (Number(pos.net_pct) * 100).toFixed(2) + "%" : "--");
-        set("dh-best-alt", pos.best_alternate_symbol || "--");
-    }
+    set("dh-held-symbol", pos?.symbol || "--");
+    set("dh-held-state", pos?.state || "--");
+    set("dh-held-rank", pos?.rs_rank != null ? String(pos.rs_rank) : "--");
+    set("dh-held-net", pos?.net_pct != null ? (Number(pos.net_pct) * 100).toFixed(2) + "%" : "--");
+    set("dh-best-alt", pos?.best_alternate_symbol || "--");
 
     const sf = d.signal_freshness || {};
     set("dh-signal-blocked", sf.blocked_count != null ? String(sf.blocked_count) : "0");

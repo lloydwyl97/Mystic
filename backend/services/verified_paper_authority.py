@@ -235,13 +235,8 @@ def _latest_day_paper_result(market_path: str | Path) -> str:
 
 
 def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
-    """Point DAY health at the paper book.
-
-    The legacy decision log keeps writing LEGACY_SETUP_DISABLED for retired
-    setups. That row is not the paper engine's state, and the cash figure on
-    this payload is the untouched legacy principal.
-    """
-    from backend.services.verified_paper_execution import enabled
+    """Report current paper and operator blocks before historical decisions."""
+    from backend.services.verified_paper_execution import _operator_blocks, enabled
 
     if not enabled():
         return payload
@@ -251,16 +246,19 @@ def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path)
     out = dict(payload)
     out["cash_balance"] = round(float(view["cash_balance"]), 4)
     out["authoritative_book"] = "verified_paper"
-    reason = str(out.get("capital_idle_reason") or "")
-    if reason in _LEGACY_IDLE:
-        out["legacy_idle_reason"] = reason
+    block = "PAPER_OPERATOR_PAUSE" if _operator_blocks(market_path) else view["entry_block"]
+    out["failsafe_active"] = view["failsafe_active"]
+    out["day_entry_enabled"] = block is None
+    out["no_trade_reason"] = block
+    if out.get("capital_idle_reason") in _LEGACY_IDLE:
+        out["legacy_idle_reason"] = out["capital_idle_reason"]
+    if block:
+        out["capital_deployable"] = False
+        out["capital_idle_reason"] = block
+    else:
         latest = _latest_day_paper_result(market_path)
-        if latest:
-            out["capital_idle_reason"] = latest
-        elif view["entry_permitted"]:
-            out["capital_idle_reason"] = "PAPER_ENTRIES_PERMITTED"
-        else:
-            out["capital_idle_reason"] = view["entry_block"] or reason
+        out["latest_paper_decision"] = latest or None
+        out["capital_idle_reason"] = latest if latest and latest not in {"PAPER_OPERATOR_PAUSE", "PAPER_ACCOUNT_BREAKER", "PAPER_ACCOUNT_FAILSAFE"} else "PAPER_ENTRIES_PERMITTED"
     return out
 
 
