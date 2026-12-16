@@ -652,3 +652,62 @@ async def test_order_boundary_blocks_entry_when_continuation_already_commands_ex
     assert decs["bad-cont"] == "EDGE_DECAYED_AT_ORDER"
     assert decs["good-cont"] == "PAPER_FILLED"
     assert open_syms == ["ETHUSDT"]
+
+
+@pytest.mark.asyncio
+async def test_negative_adaptive_forecast_holds_and_positive_forecast_still_buys(tmp_path, paper_mode, monkeypatch):
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0})
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+    now_bar = int(time.time()) // 60 * 60
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 50.0, 0.01
+
+    async def preflight(**_kwargs):
+        return SimpleNamespace(
+            passed=True,
+            book_age_sec=0.01,
+            best_bid=49.99,
+            best_ask=50.0,
+            expected_avg_fill=50.0,
+            protected_limit_price=50.05,
+            executable_qty=10.0,
+            spread_pct=0.0002,
+            price_impact_pct=0.0,
+        )
+
+    async def arrival(symbol, *, priority):
+        return SimpleNamespace(last_update_id=11, asks=[[50.0, 10.0]], bids=[[49.99, 10.0]])
+
+    runner.filters.get_symbol_filters = get_filters
+    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
+    monkeypatch.setattr(paper, "run_protected_preflight", preflight)
+    monkeypatch.setattr(paper, "_fetch_order_book", arrival)
+    monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH, "book_age_ms": 5.0})
+    monkeypatch.setattr(paper, "is_symbol_on_verified_cooldown", lambda *_a, **_k: False)
+
+    forecasts = {
+        "neg-eth": {"expected_net": -0.0044, "economic_authority": "ACTIVE_PAPER"},
+        "pos-sol": {"expected_net": 0.0031, "economic_authority": "ACTIVE_PAPER"},
+    }
+    with closing(sqlite3.connect(runner.path)) as db, db:
+        db.execute(
+            "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
+            (paper.DAY, now_bar, time.time(), "ADAPTIVE_PAPER_PRIORITY", "[]", "[]", json.dumps(forecasts)),
+        )
+    neg = SimpleNamespace(symbol="ETHUSDT", setup="STRUCTURED_PULLBACK_RECLAIM", opportunity_id="neg-eth", atr_15m=5.0, bar_close_ts=now_bar)
+    pos = SimpleNamespace(symbol="SOLUSDT", setup="VWAP_REVERSION", opportunity_id="pos-sol", atr_15m=0.4, bar_close_ts=now_bar)
+    await runner._candidate(paper.DAY, neg, ask, cfg, False)
+    await runner._candidate(paper.DAY, pos, ask, cfg, False)
+    with closing(sqlite3.connect(runner.path)) as db:
+        decs = dict(db.execute("SELECT opportunity, result FROM paper_decisions").fetchall())
+        open_syms = [r[0] for r in db.execute("SELECT symbol FROM paper_positions WHERE COALESCE(dust,0)=0").fetchall()]
+    assert decs["neg-eth"] == "ADAPTIVE_NEGATIVE_HOLD"
+    assert decs["pos-sol"] == "PAPER_FILLED"
+    assert open_syms == ["SOLUSDT"]

@@ -502,6 +502,18 @@ def _max_drawdown(returns: np.ndarray) -> float:
     return float(np.max(dd))
 
 
+def trade_period_sharpe(returns: np.ndarray) -> float:
+    """Sharpe of completed-trade net returns. Flat bars are not observations."""
+    r = np.asarray(returns, dtype=np.float64)
+    r = r[np.isfinite(r)]
+    if len(r) < 3:
+        return 0.0
+    sd = float(np.std(r, ddof=1))
+    if sd <= 1e-12:
+        return 0.0
+    return float(np.mean(r) / sd)
+
+
 def probabilistic_sharpe_ratio(returns: np.ndarray, benchmark_per_period_sr: float = 0.0) -> float:
     r = returns[np.isfinite(returns)]
     t = len(r)
@@ -773,6 +785,7 @@ class EconomicScorecard:
     dev_stress_2_0x: dict[str, Any]
     param_stability_ratio: float = 1.0
     dev_returns: np.ndarray = field(default_factory=lambda: np.zeros(0), repr=False)
+    dev_trade_returns: np.ndarray = field(default_factory=lambda: np.zeros(0), repr=False)
     # Populated ONLY by IndependentValidator on untouched Holdout after evolution ends
     holdout: dict[str, Any] | None = None
     holdout_stress_1_5x: dict[str, Any] | None = None
@@ -960,6 +973,7 @@ def evaluate_candidate_purged(
         reasons.append(f"val_max_dd {val_sum['max_drawdown']:.1%} > 22%")
 
     dev_rets = np.concatenate((tr_sim.bar_returns, val_sim.bar_returns))
+    dev_trades = np.concatenate((tr_sim.trade_net_returns, val_sim.trade_net_returns))
     return EconomicScorecard(
         spec=spec,
         data_source=bars.source,
@@ -972,6 +986,7 @@ def evaluate_candidate_purged(
         dev_stress_1_5x=s15_sum,
         dev_stress_2_0x=s20_sum,
         dev_returns=dev_rets,
+        dev_trade_returns=dev_trades,
         dev_passed=len(reasons) == 0,
         rejection_reasons=reasons,
     )
@@ -1050,15 +1065,18 @@ def validate_on_sealed_holdout(
     card.holdout_returns = h_1x.bar_returns
     card.next_signal_long = h_1x.next_signal_long
 
-    dev_per_sr = float(card.validation.get("per_period_sharpe", 0.0))
-    hold_per_sr = float(card.holdout.get("per_period_sharpe", 0.0))
-    card.psr = probabilistic_sharpe_ratio(h_1x.bar_returns, 0.0)
+    hold_trades = h_1x.trade_net_returns
+    card.psr = probabilistic_sharpe_ratio(hold_trades, 0.0)
     card.dsr = deflated_sharpe_ratio(
-        np.concatenate((card.dev_returns, h_1x.bar_returns)),
+        hold_trades,
         trial_per_period_sharpes,
         cumulative_n_eff=cumulative_effective_trials,
     )
-    card.drift_z = lo_sharpe_drift_z(hold_per_sr, dev_per_sr, len(h_1x.bar_returns))
+    card.drift_z = lo_sharpe_drift_z(
+        trade_period_sharpe(hold_trades),
+        trade_period_sharpe(card.dev_trade_returns),
+        len(hold_trades),
+    )
     card.effective_trials = int(max(1, cumulative_effective_trials))
 
     reasons = list(card.rejection_reasons)

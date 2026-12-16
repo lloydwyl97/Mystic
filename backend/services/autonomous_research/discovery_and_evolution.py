@@ -47,6 +47,7 @@ from backend.services.autonomous_research.cost_and_validation import (
     lo_sharpe_drift_z,
     load_aligned_market_bars,
     purged_chronological_split,
+    trade_period_sharpe,
     validate_on_sealed_holdout,
 )
 from backend.services.autonomous_research.dsl import (
@@ -808,10 +809,11 @@ class AutonomousResearchDesk:
                 # Cluster correlated trials on Development return streams + historical trials for honest DSR
                 min_len = min(len(c.dev_returns) for c in dev_cards if len(c.dev_returns) > 10)
                 ret_mat = np.vstack([c.dev_returns[-min_len:] for c in dev_cards if len(c.dev_returns) >= min_len])
-                cluster_srs, n_eff_local, labels = cluster_effective_trials(ret_mat, corr_threshold=0.70)
+                _cluster_srs, n_eff_local, labels = cluster_effective_trials(ret_mat, corr_threshold=0.70)
                 for c, lab in zip([x for x in dev_cards if len(x.dev_returns) >= min_len], labels, strict=False):
                     c.cluster_id = int(lab)
-                all_trial_srs = np.concatenate((np.asarray(prior_sharpes, dtype=np.float64), cluster_srs)) if prior_sharpes else cluster_srs
+                trade_sharpes = [trade_period_sharpe(c.dev_trade_returns) for c in dev_cards if len(c.dev_trade_returns) >= 3]
+                all_trial_srs = np.asarray(trade_sharpes if len(trade_sharpes) >= 2 else [0.0, 0.0], dtype=np.float64)
                 cum_eff = max(n_eff_local, len(prior_sharpes) // 3 + n_eff_local)
                 cumulative_eff_trials = max(cumulative_eff_trials, cum_eff)
 
@@ -837,6 +839,10 @@ class AutonomousResearchDesk:
                     if fin.holdout_validated:
                         holdout_winners.append(fin)
                         total_holdout_passed += 1
+                submitted = {fin.spec.strategy_id for fin in finalists}
+                for skipped in dev_cards:
+                    if skipped.dev_passed and skipped.spec.strategy_id not in submitted and skipped.holdout is None:
+                        skipped.rejection_reasons.append("not_submitted_to_holdout:correlated_or_lower_ranked_duplicate")
 
                 # Portfolio correlation deduplication & inverse-volatility weighting
                 weighted_winners = _select_uncorrelated_inverse_vol(holdout_winners, corr_cap=0.70)

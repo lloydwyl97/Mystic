@@ -42,6 +42,7 @@ from backend.services.autonomous_research.cost_and_validation import (
     probabilistic_sharpe_ratio,
     purged_chronological_split,
     simulate_long_only_slice,
+    trade_period_sharpe,
     validate_on_sealed_holdout,
 )
 from backend.services.autonomous_research.counterfactual_learning import (
@@ -514,6 +515,15 @@ def test_economic_cost_stress_psr_dsr_drift_and_btc_alt_basket_fix(tmp_path: Pat
     mat = np.vstack([pos_rets, pos_rets * 1.01, -pos_rets])
     _, n_eff, _ = cluster_effective_trials(mat, corr_threshold=0.70)
     assert n_eff == 2
+    flat_bars = np.zeros(500, dtype=float)
+    flat_bars[::50] = 0.0004
+    trades = np.array([0.008, 0.004, 0.006, 0.003, 0.009, 0.005, 0.007, 0.002, 0.006, 0.004, 0.005, 0.007])
+    modest_trials = np.array([0.15, 0.25, 0.05, 0.2])
+    dsr_flat = deflated_sharpe_ratio(flat_bars, modest_trials, cumulative_n_eff=200)
+    dsr_trades = deflated_sharpe_ratio(trades, modest_trials, cumulative_n_eff=4)
+    assert trade_period_sharpe(trades) > trade_period_sharpe(flat_bars)
+    assert dsr_trades > 0.5
+    assert dsr_flat < dsr_trades
 
     # Verify BTC alpha signal relative-strength repair: BTC is compared against alt basket, not itself!
     with sqlite3.connect(db_path) as conn:

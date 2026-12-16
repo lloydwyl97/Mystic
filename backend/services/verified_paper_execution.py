@@ -810,8 +810,33 @@ def _continuation_rank_adjustment(market_path, sig, decision: float) -> float | 
     return advantage if math.isfinite(advantage) else None
 
 
+def _stored_adaptive_expected_net(path, engine: str, sig) -> float | None:
+    """Read the adaptive forecast sealed for this opportunity. Missing means no hold."""
+    bar_close = getattr(sig, "bar_close_ts", None)
+    opp = getattr(sig, "opportunity_id", None)
+    if bar_close is None or not opp:
+        return None
+    try:
+        with _connect(path, read_only=True) as db:
+            row = db.execute(
+                "SELECT forecasts_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?",
+                (engine, round(float(bar_close))),
+            ).fetchone()
+    except (sqlite3.Error, TypeError, ValueError):
+        return None
+    if row is None or not row[0]:
+        return None
+    try:
+        meta = (json.loads(row[0]) or {}).get(opp) or {}
+        value = meta.get("expected_net")
+        net = float(value)
+    except (TypeError, ValueError, json.JSONDecodeError):
+        return None
+    return net if math.isfinite(net) else None
+
+
 def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None):
-    """Score and order all paper candidates using active adaptive + MTF intelligence; never veto or shadow-fallback."""
+    """Score and order every paper candidate. Ranking does not drop one; a negative sealed expected_net holds at order time."""
     if not signals:
         return "ADAPTIVE_PAPER_PRIORITY", signals, {}
 
@@ -1387,6 +1412,10 @@ class VerifiedPaper:
             result = "PAPER_ENGINE_CAPACITY_OR_SYMBOL_OPEN"
         if not result and is_symbol_on_verified_cooldown(str(self.path), engine, sig.symbol, mode="paper"):
             result = "PAPER_VERIFIED_COOLDOWN"
+        if not result and not self.structural:
+            forecast_net = _stored_adaptive_expected_net(self.path, engine, sig)
+            if forecast_net is not None and forecast_net < 0.0:
+                result = "ADAPTIVE_NEGATIVE_HOLD"
         fill = None
         if not result:
             ask, age = await self._market_input(resolve_ask, sig.symbol)
@@ -1481,7 +1510,7 @@ class VerifiedPaper:
                     if model_digest is None:
                         sealed_at = pr_meta.get("sealed_at", sealed_at)
                         model_digest = pr_meta.get("model_digest", model_digest)
-                    if fill and pr_meta:
+                    if pr_meta and (fill or decision_outcome == "ADAPTIVE_NEGATIVE_HOLD"):
                         for f_key in (
                             "expected_net",
                             "posterior_estimate",
