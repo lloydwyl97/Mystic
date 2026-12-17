@@ -14,7 +14,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRACTION, account_failsafe_tripped
+from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRACTION
 from backend.services.strategy_version import DAY_STRATEGY_VERSION, SCALP_STRATEGY_VERSION, current_code_sha
 
 _SQLITE_HEADER = b"SQLite format 3"
@@ -37,7 +37,6 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     if not path.is_file():
         return None
     now = datetime.now(timezone.utc)
-    day = now.strftime("%Y-%m-%d")
     with _connect(path, read_only=True) as db:
         account, equity = VerifiedPaper._equity(db)
         realized = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND counts_toward_realized=1").fetchone()[0] or 0.0)
@@ -45,22 +44,13 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         buys = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='BUY'").fetchone()[0] or 0)
         sells = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0").fetchone()[0] or 0)
         wins = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0 AND pnl>0").fetchone()[0] or 0)
-        daily = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND timestamp>=?", (day,)).fetchone()[0] or 0.0)
         positions = [dict(row) for row in VerifiedPaper._positions(db)]
     principal = float(account["principal"])
     cash = float(account["cash"])
     high = float(account["high"])
     equity_f = float(equity)
     resume_equity = high * float(EQUITY_CIRCUIT_BREAKER_FRACTION)
-    daily_frozen = daily <= -0.025 * equity_f
-    equity_frozen = equity_f <= resume_equity
-    failsafe = account_failsafe_tripped(equity_f, principal)
-    if failsafe:
-        block = "PAPER_ACCOUNT_FAILSAFE"
-    elif equity_frozen or daily_frozen:
-        block = "PAPER_ACCOUNT_BREAKER"
-    else:
-        block = ""
+    block = ""
     active = [row for row in positions if not row["dust"]]
     dust = [row for row in positions if row["dust"]]
     mark_value = sum(float(row["quantity"]) * float(row["mark"]) for row in positions)
@@ -118,9 +108,9 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         "active_breaker": block or None,
         "effective_entry_permitted": block == "",
         "effective_entry_state": "PAUSE" if block else "RESUME",
-        "equity_circuit_breaker_active": equity_frozen,
-        "daily_loss_freeze_active": daily_frozen,
-        "failsafe_active": failsafe,
+        "equity_circuit_breaker_active": False,
+        "daily_loss_freeze_active": False,
+        "failsafe_active": False,
         "account_status": "PAPER ENTRY PAUSED" if block else "HEALTHY",
         "kill_switch": "PAUSE_BUYS" if block else "RESUME",
         "blocking_reason": block or None,
@@ -269,7 +259,7 @@ def _latest_day_paper_result(market_path: str | Path) -> str:
 
 def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
     """Report current paper and operator blocks before historical decisions."""
-    from backend.services.verified_paper_execution import _operator_blocks, enabled
+    from backend.services.verified_paper_execution import enabled
 
     if not enabled():
         return payload
@@ -279,19 +269,15 @@ def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path)
     out = dict(payload)
     out["cash_balance"] = round(float(view["cash_balance"]), 4)
     out["authoritative_book"] = "verified_paper"
-    block = "PAPER_OPERATOR_PAUSE" if _operator_blocks(market_path) else view["entry_block"]
-    out["failsafe_active"] = view["failsafe_active"]
-    out["day_entry_enabled"] = block is None
-    out["no_trade_reason"] = block
+    out["failsafe_active"] = False
+    out["day_entry_enabled"] = True
+    out["no_trade_reason"] = None
     if out.get("capital_idle_reason") in _LEGACY_IDLE:
         out["legacy_idle_reason"] = out["capital_idle_reason"]
-    if block:
-        out["capital_deployable"] = False
-        out["capital_idle_reason"] = block
-    else:
-        latest = _latest_day_paper_result(market_path)
-        out["latest_paper_decision"] = latest or None
-        out["capital_idle_reason"] = latest if latest and latest not in {"PAPER_OPERATOR_PAUSE", "PAPER_ACCOUNT_BREAKER", "PAPER_ACCOUNT_FAILSAFE"} else "PAPER_ENTRIES_PERMITTED"
+    latest = _latest_day_paper_result(market_path)
+    out["latest_paper_decision"] = latest or None
+    out["capital_idle_reason"] = latest if latest and latest not in {"PAPER_OPERATOR_PAUSE", "PAPER_ACCOUNT_BREAKER", "PAPER_ACCOUNT_FAILSAFE"} else "PAPER_ENTRIES_PERMITTED"
+    out["capital_deployable"] = True
     return out
 
 

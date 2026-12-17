@@ -20,7 +20,6 @@ from types import SimpleNamespace
 from backend.config.protected_execution import PROTECTED_LIMIT_ALLOW_PARTIAL
 from backend.config.trading_economics import TAKER_FEE
 from backend.config.trading_mode import TradingMode, TradingModeError, resolve_trading_mode
-from backend.services.circuit_breaker_service import EQUITY_CIRCUIT_BREAKER_FRACTION, account_failsafe_tripped, read_persisted_entry_control
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 from backend.services.day_v2.ranking import clamp_to_sleeve
 from backend.services.execution_adapter import PaperExecutionAdapter
@@ -36,9 +35,7 @@ from backend.services.paper_learning_contract import (
 from backend.services.protected_limit_execution import FRESHNESS_FRESH, _fetch_order_book, assess_book_freshness, run_protected_preflight
 from backend.services.scalp_v2.executable_edge import edge_at_order_boundary, tape_ask_floor
 from backend.services.scalp_v2.exit_evaluator import evaluate_scalp_v2_exit
-from backend.services.scalp_v2.loss_breaker import _evaluate as evaluate_scalp_loss_breaker
-from backend.services.sqlite_large_table_retention import disk_blocks_new_entries
-from backend.services.two_engine_capital import compute_snapshot, get_capital_shares, scalp_order_notional
+from backend.services.two_engine_capital import compute_snapshot, scalp_order_notional
 from backend.services.verified_alpha_signals import (
     DAY_LEAD_LAG_CATASTROPHIC_PCT,
     SCALP_VERIFIED_CATASTROPHIC_PCT,
@@ -216,22 +213,9 @@ def _prior_venue_latency(market_path):
     return {side: median(samples) for side, samples in latencies.items() if samples}
 
 
-def _operator_blocks(market_path):
-    controls = read_persisted_entry_control(str(market_path))
-    reason = str(controls["requested_kill_reason"])
-    # The live financial breakers cannot measure this separate paper account.
-    # Explicit operator stops and operational pauses still block paper entries.
-    if controls.get("read_failed"):
-        return True
-    if controls.get("trading_paused_persisted") and controls.get("pause_reason") != "circuit_breaker_active":
-        return True
-    if controls["requested_kill_mode"] == "RESUME":
-        return False
-    return controls["requested_kill_mode"] != "PAUSE_BUYS" or reason.partition(" ")[0] not in {
-        "CIRCUIT_BREAKER:DAILY_LOSS_FREEZE",
-        "CIRCUIT_BREAKER:EQUITY_CIRCUIT_BREAKER",
-        "CIRCUIT_BREAKER:ACCOUNT_FAILSAFE",
-    }
+def _operator_blocks(_market_path):
+    """Paper entries are never stopped by the legacy kill switch."""
+    return False
 
 
 def _lookup_sealed_forecast(path: Path, strategy: str | None, symbol: str, decision: int) -> tuple[float | None, str | None, dict | None]:
@@ -1108,44 +1092,20 @@ class VerifiedPaper:
             qty = scalp_order_notional(snapshot, slots=VERIFIED_MAX_CONCURRENT_PER_ENGINE, emergency_max_notional=cfg.scalp_live_max_notional or 0) / ask
         return qty, min(account["cash"], sleeve.remaining_budget)
 
-    def _pause(self, db, now):
+    def _pause(self, db, _now):
+        """Record a higher equity mark. Paper entries are not paused."""
         account, equity = self._equity(db)
         stored_high = float(account["high"] or 0.0)
         high = max(float(equity), stored_high)
-        # Never persist a lower watermark. A dropped high re-opens the 7% breaker.
         db.execute(
             "UPDATE paper_account SET high=? WHERE id=1 AND (high IS NULL OR ? > high)",
             (high, high),
         )
-        daily = db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE timestamp>=?", (_iso(now)[:10],)).fetchone()[0]
-        if daily <= -0.025 * equity or equity <= high * EQUITY_CIRCUIT_BREAKER_FRACTION or account_failsafe_tripped(equity, account["principal"]):
-            return "PAPER_ACCOUNT_BREAKER"
         return ""
 
-    def _scalp_paused(self, cfg, now):
-        try:
-            with _connect(self.path) as db, db:
-                # Count a completed lot once, including all its partial exits.
-                db.execute("""
-                    CREATE TEMP VIEW paper_trades AS
-                    SELECT min(t.id) id,t.engine_id,'SELL' side,sum(t.pnl) pnl,max(t.timestamp) timestamp,
-                           1 counts_toward_realized,0 is_synthetic
-                    FROM main.paper_trades t LEFT JOIN main.paper_positions p USING(opportunity)
-                    WHERE t.side='SELL' AND (p.opportunity IS NULL OR p.dust=1)
-                    GROUP BY t.engine_id,t.opportunity
-                """)
-                principal = db.execute("SELECT principal FROM paper_account").fetchone()[0]
-                return evaluate_scalp_loss_breaker(
-                    db,
-                    principal=principal * get_capital_shares()[1],
-                    daily_loss_limit_pct=cfg.daily_loss_limit_pct,
-                    max_consec=cfg.max_consecutive_losses,
-                    recovery_sec=cfg.breaker_recovery_sec,
-                    epoch=cfg.circuit_breaker_epoch,
-                    now=datetime.fromtimestamp(now, timezone.utc),
-                ).halt
-        except (sqlite3.Error, ValueError):
-            return True
+    def _scalp_paused(self, _cfg, _now):
+        """Paper SCALP is never halted by the loss breaker."""
+        return False
 
     async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None):
         buy = side == "BUY"
@@ -1390,21 +1350,14 @@ class VerifiedPaper:
             )
         return ordered
 
-    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked):
+    async def _candidate(self, engine, sig, resolve_ask, cfg, _blocked):
         with _connect(self.path) as db:
             if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
                 return
             positions = self._positions(db)
         active = [p for p in positions if p["engine_id"] == engine and not p["dust"]]
         now = time.time()
-        result = "PAPER_OPERATOR_PAUSE" if blocked else ""
-        if not result:
-            with _connect(self.path) as db, db:
-                result = self._pause(db, now)
-            if not result and engine == SCALP and self._scalp_paused(cfg, now):
-                result = "PAPER_SCALP_BREAKER"
-        if not result and disk_blocks_new_entries(str(self.path))[0]:
-            result = "PAPER_DISK_PRESSURE"
+        result = ""
         if not result and engine == DAY:
             from backend.services.portfolio_engine import MAX_TOTAL_OPEN_RISK_PCT
 

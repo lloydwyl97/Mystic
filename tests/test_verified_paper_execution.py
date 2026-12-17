@@ -65,7 +65,6 @@ async def test_forward_dual_engine_fills_exit_restart_and_no_live_writes(tmp_pat
         return ((1.2, 50.0, 0.012, now, now) if side == "BUY" else (0.8, 49.0, 0.00784, now, now)), ""
 
     runner.filters.get_symbol_filters = get_filters
-    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
     monkeypatch.setattr(runner, "_try_fill", try_fill)
     year = time.time()
     for engine, setup in ((paper.DAY, next(iter(DAY_VERIFIED_SETUPS))), (paper.SCALP, SCALP_VERIFIED_LEAD_LAG_SETUP)):
@@ -342,14 +341,14 @@ async def test_paper_preflight_is_not_labeled_live() -> None:
     assert result.execution_mode == "PROTECTED_LIMIT_PAPER"
 
 
-def test_equity_breaker_pauses_new_entries_only(tmp_path) -> None:
+def test_drawdown_does_not_pause_paper_entries(tmp_path) -> None:
     market = tmp_path / "market.db"
     market.write_bytes(b"")
     runner = paper.VerifiedPaper(market, cash=100, latency={})
     with paper._connect(runner.path) as db, db:
         db.execute("UPDATE paper_account SET cash=92, high=100")
-        assert runner._pause(db, time.time()) == "PAPER_ACCOUNT_BREAKER"
-        db.execute("UPDATE paper_account SET cash=94")
+        assert runner._pause(db, time.time()) == ""
+        db.execute("UPDATE paper_account SET cash=80")
         assert runner._pause(db, time.time()) == ""
 
 
@@ -379,7 +378,6 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
     monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_: [])
     monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
-    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
     runner = paper.VerifiedPaper(market, cash=960, latency={})
     with closing(sqlite3.connect(runner.path)) as db, db:
         db.execute("UPDATE paper_account SET started=?", (bar,))
@@ -415,23 +413,20 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
         ]
 
 
-def test_financial_freeze_is_mode_scoped_but_manual_pause_is_not(tmp_path, monkeypatch):
+def test_paper_entries_ignore_legacy_kill_switch(tmp_path, monkeypatch):
     raw = {
         "requested_kill_mode": "PAUSE_BUYS",
         "requested_kill_reason": "CIRCUIT_BREAKER:DAILY_LOSS_FREEZE",
         "trading_paused_persisted": True,
         "pause_reason": "circuit_breaker_active",
     }
-    monkeypatch.setattr(paper, "read_persisted_entry_control", lambda _: raw)
-    assert not paper._operator_blocks(tmp_path / "market.db")
+    monkeypatch.setattr(paper, "read_persisted_entry_control", lambda _: raw, raising=False)
+    assert paper._operator_blocks(tmp_path / "market.db") is False
     raw["requested_kill_mode"] = "PAUSE_ALL_ENTRIES"
-    assert paper._operator_blocks(tmp_path / "market.db")
-    raw["requested_kill_mode"] = "PAUSE_BUYS"
+    assert paper._operator_blocks(tmp_path / "market.db") is False
     raw["requested_kill_reason"] = "operator"
-    assert paper._operator_blocks(tmp_path / "market.db")
     raw["read_failed"] = True
-    raw["requested_kill_mode"] = "RESUME"
-    assert paper._operator_blocks(tmp_path / "market.db")
+    assert paper._operator_blocks(tmp_path / "market.db") is False
 
 
 @pytest.mark.asyncio
@@ -542,7 +537,6 @@ async def test_prospective_execution_chain_active_mtf_and_continuous_paper_learn
         return filters
 
     runner.filters.get_symbol_filters = _filters
-    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
 
     async def ask(_):
         return 100.0, 0.01
@@ -803,7 +797,6 @@ async def test_order_boundary_blocks_entry_when_continuation_already_commands_ex
         return SimpleNamespace(last_update_id=11, asks=[[50.0, 10.0]], bids=[[49.98, 10.0]])
 
     runner.filters.get_symbol_filters = get_filters
-    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
     monkeypatch.setattr(paper, "run_protected_preflight", preflight)
     monkeypatch.setattr(paper, "_fetch_order_book", arrival)
     monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH, "book_age_ms": 5.0})
@@ -859,7 +852,6 @@ async def test_negative_adaptive_forecast_holds_and_positive_forecast_still_buys
         return SimpleNamespace(last_update_id=11, asks=[[50.0, 10.0]], bids=[[49.99, 10.0]])
 
     runner.filters.get_symbol_filters = get_filters
-    monkeypatch.setattr(paper, "disk_blocks_new_entries", lambda _: (False, ""))
     monkeypatch.setattr(paper, "run_protected_preflight", preflight)
     monkeypatch.setattr(paper, "_fetch_order_book", arrival)
     monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH, "book_age_ms": 5.0})

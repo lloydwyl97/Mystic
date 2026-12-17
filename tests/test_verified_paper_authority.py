@@ -62,8 +62,9 @@ def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
     assert payload["cash_balance"] == 889.43698483
     assert payload["available_balance"] == 889.43698483
     assert payload["total_equity"] < 890.92
-    assert payload["effective_entry_permitted"] is False
-    assert payload["active_breaker"] == "PAPER_ACCOUNT_BREAKER"
+    assert payload["effective_entry_permitted"] is True
+    assert payload["active_breaker"] is None
+    assert payload["trading_paused"] is False
     assert payload["legacy_portfolio_ledger"]["total_equity"] == 961.92
     assert payload["legacy_portfolio_ledger"]["book"] == "portfolio_engine_ledger"
     assert payload["entry_recovery"]["reset_required"] is False
@@ -150,9 +151,10 @@ def test_day_health_reports_current_account_block_ahead_of_previous_fill(tmp_pat
     with sqlite3.connect(market.with_name("verified_paper_execution.db")) as db:
         db.execute("INSERT INTO paper_decisions VALUES ('opp-1','DAY_V2','BTCUSDT','setup',10,10,'PAPER_FILLED')")
     health = apply_day_health_authority({"day_entry_enabled": True, "capital_deployable": True}, market)
-    assert health["capital_idle_reason"] == health["no_trade_reason"] == "PAPER_ACCOUNT_BREAKER"
-    assert health["day_entry_enabled"] is False
-    assert health["capital_deployable"] is False
+    assert health["capital_idle_reason"] == "PAPER_FILLED"
+    assert health["no_trade_reason"] is None
+    assert health["day_entry_enabled"] is True
+    assert health["capital_deployable"] is True
 
 
 def test_day_health_keeps_operator_pause_and_does_not_repeat_a_cleared_reject(tmp_path, monkeypatch):
@@ -165,8 +167,8 @@ def test_day_health_keeps_operator_pause_and_does_not_repeat_a_cleared_reject(tm
         db.execute("CREATE TABLE portfolio_engine_ledger (id INTEGER, kill_switch_mode TEXT, kill_switch_reason TEXT)")
         db.execute("INSERT INTO portfolio_engine_ledger VALUES (1,'PAUSE_BUYS','operator')")
     paused = apply_day_health_authority({}, market)
-    assert paused["day_entry_enabled"] is False
-    assert paused["capital_idle_reason"] == "PAPER_OPERATOR_PAUSE"
+    assert paused["day_entry_enabled"] is True
+    assert paused["capital_idle_reason"] == "PAPER_ENTRIES_PERMITTED"
     with sqlite3.connect(market) as db:
         db.execute("UPDATE portfolio_engine_ledger SET kill_switch_mode='RESUME'")
     resumed = apply_day_health_authority({"capital_idle_reason": "PAPER_OPERATOR_PAUSE"}, market)
@@ -188,8 +190,8 @@ def test_dashboard_snapshot_names_the_legacy_book(tmp_path, monkeypatch):
         market,
     )
     assert snapshot["risk"]["cash_balance"] == 889.43698483
-    assert snapshot["risk"]["trading_paused"] is True
-    assert snapshot["operator"]["effective_entry_permitted"] is False
+    assert snapshot["risk"]["trading_paused"] is False
+    assert snapshot["operator"]["effective_entry_permitted"] is True
     assert snapshot["positions"]["source"] == "verified_paper"
     assert snapshot["performance"]["performance"]["realized_pnl"] == 0.0
     assert snapshot["legacy_portfolio_ledger"]["risk"]["total_equity"] == 961.92
