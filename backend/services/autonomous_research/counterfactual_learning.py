@@ -238,24 +238,31 @@ def backfill_authoritative_forecasts(conn: sqlite3.Connection) -> int:
         for opp, filled in conn.execute("SELECT opportunity, min(filled) FROM paper_trades WHERE side='BUY' GROUP BY opportunity"):
             fills[str(opp)] = float(filled) if filled is not None else None
     updated = 0
-    rows = conn.execute("SELECT opportunity, realized_net, predicted_net FROM paper_forecast_error_log").fetchall()
-    for opp, realized, current in rows:
+    rows = conn.execute("SELECT opportunity, realized_net, predicted_net, forecast_lineage FROM paper_forecast_error_log").fetchall()
+    for opp, realized, current, lineage in rows:
         if realized is None:
             continue
         chosen = _forecast_available_before_fill(known.get(str(opp), []), decisions.get(str(opp)), fills.get(str(opp)))
         if chosen is None:
-            if current is not None:
+            if current is None and lineage == "missing_forecast":
+                continue
+            conn.execute(
+                """
+                UPDATE paper_forecast_error_log
+                SET predicted_net=NULL, forecast_error=NULL, forecast_lineage='missing_forecast'
+                WHERE opportunity=?
+                """,
+                (str(opp),),
+            )
+            updated += 1
+            continue
+        if current is not None and abs(float(current) - chosen) <= 1e-12:
+            if lineage != "paired_decision_time":
                 conn.execute(
-                    """
-                    UPDATE paper_forecast_error_log
-                    SET predicted_net=NULL, forecast_error=NULL, forecast_lineage='missing_forecast'
-                    WHERE opportunity=?
-                    """,
+                    "UPDATE paper_forecast_error_log SET forecast_lineage='paired_decision_time' WHERE opportunity=?",
                     (str(opp),),
                 )
                 updated += 1
-            continue
-        if current is not None and abs(float(current) - chosen) <= 1e-12:
             continue
         conn.execute(
             """

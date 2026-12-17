@@ -271,6 +271,12 @@ def test_priority_json_backfills_a_missing_forecast(tmp_path) -> None:
     assert row["forecast_lineage"] == "paired_decision_time"
     assert counts["paired_forecasts"] == 1
     assert counts["missing_forecasts"] == 0
+    with paper._connect(runner.path) as db, db:
+        db.execute("UPDATE paper_forecast_error_log SET forecast_lineage=NULL WHERE opportunity='opp-1'")
+        stamped = backfill_authoritative_forecasts(db)
+        lineage = db.execute("SELECT forecast_lineage FROM paper_forecast_error_log WHERE opportunity='opp-1'").fetchone()[0]
+    assert stamped == 1
+    assert lineage == "paired_decision_time"
 
 
 def test_backfill_keeps_the_decision_bar_and_clears_a_future_forecast(tmp_path) -> None:
