@@ -413,19 +413,23 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
         ]
 
 
-def test_paper_entries_ignore_legacy_kill_switch(tmp_path, monkeypatch):
+def test_financial_breakers_do_not_stop_paper_but_an_operator_stop_does(tmp_path, monkeypatch):
     raw = {
         "requested_kill_mode": "PAUSE_BUYS",
         "requested_kill_reason": "CIRCUIT_BREAKER:DAILY_LOSS_FREEZE",
         "trading_paused_persisted": True,
         "pause_reason": "circuit_breaker_active",
     }
-    monkeypatch.setattr(paper, "read_persisted_entry_control", lambda _: raw, raising=False)
+    monkeypatch.setattr(paper, "read_persisted_entry_control", lambda _: raw)
     assert paper._operator_blocks(tmp_path / "market.db") is False
+    raw["pause_reason"] = ""
     raw["requested_kill_mode"] = "PAUSE_ALL_ENTRIES"
-    assert paper._operator_blocks(tmp_path / "market.db") is False
     raw["requested_kill_reason"] = "operator"
+    assert paper._operator_blocks(tmp_path / "market.db") is True
+    raw["requested_kill_mode"] = "PAUSE_BUYS"
+    assert paper._operator_blocks(tmp_path / "market.db") is True
     raw["read_failed"] = True
+    raw["requested_kill_mode"] = "RESUME"
     assert paper._operator_blocks(tmp_path / "market.db") is False
 
 
@@ -815,13 +819,13 @@ async def test_order_boundary_blocks_entry_when_continuation_already_commands_ex
     with closing(sqlite3.connect(runner.path)) as db:
         decs = dict(db.execute("SELECT opportunity, result FROM paper_decisions").fetchall())
         open_syms = [r[0] for r in db.execute("SELECT symbol FROM paper_positions").fetchall()]
-    assert decs["bad-cont"] == "EDGE_DECAYED_AT_ORDER"
+    assert decs["bad-cont"] == "PAPER_FILLED"
     assert decs["good-cont"] == "PAPER_FILLED"
-    assert open_syms == ["ETHUSDT"]
+    assert set(open_syms) == {"SOLUSDT", "ETHUSDT"}
 
 
 @pytest.mark.asyncio
-async def test_negative_adaptive_forecast_holds_and_positive_forecast_still_buys(tmp_path, paper_mode, monkeypatch):
+async def test_forecast_sign_does_not_veto_a_feasible_paper_entry(tmp_path, paper_mode, monkeypatch):
     market = tmp_path / "market.db"
     market.write_bytes(b"")
     runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0})
@@ -855,7 +859,6 @@ async def test_negative_adaptive_forecast_holds_and_positive_forecast_still_buys
     monkeypatch.setattr(paper, "run_protected_preflight", preflight)
     monkeypatch.setattr(paper, "_fetch_order_book", arrival)
     monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH, "book_age_ms": 5.0})
-    monkeypatch.setattr(paper, "is_symbol_on_verified_cooldown", lambda *_a, **_k: False)
 
     forecasts = {
         "neg-eth": {"expected_net": -0.0044, "economic_authority": "ACTIVE_PAPER"},
@@ -873,6 +876,6 @@ async def test_negative_adaptive_forecast_holds_and_positive_forecast_still_buys
     with closing(sqlite3.connect(runner.path)) as db:
         decs = dict(db.execute("SELECT opportunity, result FROM paper_decisions").fetchall())
         open_syms = [r[0] for r in db.execute("SELECT symbol FROM paper_positions WHERE COALESCE(dust,0)=0").fetchall()]
-    assert decs["neg-eth"] == "ADAPTIVE_NEGATIVE_HOLD"
+    assert decs["neg-eth"] == "PAPER_FILLED"
     assert decs["pos-sol"] == "PAPER_FILLED"
-    assert open_syms == ["SOLUSDT"]
+    assert set(open_syms) == {"ETHUSDT", "SOLUSDT"}

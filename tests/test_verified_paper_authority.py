@@ -167,8 +167,8 @@ def test_day_health_keeps_operator_pause_and_does_not_repeat_a_cleared_reject(tm
         db.execute("CREATE TABLE portfolio_engine_ledger (id INTEGER, kill_switch_mode TEXT, kill_switch_reason TEXT)")
         db.execute("INSERT INTO portfolio_engine_ledger VALUES (1,'PAUSE_BUYS','operator')")
     paused = apply_day_health_authority({}, market)
-    assert paused["day_entry_enabled"] is True
-    assert paused["capital_idle_reason"] == "PAPER_ENTRIES_PERMITTED"
+    assert paused["day_entry_enabled"] is False
+    assert paused["capital_idle_reason"] == "PAPER_OPERATOR_PAUSE"
     with sqlite3.connect(market) as db:
         db.execute("UPDATE portfolio_engine_ledger SET kill_switch_mode='RESUME'")
     resumed = apply_day_health_authority({"capital_idle_reason": "PAPER_OPERATOR_PAUSE"}, market)

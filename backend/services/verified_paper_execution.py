@@ -20,6 +20,7 @@ from types import SimpleNamespace
 from backend.config.protected_execution import PROTECTED_LIMIT_ALLOW_PARTIAL
 from backend.config.trading_economics import TAKER_FEE
 from backend.config.trading_mode import TradingMode, TradingModeError, resolve_trading_mode
+from backend.services.circuit_breaker_service import read_persisted_entry_control
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 from backend.services.day_v2.ranking import clamp_to_sleeve
 from backend.services.execution_adapter import PaperExecutionAdapter
@@ -37,14 +38,11 @@ from backend.services.scalp_v2.executable_edge import edge_at_order_boundary, ta
 from backend.services.scalp_v2.exit_evaluator import evaluate_scalp_v2_exit
 from backend.services.two_engine_capital import compute_snapshot, scalp_order_notional
 from backend.services.verified_alpha_signals import (
-    DAY_LEAD_LAG_CATASTROPHIC_PCT,
-    SCALP_VERIFIED_CATASTROPHIC_PCT,
     VERIFIED_MAX_CONCURRENT_PER_ENGINE,
     _parse_ts_epoch,
     evaluate_day_verified_signals,
     evaluate_paper_btc_signals,
     evaluate_scalp_verified_signals,
-    is_symbol_on_verified_cooldown,
     verified_alpha_only_enabled,
     verified_scalp_executable_edge,
 )
@@ -213,9 +211,31 @@ def _prior_venue_latency(market_path):
     return {side: median(samples) for side, samples in latencies.items() if samples}
 
 
-def _operator_blocks(_market_path):
-    """Paper entries are never stopped by the legacy kill switch."""
-    return False
+_AUTOMATIC_ENTRY_PAUSES = frozenset(
+    {
+        "CIRCUIT_BREAKER:DAILY_LOSS_FREEZE",
+        "CIRCUIT_BREAKER:EQUITY_CIRCUIT_BREAKER",
+        "CIRCUIT_BREAKER:ACCOUNT_FAILSAFE",
+    }
+)
+
+
+def _operator_blocks(market_path):
+    """An explicit operator stop suspends paper entries. Financial breakers do not."""
+    try:
+        controls = read_persisted_entry_control(str(market_path))
+    except (OSError, sqlite3.Error, TypeError, ValueError):
+        return False
+    if controls.get("read_failed"):
+        return False
+    reason = str(controls.get("requested_kill_reason") or "")
+    head = reason.partition(" ")[0]
+    mode = str(controls.get("requested_kill_mode") or "RESUME")
+    if mode == "RESUME":
+        return False
+    if mode == "PAUSE_BUYS" and (head in _AUTOMATIC_ENTRY_PAUSES or str(controls.get("pause_reason") or "") == "circuit_breaker_active"):
+        return False
+    return mode in {"PAUSE_BUYS", "PAUSE_ALL", "PAUSE_ALL_ENTRIES"}
 
 
 def _lookup_sealed_forecast(path: Path, strategy: str | None, symbol: str, decision: int) -> tuple[float | None, str | None, dict | None]:
@@ -794,7 +814,7 @@ def _continuation_rank_adjustment(market_path, sig, decision: float) -> float | 
 
 
 def _stored_adaptive_expected_net(path, engine: str, sig) -> float | None:
-    """Read the adaptive forecast sealed for this opportunity. Missing means no hold."""
+    """Read the adaptive forecast sealed for this opportunity."""
     bar_close = getattr(sig, "bar_close_ts", None)
     opp = getattr(sig, "opportunity_id", None)
     if bar_close is None or not opp:
@@ -819,7 +839,7 @@ def _stored_adaptive_expected_net(path, engine: str, sig) -> float | None:
 
 
 def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None):
-    """Score and order every paper candidate. Ranking does not drop one; a negative sealed expected_net holds at order time."""
+    """Score and order every paper candidate. The score is an input, not a buy or hold veto."""
     if not signals:
         return "ADAPTIVE_PAPER_PRIORITY", signals, {}
 
@@ -1350,30 +1370,16 @@ class VerifiedPaper:
             )
         return ordered
 
-    async def _candidate(self, engine, sig, resolve_ask, cfg, _blocked):
+    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked):
         with _connect(self.path) as db:
             if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
                 return
             positions = self._positions(db)
         active = [p for p in positions if p["engine_id"] == engine and not p["dust"]]
         now = time.time()
-        result = ""
-        if not result and engine == DAY:
-            from backend.services.portfolio_engine import MAX_TOTAL_OPEN_RISK_PCT
-
-            risk = sum(p["quantity"] * p["entry_price"] * (DAY_LEAD_LAG_CATASTROPHIC_PCT if p["engine_id"] == DAY else SCALP_VERIFIED_CATASTROPHIC_PCT) for p in positions if not p["dust"])
-            with _connect(self.path) as db:
-                _, eq = self._equity(db)
-            if risk >= eq * MAX_TOTAL_OPEN_RISK_PCT:
-                result = "PAPER_RISK_CAP"
+        result = "PAPER_OPERATOR_PAUSE" if blocked else ""
         if not result and (len(active) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE or any(p["symbol"] == sig.symbol for p in active)):
             result = "PAPER_ENGINE_CAPACITY_OR_SYMBOL_OPEN"
-        if not result and is_symbol_on_verified_cooldown(str(self.path), engine, sig.symbol, mode="paper"):
-            result = "PAPER_VERIFIED_COOLDOWN"
-        if not result and not self.structural:
-            forecast_net = _stored_adaptive_expected_net(self.path, engine, sig)
-            if forecast_net is not None and forecast_net < 0.0:
-                result = "ADAPTIVE_NEGATIVE_HOLD"
         fill = None
         if not result:
             ask, age = await self._market_input(resolve_ask, sig.symbol)
@@ -1388,54 +1394,22 @@ class VerifiedPaper:
                 else:
 
                     async def boundary(pre):
+                        if engine != SCALP:
+                            return True
                         stamp = time.time()
-                        if engine == SCALP:
-                            from backend.config.protected_execution import ORDERBOOK_MAX_AGE_SEC
-                            from backend.services.day_order_flow_tape import read_tape
+                        from backend.config.protected_execution import ORDERBOOK_MAX_AGE_SEC
+                        from backend.services.day_order_flow_tape import read_tape
 
-                            tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
-                            floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
-                            edge = edge_at_order_boundary(
-                                verified_scalp_executable_edge(),
-                                arm_price=ask,
-                                best_ask=max(pre.best_ask, floor or 0),
-                                spread_pct=pre.spread_pct,
-                                impact_pct=pre.price_impact_pct,
-                            )
-                            if edge is None or not edge["eligible"]:
-                                return False
-                        if not self.structural:
-                            from backend.services.adaptive_learning import learned_hold_or_exit
-                            from backend.services.paper_position_management import (
-                                MANAGED_LIFECYCLES,
-                                continuation_terminal,
-                                lifecycle_for,
-                            )
-
-                            if lifecycle_for(engine, sig.setup) in MANAGED_LIFECYCLES:
-                                entry_px = float(getattr(pre, "expected_avg_fill", 0.0) or getattr(pre, "best_ask", 0.0) or ask or 0.0)
-                                mark_px = float(getattr(pre, "best_bid", 0.0) or entry_px)
-                                if entry_px > 0 and mark_px > 0:
-                                    cost_rt = 2.0 * float(TAKER_FEE)
-                                    unrealized_now = mark_px / entry_px - 1.0 - cost_rt
-                                    term_now = await asyncio.to_thread(
-                                        continuation_terminal,
-                                        str(self.market),
-                                        engine_id=engine,
-                                        symbol=sig.symbol,
-                                        setup=sig.setup,
-                                        entry=entry_px,
-                                        mark=mark_px,
-                                        unrealized_net=unrealized_now,
-                                        mfe=0.0,
-                                        mae=max(0.0, 1.0 - mark_px / entry_px),
-                                        high_water=entry_px,
-                                        age_sec=0.0,
-                                        now=stamp,
-                                    )
-                                    if learned_hold_or_exit(expected_terminal_net=term_now, unrealized_net=unrealized_now) == "exit":
-                                        return False
-                        return True
+                        tape = await asyncio.to_thread(read_tape, sig.symbol, since_ts=stamp - ORDERBOOK_MAX_AGE_SEC)
+                        floor = tape_ask_floor(tape, now=stamp, window_sec=ORDERBOOK_MAX_AGE_SEC)
+                        edge = edge_at_order_boundary(
+                            verified_scalp_executable_edge(),
+                            arm_price=ask,
+                            best_ask=max(pre.best_ask, floor or 0),
+                            spread_pct=pre.spread_pct,
+                            impact_pct=pre.price_impact_pct,
+                        )
+                        return edge is not None
 
                     use_boundary = boundary if (engine == SCALP or not self.structural) else None
                     fill, result = await self._try_fill(sig.symbol, "BUY", qty, ask, filters, budget=budget, boundary=use_boundary)
@@ -1468,7 +1442,7 @@ class VerifiedPaper:
                     if model_digest is None:
                         sealed_at = pr_meta.get("sealed_at", sealed_at)
                         model_digest = pr_meta.get("model_digest", model_digest)
-                    if pr_meta and (fill or decision_outcome == "ADAPTIVE_NEGATIVE_HOLD"):
+                    if pr_meta:
                         for f_key in (
                             "expected_net",
                             "posterior_estimate",

@@ -259,7 +259,7 @@ def _latest_day_paper_result(market_path: str | Path) -> str:
 
 def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
     """Report current paper and operator blocks before historical decisions."""
-    from backend.services.verified_paper_execution import enabled
+    from backend.services.verified_paper_execution import _operator_blocks, enabled
 
     if not enabled():
         return payload
@@ -270,14 +270,19 @@ def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path)
     out["cash_balance"] = round(float(view["cash_balance"]), 4)
     out["authoritative_book"] = "verified_paper"
     out["failsafe_active"] = False
-    out["day_entry_enabled"] = True
-    out["no_trade_reason"] = None
+    operator_stop = _operator_blocks(market_path)
+    out["day_entry_enabled"] = not operator_stop
+    out["no_trade_reason"] = "PAPER_OPERATOR_PAUSE" if operator_stop else None
     if out.get("capital_idle_reason") in _LEGACY_IDLE:
         out["legacy_idle_reason"] = out["capital_idle_reason"]
-    latest = _latest_day_paper_result(market_path)
-    out["latest_paper_decision"] = latest or None
-    out["capital_idle_reason"] = latest if latest and latest not in {"PAPER_OPERATOR_PAUSE", "PAPER_ACCOUNT_BREAKER", "PAPER_ACCOUNT_FAILSAFE"} else "PAPER_ENTRIES_PERMITTED"
-    out["capital_deployable"] = True
+    if operator_stop:
+        out["capital_deployable"] = False
+        out["capital_idle_reason"] = "PAPER_OPERATOR_PAUSE"
+    else:
+        latest = _latest_day_paper_result(market_path)
+        out["latest_paper_decision"] = latest or None
+        out["capital_deployable"] = True
+        out["capital_idle_reason"] = latest if latest and latest not in {"PAPER_OPERATOR_PAUSE", "PAPER_ACCOUNT_BREAKER", "PAPER_ACCOUNT_FAILSAFE"} else "PAPER_ENTRIES_PERMITTED"
     return out
 
 

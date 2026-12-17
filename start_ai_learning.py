@@ -43,7 +43,7 @@ if __name__ == "__main__":
 
 
 _SCALP_INGEST_INTERVAL_SEC = 300  # ingest scalp outcomes every 5 minutes
-_DAY_SHADOW_RESOLVE_INTERVAL_SEC = 300  # resolve DAY shadow rejects on closed bars
+_HISTORICAL_OPPORTUNITY_RESOLVE_INTERVAL_SEC = 300  # resolve historical rejected opportunities on closed bars
 _CALIBRATION_TRACKING_INTERVAL_SEC = 900  # recompute Brier/ECE calibration every 15 minutes
 _MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC = 1800  # retrain expected-return/MFE/MAE/time regressors every 30 minutes
 
@@ -62,8 +62,8 @@ async def _scalp_ingest_loop() -> None:
         await asyncio.sleep(_SCALP_INGEST_INTERVAL_SEC)
 
 
-async def _day_shadow_resolve_loop() -> None:
-    """Periodic closed-bar resolution of DAY gate shadow rejects (no orders)."""
+async def _day_historical_opportunity_resolve_loop() -> None:
+    """Resolve historical DAY opportunities that were not executed. This loop places no orders."""
     while True:
         try:
             from backend.database_schema import DATABASE_PATH
@@ -72,18 +72,18 @@ async def _day_shadow_resolve_loop() -> None:
             result = await resolve_shadow_rejects_async(DATABASE_PATH, max_rows=40)
             if int(result.get("resolved") or 0) > 0:
                 logger.info(
-                    "DAY_SHADOW_RESOLVE resolved=%s scanned=%s expired=%s",
+                    "DAY_HISTORICAL_OPPORTUNITY_RESOLVE resolved=%s scanned=%s expired=%s",
                     result.get("resolved"),
                     result.get("scanned"),
                     result.get("expired"),
                 )
         except Exception as exc:
-            logger.debug("DAY_SHADOW_RESOLVE_SKIPPED %s", exc)
-        await asyncio.sleep(_DAY_SHADOW_RESOLVE_INTERVAL_SEC)
+            logger.debug("DAY_HISTORICAL_OPPORTUNITY_RESOLVE_SKIPPED %s", exc)
+        await asyncio.sleep(_HISTORICAL_OPPORTUNITY_RESOLVE_INTERVAL_SEC)
 
 
-async def _scalp_shadow_resolve_loop() -> None:
-    """Periodic closed-bar resolution of SCALP gate shadow rejects (no orders)."""
+async def _scalp_historical_opportunity_resolve_loop() -> None:
+    """Resolve historical SCALP opportunities that were not executed. This loop places no orders."""
     while True:
         try:
             from backend.services.binance_scalp.config import get_scalp_config
@@ -93,14 +93,14 @@ async def _scalp_shadow_resolve_loop() -> None:
             result = await resolve_shadow_rejects_async(db, max_rows=40)
             if int(result.get("resolved") or 0) > 0:
                 logger.info(
-                    "SCALP_SHADOW_RESOLVE resolved=%s scanned=%s expired=%s",
+                    "SCALP_HISTORICAL_OPPORTUNITY_RESOLVE resolved=%s scanned=%s expired=%s",
                     result.get("resolved"),
                     result.get("scanned"),
                     result.get("expired"),
                 )
         except Exception as exc:
-            logger.debug("SCALP_SHADOW_RESOLVE_SKIPPED %s", exc)
-        await asyncio.sleep(_DAY_SHADOW_RESOLVE_INTERVAL_SEC)
+            logger.debug("SCALP_HISTORICAL_OPPORTUNITY_RESOLVE_SKIPPED %s", exc)
+        await asyncio.sleep(_HISTORICAL_OPPORTUNITY_RESOLVE_INTERVAL_SEC)
 
 
 async def _calibration_tracking_loop() -> None:
@@ -240,8 +240,8 @@ async def main() -> None:
         await pipeline.start()
         logger.info("TRAINING LOOP STARTED")
         asyncio.ensure_future(_scalp_ingest_loop())
-        asyncio.ensure_future(_day_shadow_resolve_loop())
-        asyncio.ensure_future(_scalp_shadow_resolve_loop())
+        asyncio.ensure_future(_day_historical_opportunity_resolve_loop())
+        asyncio.ensure_future(_scalp_historical_opportunity_resolve_loop())
         asyncio.ensure_future(_calibration_tracking_loop())
         asyncio.ensure_future(_multi_target_ml_retrain_loop())
         asyncio.ensure_future(_market_role_outcome_sync_loop())
