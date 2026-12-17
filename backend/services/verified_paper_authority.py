@@ -138,6 +138,30 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     }
 
 
+def _verified_two_engine_capital(view: dict[str, Any]) -> dict[str, Any]:
+    """Sleeve targets from the verified book, not the legacy ledger."""
+    from backend.services.two_engine_capital import get_capital_shares
+
+    equity = float(view["total_equity"])
+    cash = float(view["cash_balance"])
+    try:
+        day_share, scalp_share = get_capital_shares()
+    except ValueError:
+        day_share, scalp_share = 0.5, 0.5
+    return {
+        "total_account_equity": equity,
+        "strategy_owned_equity": equity,
+        "protected_equity": 0.0,
+        "day_target": equity * day_share,
+        "scalp_target": equity * scalp_share,
+        "free_cash": cash,
+        "reservations_total": 0.0,
+        "day_remaining": equity * day_share,
+        "scalp_remaining": equity * scalp_share,
+        "book": "verified_paper",
+    }
+
+
 def _verified_paper_mode_labels() -> dict[str, Any]:
     """Paper execution labels for both engines.
 
@@ -212,6 +236,9 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["principal"] = view["principal"]
     payload["available_balance"] = view["cash_balance"]
     payload["authoritative_book"] = "verified_paper"
+    if "two_engine_capital" in payload:
+        payload["legacy_portfolio_ledger"]["two_engine_capital"] = payload.get("two_engine_capital")
+    payload["two_engine_capital"] = _verified_two_engine_capital(view)
     payload["high_water_mark"] = view["high_water_mark"]
     payload["drawdown_fraction"] = view["drawdown_fraction"]
     payload["entry_recovery"] = view["entry_recovery"]

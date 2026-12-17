@@ -927,6 +927,8 @@ async def _submit_claimed(engine: Any, intent: dict[str, Any], ask: float) -> di
         logger.info("TRAILING_BUY_SUBMIT_BLOCKED %s %s", symbol, reason)
         logger.info("TRAILING_BUY_SUBMIT_OUTCOME symbol=%s intent=%s outcome=%s", symbol, intent.get("intent_id"), outcome)
         return None
+    # Legacy ledger only. Verified paper fills go through VerifiedPaper._try_fill.
+    # Do not point this call at verified_paper_execution.db.
     result = await engine.execute_buy_fifo(
         symbol=symbol,
         quantity=float(intent.get("quantity") or 0.0),

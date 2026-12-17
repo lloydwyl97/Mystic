@@ -70,6 +70,26 @@ def test_status_uses_paper_equity_and_keeps_the_ledger(tmp_path, monkeypatch):
     assert payload["scalp_mode_display"] == "SCALP PAPER"
     assert payload["operator_mode_labels"] == {"day": "DAY PAPER", "scalp": "SCALP PAPER"}
     assert payload["account_execution_mode"] == "paper"
+    assert "two_engine_capital" not in payload or payload.get("two_engine_capital", {}).get("book") != "portfolio_engine_ledger"
+
+
+def test_status_capital_uses_the_paper_book(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    payload = apply_status_authority(
+        {
+            "cash_balance": 957.98,
+            "total_equity": 961.92,
+            "principal": 1046.64,
+            "two_engine_capital": {"total_account_equity": 961.92, "free_cash": 957.98, "book": "portfolio_engine_ledger"},
+        },
+        market,
+    )
+    assert payload["two_engine_capital"]["book"] == "verified_paper"
+    assert payload["two_engine_capital"]["total_account_equity"] == payload["total_equity"]
+    assert payload["two_engine_capital"]["free_cash"] == payload["cash_balance"]
+    assert payload["legacy_portfolio_ledger"]["two_engine_capital"]["total_account_equity"] == 961.92
+    assert payload["legacy_portfolio_ledger"]["two_engine_capital"]["book"] == "portfolio_engine_ledger"
 
 
 def test_day_health_uses_the_paper_book_not_the_legacy_reject(tmp_path, monkeypatch):

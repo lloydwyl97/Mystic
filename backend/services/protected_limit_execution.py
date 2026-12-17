@@ -510,6 +510,7 @@ async def run_protected_preflight(
     quantity: float,
     reference_price: float,
     live_capable: bool = False,
+    paper_book: bool = False,
     mandatory_exit: bool = False,
     allow_chunk: bool = False,
     max_impact_pct: float | None = None,
@@ -527,7 +528,12 @@ async def run_protected_preflight(
     _PREFLIGHT_CLOCK.set(time.time())
     ns = normalize_symbol(symbol)
     side_u = str(side or "").strip().upper()
-    exec_mode = "PROTECTED_LIMIT_LIVE" if live_capable else "PROTECTED_LIMIT_SIM"
+    if paper_book:
+        exec_mode = "PROTECTED_LIMIT_PAPER"
+    elif live_capable:
+        exec_mode = "PROTECTED_LIMIT_LIVE"
+    else:
+        exec_mode = "PROTECTED_LIMIT_SIM"
 
     if not USE_PROTECTED_LIMIT_EXECUTION:
         res = ProtectedPreflightResult(

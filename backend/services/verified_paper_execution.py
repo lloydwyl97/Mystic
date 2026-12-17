@@ -381,15 +381,14 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 net_return = net_usd / basis
                 closed_at = last_fill
                 price_basis = "executable_fill"
-                # A structure setup has its own managed lifecycle, not the verified
-                # 60-minute lead-lag contract. Its active setup posterior must learn
-                # the actual net of that completed policy, not a hypothetical mark.
+                # Cash P&L is the training target. A later horizon mark is kept
+                # beside it for research and is never substituted for the fill.
+                horizon_net = None
+                horizon_basis = None
                 structure_policy = str(drow[1]) == DAY and (setup_raw in STRUCTURE_SETUPS or setup_raw.startswith("AUTO_"))
-                if not structure_policy and not counts_for_fixed_horizon(db, opp):
+                if not structure_policy and market_path is not None and not counts_for_fixed_horizon(db, opp):
                     from backend.services.paper_position_management import horizon_mark_return, horizon_quote_return, verified_horizon_seconds
 
-                    if market_path is None:
-                        continue
                     horizon_args = {
                         "symbol": sym,
                         "entry_time": float(legs[0][5] or 0.0),
@@ -400,15 +399,13 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                         "before": float(before),
                     }
                     rebuilt = horizon_quote_return(str(market_path), **horizon_args)
-                    price_basis = "observed_bid_mark"
+                    basis_name = "observed_bid_mark"
                     if rebuilt is None:
-                        # Keep the existing approximate historical contract
-                        # explicitly attributed when no observed book exists.
                         rebuilt = horizon_mark_return(str(market_path), **horizon_args)
-                        price_basis = "approximate_1m_close"
-                    if rebuilt is None:
-                        continue
-                    net_return, closed_at = rebuilt
+                        basis_name = "approximate_1m_close"
+                    if rebuilt is not None:
+                        horizon_net = float(rebuilt[0])
+                        horizon_basis = basis_name
                 out.append(
                     {
                         "opportunity": opp,
@@ -419,6 +416,8 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                         "closed_at": closed_at,
                         "net_return": net_return,
                         "price_basis": price_basis,
+                        "horizon_counterfactual_net": horizon_net,
+                        "horizon_price_basis": horizon_basis,
                     }
                 )
     except (sqlite3.Error, TypeError, ValueError):
@@ -1111,8 +1110,13 @@ class VerifiedPaper:
 
     def _pause(self, db, now):
         account, equity = self._equity(db)
-        high = max(equity, account["high"])
-        db.execute("UPDATE paper_account SET high=? WHERE id=1", (high,))
+        stored_high = float(account["high"] or 0.0)
+        high = max(float(equity), stored_high)
+        # Never persist a lower watermark. A dropped high re-opens the 7% breaker.
+        db.execute(
+            "UPDATE paper_account SET high=? WHERE id=1 AND (high IS NULL OR ? > high)",
+            (high, high),
+        )
         daily = db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE timestamp>=?", (_iso(now)[:10],)).fetchone()[0]
         if daily <= -0.025 * equity or equity <= high * EQUITY_CIRCUIT_BREAKER_FRACTION or account_failsafe_tripped(equity, account["principal"]):
             return "PAPER_ACCOUNT_BREAKER"
@@ -1151,6 +1155,7 @@ class VerifiedPaper:
             quantity=qty,
             reference_price=reference,
             live_capable=True,
+            paper_book=True,
             mandatory_exit=not buy,
             allow_chunk=not buy,
             **({"fetch_book": self._shared_book} if self._shared_inputs is not None else {}),
@@ -1525,6 +1530,10 @@ class VerifiedPaper:
                         ):
                             if f_key in pr_meta and f_key not in entry_ctx_dict:
                                 entry_ctx_dict[f_key] = pr_meta[f_key]
+                    if model_digest and "model_digest" not in entry_ctx_dict:
+                        entry_ctx_dict["model_digest"] = model_digest
+                    if pred_id and "prediction_id" not in entry_ctx_dict:
+                        entry_ctx_dict["prediction_id"] = pred_id
             entry_ctx_json = json.dumps(entry_ctx_dict, separators=(",", ":"), default=str) if entry_ctx_dict else None
             db.execute(
                 "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",

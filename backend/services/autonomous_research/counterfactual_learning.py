@@ -87,6 +87,13 @@ CREATE INDEX IF NOT EXISTS idx_paper_ferr_lookup
 
 def ensure_counterfactual_tables(conn: sqlite3.Connection) -> None:
     conn.executescript(COUNTERFACTUAL_SCHEMA)
+    cols = {str(row[1]) for row in conn.execute("PRAGMA table_info(paper_forecast_error_log)")}
+    if "forecast_lineage" not in cols:
+        conn.execute("ALTER TABLE paper_forecast_error_log ADD COLUMN forecast_lineage TEXT")
+    if "horizon_counterfactual_net" not in cols:
+        conn.execute("ALTER TABLE paper_forecast_error_log ADD COLUMN horizon_counterfactual_net REAL")
+    if "model_digest" not in cols:
+        conn.execute("ALTER TABLE paper_forecast_error_log ADD COLUMN model_digest TEXT")
 
 
 def record_bar_hold_observation(
@@ -150,8 +157,8 @@ def record_confirmed_forecast_error(
         INSERT OR REPLACE INTO paper_forecast_error_log (
             opportunity, engine_id, symbol, setup, regime_label, exit_reason,
             predicted_net, realized_net, forecast_error, mfe_pct, mae_pct,
-            hold_seconds, closed_at, outcome_source
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_BROKER_CONFIRMED')
+            hold_seconds, closed_at, outcome_source, forecast_lineage
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_BROKER_CONFIRMED',?)
         """,
         (
             str(opportunity),
@@ -167,8 +174,69 @@ def record_confirmed_forecast_error(
             float(mae_pct) if (mae_pct is not None and math.isfinite(float(mae_pct))) else None,
             max(0.0, float(hold_seconds)),
             float(closed_at),
+            "paired_decision_time" if pred_val is not None else "missing_forecast",
         ),
     )
+
+
+def backfill_authoritative_forecasts(conn: sqlite3.Connection) -> int:
+    """Fill null predictions from the decision-time priority JSON. Never invent one."""
+    ensure_counterfactual_tables(conn)
+    tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "paper_entry_priority" not in tables or "paper_forecast_error_log" not in tables:
+        return 0
+    known: dict[str, float] = {}
+    for (raw,) in conn.execute("SELECT forecasts_json FROM paper_entry_priority"):
+        try:
+            blob = json.loads(raw or "{}")
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(blob, dict):
+            continue
+        for opp, meta in blob.items():
+            if not isinstance(meta, dict) or "expected_net" not in meta:
+                continue
+            try:
+                net = float(meta["expected_net"])
+            except (TypeError, ValueError):
+                continue
+            if math.isfinite(net):
+                known[str(opp)] = net
+    updated = 0
+    rows = conn.execute("SELECT opportunity, realized_net FROM paper_forecast_error_log WHERE predicted_net IS NULL").fetchall()
+    for opp, realized in rows:
+        if str(opp) not in known or realized is None:
+            continue
+        pred = known[str(opp)]
+        conn.execute(
+            """
+            UPDATE paper_forecast_error_log
+            SET predicted_net=?, forecast_error=?, forecast_lineage='paired_decision_time'
+            WHERE opportunity=? AND predicted_net IS NULL
+            """,
+            (pred, float(realized) - pred, str(opp)),
+        )
+        updated += 1
+    return updated
+
+
+def forecast_lineage_counts(conn: sqlite3.Connection) -> dict[str, int]:
+    """Separate paired forecasts from rows that closed without a decision-time prediction."""
+    ensure_counterfactual_tables(conn)
+    row = conn.execute(
+        """
+        SELECT
+            COUNT(*) AS rows,
+            SUM(predicted_net IS NOT NULL AND realized_net IS NOT NULL) AS paired,
+            SUM(predicted_net IS NULL AND realized_net IS NOT NULL) AS missing_forecast
+        FROM paper_forecast_error_log
+        """
+    ).fetchone()
+    return {
+        "forecast_rows": int(row[0] or 0),
+        "paired_forecasts": int(row[1] or 0),
+        "missing_forecasts": int(row[2] or 0),
+    }
 
 
 def _entry_ref_price(market_db_path: str, symbol: str, decision_ts: float) -> float | None:
@@ -208,6 +276,8 @@ def resolve_verified_paper_counterfactuals(
 
     try:
         ensure_counterfactual_tables(pconn)
+        with pconn:
+            backfill_authoritative_forecasts(pconn)
         tables = {str(r[0]) for r in pconn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
 
         # 1. Backfill any confirmed paper closes missing from `paper_forecast_error_log`

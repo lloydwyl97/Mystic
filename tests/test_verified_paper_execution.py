@@ -169,6 +169,111 @@ def test_continuation_is_recorded_without_being_added_to_the_posterior(tmp_path,
     assert audit["sol"]["continuation_rank_pull"] < 0
 
 
+def test_high_watermark_does_not_fall_when_equity_drops(tmp_path) -> None:
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=100, latency={})
+    with paper._connect(runner.path) as db, db:
+        db.execute("UPDATE paper_account SET cash=80, high=100")
+        runner._pause(db, time.time())
+        assert db.execute("SELECT high FROM paper_account WHERE id=1").fetchone()[0] == 100
+
+
+def test_continuation_exit_learns_cash_not_a_horizon_mark(tmp_path) -> None:
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=1000, latency={})
+    from backend.services.paper_position_management import LIFECYCLE_DAY_VERIFIED, ensure_position_tables
+
+    now = time.time()
+    with paper._connect(runner.path) as db, db:
+        ensure_position_tables(db)
+        db.execute(
+            "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
+            ("opp-ll", "DAY_V2", "ETHUSDT", "BTC_LEAD_LAG_CATCHUP", now - 120, now - 100, "PAPER_FILLED"),
+        )
+        db.execute(
+            """
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
+            VALUES ('DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','BUY',1,100,0.02,'t',?,?,? ,NULL,NULL)
+            """,
+            (now - 90, now - 80, "opp-ll"),
+        )
+        db.execute(
+            """
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
+            VALUES ('DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','SELL',1,99,0.02,'t',?,?,?,'DAY_V2_LEARNED_CONTINUATION',-1.04)
+            """,
+            (now - 40, now - 30, "opp-ll"),
+        )
+        db.execute(
+            "INSERT INTO paper_position_state(opportunity,engine_id,symbol,setup,lifecycle) VALUES (?,?,?,?,?)",
+            ("opp-ll", "DAY_V2", "ETHUSDT", "BTC_LEAD_LAG_CATCHUP", LIFECYCLE_DAY_VERIFIED),
+        )
+    rows = paper._closed_paper_roundtrips(runner.path, now, None)
+    assert len(rows) == 1
+    assert rows[0]["price_basis"] == "executable_fill"
+    assert rows[0]["horizon_counterfactual_net"] is None
+    assert abs(rows[0]["net_return"] - (-1.04 / (100 + 0.02))) < 1e-9
+
+
+def test_priority_json_backfills_a_missing_forecast(tmp_path) -> None:
+    from backend.services.autonomous_research.counterfactual_learning import (
+        backfill_authoritative_forecasts,
+        ensure_counterfactual_tables,
+        forecast_lineage_counts,
+        record_confirmed_forecast_error,
+    )
+
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=1000, latency={})
+    with paper._connect(runner.path) as db, db:
+        ensure_counterfactual_tables(db)
+        record_confirmed_forecast_error(
+            db,
+            opportunity="opp-1",
+            engine_id="DAY_V2",
+            symbol="ETHUSDT",
+            setup="VWAP_REVERSION",
+            regime_label="unknown",
+            exit_reason="DAY_V2_LEARNED_CONTINUATION",
+            predicted_net=None,
+            realized_net=-0.017,
+            mfe_pct=0.0,
+            mae_pct=0.019,
+            hold_seconds=180,
+            closed_at=time.time(),
+        )
+        db.execute(
+            "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
+            ("DAY_V2", 100, 100, "ADAPTIVE_PAPER_PRIORITY", "[]", "[]", '{"opp-1":{"expected_net":0.001418}}'),
+        )
+        filled = backfill_authoritative_forecasts(db)
+        row = db.execute("SELECT predicted_net, forecast_error, forecast_lineage FROM paper_forecast_error_log").fetchone()
+        counts = forecast_lineage_counts(db)
+    assert filled == 1
+    assert abs(row["predicted_net"] - 0.001418) < 1e-12
+    assert row["forecast_lineage"] == "paired_decision_time"
+    assert counts["paired_forecasts"] == 1
+    assert counts["missing_forecasts"] == 0
+
+
+@pytest.mark.asyncio
+async def test_paper_preflight_is_not_labeled_live() -> None:
+    from backend.services.protected_limit_execution import run_protected_preflight
+
+    result = await run_protected_preflight(
+        symbol="ETHUSDT",
+        side="BUY",
+        quantity=0,
+        reference_price=100.0,
+        live_capable=True,
+        paper_book=True,
+    )
+    assert result.execution_mode == "PROTECTED_LIMIT_PAPER"
+
+
 def test_equity_breaker_pauses_new_entries_only(tmp_path) -> None:
     market = tmp_path / "market.db"
     market.write_bytes(b"")

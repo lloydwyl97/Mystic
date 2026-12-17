@@ -334,7 +334,7 @@ def _minute_bar(path, opened: float, close: float) -> None:
     conn.close()
 
 
-def test_early_managed_exit_uses_the_later_horizon_mark(tmp_path) -> None:
+def test_continuation_exit_keeps_cash_and_records_the_horizon_separately(tmp_path) -> None:
     from backend.services.verified_paper_execution import _closed_paper_roundtrips
 
     paper = tmp_path / "paper.db"
@@ -345,7 +345,9 @@ def test_early_managed_exit_uses_the_later_horizon_mark(tmp_path) -> None:
     _minute_bar(market, horizon, 110.0)
     rows = _closed_paper_roundtrips(paper, horizon + 120.0, market)
     assert len(rows) == 1
-    assert rows[0]["net_return"] > 0
+    assert rows[0]["price_basis"] == "executable_fill"
+    assert rows[0]["net_return"] < 0
+    assert rows[0]["horizon_counterfactual_net"] > 0
 
 
 def test_horizon_exit_keeps_the_realized_round_trip(tmp_path) -> None:
@@ -468,10 +470,14 @@ def test_early_managed_horizon_prefers_observed_bid_to_candle(tmp_path) -> None:
     )
     rows = _closed_paper_roundtrips(paper, horizon + 120.0, market)
     assert len(rows) == 1
-    assert rows[0]["price_basis"] == "observed_bid_mark"
-    assert rows[0]["closed_at"] == horizon + 10
-    assert abs(rows[0]["net_return"] - (95.0 * (1 - TAKER_FEE) - 100.05) / 100.05) < 1e-10
-    assert not _closed_paper_roundtrips(paper, horizon + 9.0, market)
+    assert rows[0]["price_basis"] == "executable_fill"
+    assert rows[0]["closed_at"] == entry + 600.0
+    assert abs(rows[0]["net_return"] - (-10.0 / 100.05)) < 1e-10
+    assert rows[0]["horizon_price_basis"] == "observed_bid_mark"
+    assert abs(rows[0]["horizon_counterfactual_net"] - (95.0 * (1 - TAKER_FEE) - 100.05) / 100.05) < 1e-10
+    early = _closed_paper_roundtrips(paper, entry + 700.0, market)
+    assert len(early) == 1
+    assert early[0]["horizon_counterfactual_net"] is None
 
 
 def test_discovery_day_signals_rejects_pending_reclaim_and_falling_knife(tmp_path) -> None:

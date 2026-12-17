@@ -800,6 +800,8 @@ class EconomicScorecard:
     cluster_id: int = -1
     dev_passed: bool = False
     holdout_validated: bool = False
+    holdout_window_end: float | None = None
+    production_policy_holdout: dict[str, Any] | None = None
     rejection_reasons: list[str] = field(default_factory=list)
     next_signal_long: bool = False
 
@@ -844,6 +846,8 @@ class EconomicScorecard:
             "effective_trials": int(self.effective_trials),
             "cluster_id": int(self.cluster_id),
             "holdout_validated": self.holdout_validated,
+            "holdout_window_end": self.holdout_window_end,
+            "production_policy_holdout": self.production_policy_holdout,
             "rejection_reasons": list(self.rejection_reasons),
             "next_signal_long": bool(self.next_signal_long),
         }
@@ -1108,4 +1112,30 @@ def validate_on_sealed_holdout(
 
     card.rejection_reasons = reasons
     card.holdout_validated = len(reasons) == 0
+    end_i = int(sp.holdout_end) - 1
+    if 0 <= end_i < len(bars.ts_sec):
+        card.holdout_window_end = int(bars.ts_sec[end_i])
+    # Parallel measurement under the production clock and catastrophic stop.
+    # It is not a promotion input. The live learned-continuation exit is not this simulator.
+    minutes = 15.0
+    interval = str(getattr(bars, "interval", "") or "")
+    if interval.endswith("m"):
+        try:
+            minutes = float(interval[:-1])
+        except ValueError:
+            minutes = 15.0
+    clock_bars = max(2, round(300.0 / max(minutes, 1.0)))
+    stop = 0.025 if str(card.spec.engine_id) == "DAY_V2" else 0.030
+    policy_sim = simulate_long_only_slice(
+        bars,
+        el,
+        xl,
+        start_idx=sp.holdout_start,
+        end_idx=sp.holdout_end,
+        stop_loss_pct=stop,
+        take_profit_pct=None,
+        max_hold_bars=clock_bars,
+        cost=card.cost_1x,
+    )
+    card.production_policy_holdout = _summarize_slice(policy_sim, ppy)
     return card

@@ -827,8 +827,23 @@ class AutonomousResearchDesk:
 
                 # Parameter stability check (still on Development ONLY!) + One-shot Sealed Holdout Validation
                 holdout_winners: list[EconomicScorecard] = []
+                already_scored: set[str] = set()
                 for fin in finalists:
                     fin.param_stability_ratio = evaluate_parameter_stability(bars, fin.spec, cost_1x, float(fin.validation.get("sharpe", 0.0)))
+                    prior_key = f"{engine_id}|{symbol}|{fin.spec.strategy_id}"
+                    prior = mconn.execute("SELECT scorecard_json FROM autonomous_research_trials WHERE trial_key=?", (prior_key,)).fetchone()
+                    prior_card = {}
+                    if prior and prior[0]:
+                        try:
+                            prior_card = json.loads(prior[0])
+                        except json.JSONDecodeError:
+                            prior_card = {}
+                    end_i = int(fin.split.holdout_end) - 1
+                    window_end = int(bars.ts_sec[end_i]) if 0 <= end_i < len(bars.ts_sec) else None
+                    if prior_card.get("holdout") and prior_card.get("holdout_window_end") == window_end:
+                        already_scored.add(fin.spec.strategy_id)
+                        fin.rejection_reasons.append("sealed_holdout_not_reopened")
+                        continue
                     validate_on_sealed_holdout(
                         bars,
                         fin,
@@ -850,6 +865,8 @@ class AutonomousResearchDesk:
                 now_rec = time.time()
                 with mconn:
                     for c in dev_cards:
+                        if c.spec.strategy_id in already_scored:
+                            continue
                         tkey = f"{engine_id}|{symbol}|{c.spec.strategy_id}"
                         mconn.execute(
                             """
@@ -1244,7 +1261,12 @@ def get_autonomous_research_status(market_db_path: str, paper_db_path: str | Non
                 if "paper_hold_observations" in ptables:
                     out["counterfactual_learning"]["resolved_holds"] = int(pconn.execute("SELECT COUNT(*) FROM paper_hold_observations WHERE resolved_at IS NOT NULL").fetchone()[0])
                 if "paper_forecast_error_log" in ptables:
-                    out["counterfactual_learning"]["confirmed_forecast_errors"] = int(pconn.execute("SELECT COUNT(*) FROM paper_forecast_error_log").fetchone()[0])
+                    from backend.services.autonomous_research.counterfactual_learning import forecast_lineage_counts
+
+                    counts = forecast_lineage_counts(pconn)
+                    out["counterfactual_learning"]["confirmed_forecast_errors"] = counts["paired_forecasts"]
+                    out["counterfactual_learning"]["forecast_rows"] = counts["forecast_rows"]
+                    out["counterfactual_learning"]["missing_forecasts"] = counts["missing_forecasts"]
             finally:
                 pconn.close()
         except sqlite3.Error:
