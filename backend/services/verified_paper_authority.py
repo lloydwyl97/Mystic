@@ -138,28 +138,33 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     }
 
 
-def _verified_two_engine_capital(view: dict[str, Any]) -> dict[str, Any]:
-    """Sleeve targets from the verified book, not the legacy ledger."""
-    from backend.services.two_engine_capital import get_capital_shares
+def _verified_two_engine_capital(view: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
+    """Same snapshot the paper sizer uses: equity, open cost, and live reservations."""
+    from types import SimpleNamespace
 
-    equity = float(view["total_equity"])
-    cash = float(view["cash_balance"])
-    try:
-        day_share, scalp_share = get_capital_shares()
-    except ValueError:
-        day_share, scalp_share = 0.5, 0.5
-    return {
-        "total_account_equity": equity,
-        "strategy_owned_equity": equity,
-        "protected_equity": 0.0,
-        "day_target": equity * day_share,
-        "scalp_target": equity * scalp_share,
-        "free_cash": cash,
-        "reservations_total": 0.0,
-        "day_remaining": equity * day_share,
-        "scalp_remaining": equity * scalp_share,
-        "book": "verified_paper",
-    }
+    from backend.services.two_engine_capital import compute_snapshot
+    from backend.services.verified_paper_execution import VerifiedPaper, _connect, ledger_path
+
+    path = ledger_path(market_path)
+    with _connect(path, read_only=True) as db:
+        account, equity = VerifiedPaper._equity(db)
+        positions = {
+            (row["engine_id"], row["symbol"]): SimpleNamespace(
+                engine_id=row["engine_id"],
+                quantity=row["quantity"],
+                entry_price=row["entry_price"],
+                entry_fee=row["remaining_entry_fee"],
+                status="DUST_PENDING" if row["dust"] else "ACTIVE",
+            )
+            for row in VerifiedPaper._positions(db)
+            if not row["dust"]
+        }
+    snap = compute_snapshot(str(path), float(equity), float(account["cash"]), positions)
+    out = snap.as_dict()
+    out["book"] = "verified_paper"
+    out["day_committed"] = snap.day.committed_total
+    out["scalp_committed"] = snap.scalp.committed_total
+    return out
 
 
 def _verified_paper_mode_labels() -> dict[str, Any]:
@@ -238,7 +243,7 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["authoritative_book"] = "verified_paper"
     if "two_engine_capital" in payload:
         payload["legacy_portfolio_ledger"]["two_engine_capital"] = payload.get("two_engine_capital")
-    payload["two_engine_capital"] = _verified_two_engine_capital(view)
+    payload["two_engine_capital"] = _verified_two_engine_capital(view, market_path)
     payload["high_water_mark"] = view["high_water_mark"]
     payload["drawdown_fraction"] = view["drawdown_fraction"]
     payload["entry_recovery"] = view["entry_recovery"]

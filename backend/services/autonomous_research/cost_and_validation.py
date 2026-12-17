@@ -1115,8 +1115,8 @@ def validate_on_sealed_holdout(
     end_i = int(sp.holdout_end) - 1
     if 0 <= end_i < len(bars.ts_sec):
         card.holdout_window_end = int(bars.ts_sec[end_i])
-    # Parallel measurement under the production clock and catastrophic stop.
-    # It is not a promotion input. The live learned-continuation exit is not this simulator.
+    # Clock and catastrophic-stop measurements only. Not the learned-continuation
+    # exit, and not an input to promotion.
     minutes = 15.0
     interval = str(getattr(bars, "interval", "") or "")
     if interval.endswith("m"):
@@ -1124,18 +1124,27 @@ def validate_on_sealed_holdout(
             minutes = float(interval[:-1])
         except ValueError:
             minutes = 15.0
-    clock_bars = max(2, round(300.0 / max(minutes, 1.0)))
-    stop = 0.025 if str(card.spec.engine_id) == "DAY_V2" else 0.030
-    policy_sim = simulate_long_only_slice(
-        bars,
-        el,
-        xl,
-        start_idx=sp.holdout_start,
-        end_idx=sp.holdout_end,
-        stop_loss_pct=stop,
-        take_profit_pct=None,
-        max_hold_bars=clock_bars,
-        cost=card.cost_1x,
-    )
-    card.production_policy_holdout = _summarize_slice(policy_sim, ppy)
+    bar_min = max(minutes, 1.0)
+
+    def _clock_summary(clock_min: float, stop: float) -> dict[str, Any]:
+        sim = simulate_long_only_slice(
+            bars,
+            el,
+            xl,
+            start_idx=sp.holdout_start,
+            end_idx=sp.holdout_end,
+            stop_loss_pct=stop,
+            take_profit_pct=None,
+            max_hold_bars=max(2, round(clock_min / bar_min)),
+            cost=card.cost_1x,
+        )
+        return _summarize_slice(sim, ppy)
+
+    card.production_policy_holdout = {
+        "kind": "clock_and_catastrophic_stop",
+        "learned_continuation": False,
+        "day_lead_lag_60m": _clock_summary(60.0, 0.025),
+        "scalp_30m": _clock_summary(30.0, 0.030),
+        "structure_300m": _clock_summary(300.0, 0.025),
+    }
     return card

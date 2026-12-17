@@ -5,6 +5,8 @@ from __future__ import annotations
 import sqlite3
 from pathlib import Path
 
+import pytest
+
 from backend.services.spread_book_telemetry import book_payload
 from backend.services.verified_paper_authority import (
     apply_dashboard_authority,
@@ -90,6 +92,35 @@ def test_status_capital_uses_the_paper_book(tmp_path, monkeypatch):
     assert payload["two_engine_capital"]["free_cash"] == payload["cash_balance"]
     assert payload["legacy_portfolio_ledger"]["two_engine_capital"]["total_account_equity"] == 961.92
     assert payload["legacy_portfolio_ledger"]["two_engine_capital"]["book"] == "portfolio_engine_ledger"
+
+
+def test_open_position_and_reservation_reduce_sleeve_remaining(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    paper = market.with_name("verified_paper_execution.db")
+    with sqlite3.connect(paper) as db:
+        db.execute(
+            "INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,0,NULL)",
+            ("DAY_V2", "ETHUSDT", "VWAP_REVERSION", "opp-open", 1, 0.1, 2000, 0.04, 2000, 1900),
+        )
+        db.execute(
+            """
+            CREATE TABLE day_entry_reservations (
+                reservation_id TEXT, sleeve TEXT, notional_usd REAL, expires_at REAL, status TEXT
+            )
+            """
+        )
+        db.execute("INSERT INTO day_entry_reservations VALUES ('r1','DAY_V2',50,4102444800,'ACTIVE')")
+        db.commit()
+    payload = apply_status_authority(
+        {"cash_balance": 1, "total_equity": 1, "two_engine_capital": {"total_account_equity": 1, "free_cash": 1}},
+        market,
+    )
+    cap = payload["two_engine_capital"]
+    assert cap["day_committed"] == pytest.approx(250.0, abs=0.02)
+    assert cap["day_remaining"] == pytest.approx(cap["day_target"] - cap["day_committed"], abs=0.02)
+    assert cap["scalp_committed"] == 0
+    assert cap["day_remaining"] < cap["day_target"]
 
 
 def test_day_health_uses_the_paper_book_not_the_legacy_reject(tmp_path, monkeypatch):

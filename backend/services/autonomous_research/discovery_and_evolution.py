@@ -568,6 +568,33 @@ def evolve_generation(
 # ---------------------------------------------------------------------------
 
 
+def _retain_scored_holdout(mconn: sqlite3.Connection, trial_key: str, card: EconomicScorecard) -> None:
+    """Keep a prior sealed-holdout card when this cycle does not rescore it."""
+    if card.holdout is not None:
+        return
+    row = mconn.execute("SELECT scorecard_json FROM autonomous_research_trials WHERE trial_key=?", (trial_key,)).fetchone()
+    if row is None or not row[0]:
+        return
+    try:
+        prior = json.loads(row[0])
+    except json.JSONDecodeError:
+        return
+    if not isinstance(prior, dict) or not prior.get("holdout"):
+        return
+    card.holdout = prior.get("holdout")
+    card.holdout_stress_1_5x = prior.get("holdout_stress_1_5x")
+    card.holdout_stress_2_0x = prior.get("holdout_stress_2_0x")
+    card.holdout_baselines = prior.get("holdout_baselines") or {}
+    card.holdout_regimes = prior.get("holdout_regimes") or {}
+    card.production_policy_holdout = prior.get("production_policy_holdout")
+    card.holdout_window_end = prior.get("holdout_window_end")
+    card.psr = float(prior.get("psr") or 0.0)
+    card.dsr = float(prior.get("dsr") or 0.0)
+    card.drift_z = float(prior.get("drift_z") or 0.0)
+    card.effective_trials = int(prior.get("effective_trials") or 1)
+    card.holdout_validated = bool(prior.get("holdout_validated"))
+
+
 def _select_uncorrelated_inverse_vol(cards: list[EconomicScorecard], corr_cap: float = 0.70) -> list[tuple[EconomicScorecard, float]]:
     """Keep distinct uncorrelated holdout-validated strategies and assign inverse-volatility weights."""
     if not cards:
@@ -868,6 +895,7 @@ class AutonomousResearchDesk:
                         if c.spec.strategy_id in already_scored:
                             continue
                         tkey = f"{engine_id}|{symbol}|{c.spec.strategy_id}"
+                        _retain_scored_holdout(mconn, tkey, c)
                         mconn.execute(
                             """
                             INSERT OR REPLACE INTO autonomous_research_trials (

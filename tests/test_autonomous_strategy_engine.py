@@ -894,3 +894,40 @@ def test_promoted_autonomous_strategy_participates_in_buy_hold_sell_and_demotes_
         cur_status = mconn.execute("SELECT status FROM autonomous_validated_strategies WHERE setup_name=?", (spec.setup_name,)).fetchone()[0]
     assert demoted == 1
     assert cur_status == "DEMOTED_DECAY"
+
+
+def test_non_finalist_keeps_a_previously_scored_holdout(tmp_path) -> None:
+    from types import SimpleNamespace
+
+    from backend.services.autonomous_research.discovery_and_evolution import _retain_scored_holdout
+
+    db = tmp_path / "research.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE autonomous_research_trials (trial_key TEXT, scorecard_json TEXT)")
+    conn.execute(
+        "INSERT INTO autonomous_research_trials VALUES (?,?)",
+        (
+            "DAY_V2|BTCUSDT|dc0ce6",
+            '{"holdout":{"trades":16,"net_expectancy_bps":41.6},"holdout_validated":false,"dsr":0.5,"psr":0.91,"drift_z":1.5,"effective_trials":2119,"holdout_window_end":1790000000,"production_policy_holdout":{"kind":"clock_and_catastrophic_stop"}}',
+        ),
+    )
+    card = SimpleNamespace(
+        holdout=None,
+        holdout_stress_1_5x=None,
+        holdout_stress_2_0x=None,
+        holdout_baselines={},
+        holdout_regimes={},
+        production_policy_holdout=None,
+        holdout_window_end=None,
+        psr=0.0,
+        dsr=0.0,
+        drift_z=0.0,
+        effective_trials=1,
+        holdout_validated=True,
+    )
+    _retain_scored_holdout(conn, "DAY_V2|BTCUSDT|dc0ce6", card)
+    assert card.holdout["trades"] == 16
+    assert card.dsr == 0.5
+    assert card.holdout_validated is False
+    assert card.production_policy_holdout["kind"] == "clock_and_catastrophic_stop"
+    conn.close()

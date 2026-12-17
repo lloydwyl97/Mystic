@@ -179,14 +179,12 @@ def record_confirmed_forecast_error(
     )
 
 
-def backfill_authoritative_forecasts(conn: sqlite3.Connection) -> int:
-    """Fill null predictions from the decision-time priority JSON. Never invent one."""
-    ensure_counterfactual_tables(conn)
+def _decision_time_forecasts(conn: sqlite3.Connection) -> dict[str, list[tuple[int, float]]]:
+    found: dict[str, list[tuple[int, float]]] = {}
     tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
-    if "paper_entry_priority" not in tables or "paper_forecast_error_log" not in tables:
-        return 0
-    known: dict[str, float] = {}
-    for (raw,) in conn.execute("SELECT forecasts_json FROM paper_entry_priority"):
+    if "paper_entry_priority" not in tables:
+        return found
+    for decision_at, raw in conn.execute("SELECT decision_at, forecasts_json FROM paper_entry_priority"):
         try:
             blob = json.loads(raw or "{}")
         except json.JSONDecodeError:
@@ -198,23 +196,74 @@ def backfill_authoritative_forecasts(conn: sqlite3.Connection) -> int:
                 continue
             try:
                 net = float(meta["expected_net"])
+                stamp = int(decision_at)
             except (TypeError, ValueError):
                 continue
             if math.isfinite(net):
-                known[str(opp)] = net
+                found.setdefault(str(opp), []).append((stamp, net))
+    return found
+
+
+def _forecast_available_before_fill(
+    stamps: list[tuple[int, float]],
+    decision_at: float | None,
+    filled_at: float | None,
+) -> float | None:
+    """Use the expected_net from the decision bar only when that bar is not after the fill."""
+    if decision_at is not None:
+        exact = [net for stamp, net in stamps if stamp == int(decision_at)]
+        if exact and (filled_at is None or int(decision_at) <= float(filled_at) + 1.0):
+            return exact[-1]
+    if filled_at is None:
+        return None
+    eligible = [(stamp, net) for stamp, net in stamps if stamp <= float(filled_at) + 1.0]
+    if not eligible:
+        return None
+    return max(eligible)[1]
+
+
+def backfill_authoritative_forecasts(conn: sqlite3.Connection) -> int:
+    """Set predictions from the decision-time priority JSON. Clear any that were not yet known."""
+    ensure_counterfactual_tables(conn)
+    tables = {str(row[0]) for row in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "paper_forecast_error_log" not in tables:
+        return 0
+    known = _decision_time_forecasts(conn)
+    decisions: dict[str, float | None] = {}
+    fills: dict[str, float | None] = {}
+    if "paper_decisions" in tables:
+        for opp, decision_at in conn.execute("SELECT opportunity, decision_at FROM paper_decisions"):
+            decisions[str(opp)] = float(decision_at) if decision_at is not None else None
+    if "paper_trades" in tables:
+        for opp, filled in conn.execute("SELECT opportunity, min(filled) FROM paper_trades WHERE side='BUY' GROUP BY opportunity"):
+            fills[str(opp)] = float(filled) if filled is not None else None
     updated = 0
-    rows = conn.execute("SELECT opportunity, realized_net FROM paper_forecast_error_log WHERE predicted_net IS NULL").fetchall()
-    for opp, realized in rows:
-        if str(opp) not in known or realized is None:
+    rows = conn.execute("SELECT opportunity, realized_net, predicted_net FROM paper_forecast_error_log").fetchall()
+    for opp, realized, current in rows:
+        if realized is None:
             continue
-        pred = known[str(opp)]
+        chosen = _forecast_available_before_fill(known.get(str(opp), []), decisions.get(str(opp)), fills.get(str(opp)))
+        if chosen is None:
+            if current is not None:
+                conn.execute(
+                    """
+                    UPDATE paper_forecast_error_log
+                    SET predicted_net=NULL, forecast_error=NULL, forecast_lineage='missing_forecast'
+                    WHERE opportunity=?
+                    """,
+                    (str(opp),),
+                )
+                updated += 1
+            continue
+        if current is not None and abs(float(current) - chosen) <= 1e-12:
+            continue
         conn.execute(
             """
             UPDATE paper_forecast_error_log
             SET predicted_net=?, forecast_error=?, forecast_lineage='paired_decision_time'
-            WHERE opportunity=? AND predicted_net IS NULL
+            WHERE opportunity=?
             """,
-            (pred, float(realized) - pred, str(opp)),
+            (chosen, float(realized) - chosen, str(opp)),
         )
         updated += 1
     return updated

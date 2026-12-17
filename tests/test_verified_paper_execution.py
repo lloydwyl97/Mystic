@@ -246,8 +246,22 @@ def test_priority_json_backfills_a_missing_forecast(tmp_path) -> None:
             closed_at=time.time(),
         )
         db.execute(
+            "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
+            ("opp-1", "DAY_V2", "ETHUSDT", "VWAP_REVERSION", 100, 100, "PAPER_FILLED"),
+        )
+        db.execute(
+            """
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity)
+            VALUES ('DAY_V2','ETHUSDT','VWAP_REVERSION','BUY',1,100,0.02,'t',100,150,'opp-1')
+            """
+        )
+        db.execute(
             "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
             ("DAY_V2", 100, 100, "ADAPTIVE_PAPER_PRIORITY", "[]", "[]", '{"opp-1":{"expected_net":0.001418}}'),
+        )
+        db.execute(
+            "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
+            ("DAY_V2", 220, 220, "ADAPTIVE_PAPER_PRIORITY", "[]", "[]", '{"opp-1":{"expected_net":0.009}}'),
         )
         filled = backfill_authoritative_forecasts(db)
         row = db.execute("SELECT predicted_net, forecast_error, forecast_lineage FROM paper_forecast_error_log").fetchone()
@@ -257,6 +271,54 @@ def test_priority_json_backfills_a_missing_forecast(tmp_path) -> None:
     assert row["forecast_lineage"] == "paired_decision_time"
     assert counts["paired_forecasts"] == 1
     assert counts["missing_forecasts"] == 0
+
+
+def test_backfill_keeps_the_decision_bar_and_clears_a_future_forecast(tmp_path) -> None:
+    from backend.services.autonomous_research.counterfactual_learning import (
+        backfill_authoritative_forecasts,
+        ensure_counterfactual_tables,
+        record_confirmed_forecast_error,
+    )
+
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=1000, latency={})
+    with paper._connect(runner.path) as db, db:
+        ensure_counterfactual_tables(db)
+        record_confirmed_forecast_error(
+            db,
+            opportunity="future-only",
+            engine_id="DAY_V2",
+            symbol="BTCUSDT",
+            setup="VWAP_REVERSION",
+            regime_label="unknown",
+            exit_reason="DAY_V2_LEARNED_CONTINUATION",
+            predicted_net=0.02,
+            realized_net=-0.01,
+            mfe_pct=0.0,
+            mae_pct=0.01,
+            hold_seconds=60,
+            closed_at=time.time(),
+        )
+        db.execute(
+            "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
+            ("future-only", "DAY_V2", "BTCUSDT", "VWAP_REVERSION", 100, 100, "PAPER_FILLED"),
+        )
+        db.execute(
+            """
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity)
+            VALUES ('DAY_V2','BTCUSDT','VWAP_REVERSION','BUY',1,100,0.02,'t',100,150,'future-only')
+            """
+        )
+        db.execute(
+            "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
+            ("DAY_V2", 400, 400, "ADAPTIVE_PAPER_PRIORITY", "[]", "[]", '{"future-only":{"expected_net":0.02}}'),
+        )
+        changed = backfill_authoritative_forecasts(db)
+        row = db.execute("SELECT predicted_net, forecast_lineage FROM paper_forecast_error_log WHERE opportunity='future-only'").fetchone()
+    assert changed == 1
+    assert row["predicted_net"] is None
+    assert row["forecast_lineage"] == "missing_forecast"
 
 
 @pytest.mark.asyncio
