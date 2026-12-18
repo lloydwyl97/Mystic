@@ -411,7 +411,7 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
     assert {s.setup for s in btc.values()} == {signals.DAY_PAPER_BTC_SETUP, signals.SCALP_PAPER_BTC_SETUP}
     assert all(s.symbol == "BTCUSDT" and s.setup not in signals.ALL_VERIFIED_SETUPS for s in btc.values())
     assert signals.evaluate_paper_btc_signals(str(market), bar, now_ts=bar + 241) == {}
-    monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_: btc)
+    monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_a, **_k: btc)
     monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: [])
     monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: [])
     monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
@@ -449,6 +449,45 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
             (signals.DAY_PAPER_BTC_SETUP, "SELL"),
             (signals.SCALP_PAPER_BTC_SETUP, "SELL"),
         ]
+
+
+@pytest.mark.asyncio
+async def test_a_late_bar_is_evaluated_without_submitting_an_order(tmp_path, paper_mode, monkeypatch):
+    from backend.services.day_v2 import config
+
+    market = tmp_path / "market.db"
+    bar = int(time.time()) // 60 * 60 - 60
+    prices = {0: 100, 15: 99, 60: 104}
+    bars = [(bar - i * 60, 100, 105, 98, prices.get(i, 100), 1) for i in range(74, -1, -1)]
+    monkeypatch.setattr(signals, "_load_closed_1m_bars", lambda *_args, **_kwargs: bars)
+    btc = signals.evaluate_paper_btc_signals(str(market), bar, now_ts=bar + 61)
+    monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_a, **_k: btc)
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
+    monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
+    runner = paper.VerifiedPaper(market, cash=960, latency={})
+    with closing(sqlite3.connect(runner.path)) as db, db:
+        db.execute("UPDATE paper_account SET started=?", (bar,))
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 100.0, 0.01
+
+    async def try_fill(*_args, **_kwargs):
+        raise AssertionError("a bar outside the order window must not submit")
+
+    runner.filters.get_symbol_filters = get_filters
+    monkeypatch.setattr(runner, "_try_fill", try_fill)
+    await runner.entries(bar, ask, cfg, evaluated_at=float(bar) + 10_000)
+    assert paper.status(market)["positions"] == []
+    with closing(sqlite3.connect(runner.path)) as db:
+        results = {row[0] for row in db.execute("SELECT result FROM paper_decisions")}
+    assert results == {"EVALUATED_AFTER_ORDER_WINDOW"}
 
 
 def test_financial_breakers_do_not_stop_paper_but_an_operator_stop_does(tmp_path, monkeypatch):
@@ -516,7 +555,7 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
     async def candidate(engine, signal, *_):
         seen.append((engine, signal.bar_open_ts))
 
-    monkeypatch.setattr(paper.VerifiedPaper, "_candidate", lambda _self, *args: candidate(*args))
+    monkeypatch.setattr(paper.VerifiedPaper, "_candidate", lambda _self, *args, **_kwargs: candidate(*args))
     await runner.entries(bar - 120, None, None)
     await runner.entries(bar, None, None)
     await paper.VerifiedPaper(runner.market, cash=200, latency={}).entries(bar, None, None)

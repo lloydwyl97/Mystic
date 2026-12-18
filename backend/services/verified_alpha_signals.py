@@ -314,6 +314,35 @@ def latest_synchronized_closed_1m_bar_open(db_path: str, *, now_ts: float | None
     return min_open
 
 
+def synchronized_bar_ready(db_path: str, bar_open: int) -> bool | None:
+    """Whether this closed bar is present for every coin.
+
+    ``None`` means the database has no 1m candle store. ``False`` means the
+    store exists and this bar is not synchronized, so the caller must not
+    advance past it.
+    """
+    from pathlib import Path
+
+    if not Path(db_path).is_file():
+        return None
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return False
+    try:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='feature_ohlcv'").fetchone()
+    except sqlite3.Error:
+        return False
+    finally:
+        conn.close()
+    if exists is None:
+        return None
+    ready = latest_synchronized_closed_1m_bar_open(db_path, now_ts=float(bar_open) + 60.0)
+    if ready is None:
+        return False
+    return int(ready) >= int(bar_open)
+
+
 def next_verified_bar(last_done: int, latest: int, *, max_gap: int = 180) -> int:
     """Return the next closed bar to evaluate.
 

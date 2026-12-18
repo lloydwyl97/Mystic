@@ -11,6 +11,7 @@ from backend.services.autonomous_research.counterfactual_learning import (
     _entry_ref_price,
     _hypothetical_outcome,
     ensure_counterfactual_tables,
+    entry_quote_time,
     get_counterfactual_forecast_adjustment,
     rebuild_counterfactual_targets,
     reconcile_counterfactual_execution,
@@ -48,6 +49,32 @@ def _market(path: Path) -> None:
     )
     conn.commit()
     conn.close()
+
+
+def test_a_late_evaluation_does_not_use_the_earlier_ask(tmp_path: Path, monkeypatch) -> None:
+    market = tmp_path / "market.db"
+    paper = tmp_path / "paper.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+    with sqlite3.connect(paper) as db:
+        db.execute(
+            """
+            CREATE TABLE paper_decisions (
+                opportunity TEXT PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT,
+                decision_at REAL, observed_at REAL, result TEXT
+            )
+            """
+        )
+        db.execute("INSERT INTO paper_decisions VALUES ('late','DAY_V2','ETHUSDT','VWAP_REVERSION',1000,1200,'PAPER_VERIFIED_COOLDOWN')")
+    monkeypatch.setattr("backend.services.autonomous_research.counterfactual_learning.verified_horizon_seconds", lambda _engine: 60)
+    assert entry_quote_time(1000, 1200) == 1200
+    assert entry_quote_time(1000, 1020) == 1000
+    resolve_verified_paper_counterfactuals(str(paper), str(market), now_ts=3000, max_batch=2)
+    with sqlite3.connect(paper) as db:
+        basis = db.execute("SELECT price_basis FROM paper_counterfactual_outcomes WHERE opportunity='late'").fetchone()
+    assert basis is None or basis[0] != "size_executable_quote"
 
 
 def test_entry_reference_ignores_a_candle_that_closes_after_the_decision(tmp_path: Path) -> None:

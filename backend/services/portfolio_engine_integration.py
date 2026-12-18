@@ -2432,7 +2432,7 @@ class PortfolioEngineIntegration:
                     break
                 try:
                     consumed = await asyncio.wait_for(
-                        paper.entries(bar, self._resolve_day_executable_price, get_scalp_config()),
+                        paper.entries(bar, self._resolve_day_executable_price, get_scalp_config(), evaluated_at=time.time()),
                         timeout=30,
                     )
                 except asyncio.TimeoutError:

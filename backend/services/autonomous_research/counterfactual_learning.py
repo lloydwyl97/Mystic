@@ -119,6 +119,8 @@ def ensure_counterfactual_tables(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN execution_revision INTEGER")
         if "learning_provenance_json" not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN learning_provenance_json TEXT")
+        if table == "paper_hold_observations" and "evaluated_at" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN evaluated_at REAL")
 
 
 def record_bar_hold_observation(
@@ -129,6 +131,7 @@ def record_bar_hold_observation(
     bar_open_ts: int,
     ref_price: float,
     regime_label: str = "",
+    evaluated_at: float | None = None,
 ) -> bool:
     """Record a HOLD state when no signal fired, for forward counterfactual resolution.
 
@@ -150,10 +153,19 @@ def record_bar_hold_observation(
                     """
                     INSERT OR IGNORE INTO paper_hold_observations (
                         hold_id, engine_id, symbol, bar_open_ts, regime_label,
-                        ref_price, horizon_sec, outcome_source
-                    ) VALUES (?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
+                        ref_price, horizon_sec, evaluated_at, outcome_source
+                    ) VALUES (?,?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
                     """,
-                    (hold_id, str(engine_id), norm, int(bar_open_ts), str(regime_label or ""), float(ref_price), int(h_sec)),
+                    (
+                        hold_id,
+                        str(engine_id),
+                        norm,
+                        int(bar_open_ts),
+                        str(regime_label or ""),
+                        float(ref_price),
+                        int(h_sec),
+                        float(bar_open_ts) + 60.0 if evaluated_at is None else float(evaluated_at),
+                    ),
                 )
                 return cur.rowcount > 0
         finally:
@@ -488,6 +500,19 @@ def _hypothetical_outcome(
     return float(net), float(label_ts), "approximate_1m_close"
 
 
+def entry_quote_time(signal_ts: float, evaluated_at: float | None, *, fresh_sec: float = 30.0) -> float:
+    """Entry clock for a simulated round trip.
+
+    An on-time evaluation keeps the signal close. A late evaluation cannot use
+    an ask that was already gone before Mystic looked.
+    """
+    signal = float(signal_ts)
+    evaluated = signal if evaluated_at is None else float(evaluated_at)
+    if evaluated > signal + float(fresh_sec):
+        return evaluated
+    return signal
+
+
 def resolve_verified_paper_counterfactuals(
     paper_db_path: str,
     market_db_path: str,
@@ -570,10 +595,12 @@ def resolve_verified_paper_counterfactuals(
 
         # 2. Resolve matured non-filled opportunities in `paper_decisions`
         if "paper_decisions" in tables:
+            decision_cols = {str(row[1]) for row in pconn.execute("PRAGMA table_info(paper_decisions)")}
+            observed_sql = "d.observed_at" if "observed_at" in decision_cols else "NULL"
             pending_decs = pconn.execute(
-                """
-                SELECT opportunity, engine_id, symbol, setup, decision_at, result FROM (
-                    SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.result
+                f"""
+                SELECT opportunity, engine_id, symbol, setup, decision_at, observed_at, result FROM (
+                    SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, {observed_sql} AS observed_at, d.result
                     FROM paper_decisions d
                     LEFT JOIN paper_counterfactual_outcomes cf ON cf.opportunity = d.opportunity
                     WHERE d.result != 'PAPER_FILLED'
@@ -583,8 +610,8 @@ def resolve_verified_paper_counterfactuals(
                     LIMIT ?
                 )
                 UNION
-                SELECT opportunity, engine_id, symbol, setup, decision_at, result FROM (
-                    SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.result
+                SELECT opportunity, engine_id, symbol, setup, decision_at, observed_at, result FROM (
+                    SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, {observed_sql} AS observed_at, d.result
                     FROM paper_decisions d
                     LEFT JOIN paper_counterfactual_outcomes cf ON cf.opportunity = d.opportunity
                     WHERE d.result != 'PAPER_FILLED'
@@ -601,8 +628,13 @@ def resolve_verified_paper_counterfactuals(
             for drow in pending_decs:
                 eng = str(drow["engine_id"] or "DAY_V2")
                 h_sec = verified_horizon_seconds(eng)
-                dec_ts = float(drow["decision_at"] or 0.0)
-                if dec_ts <= 0 or (dec_ts + h_sec + 60.0) > moment:
+                signal_ts = float(drow["decision_at"] or 0.0)
+                try:
+                    evaluated = drow["observed_at"]
+                except (IndexError, KeyError):
+                    evaluated = None
+                dec_ts = entry_quote_time(signal_ts, None if evaluated is None else float(evaluated))
+                if signal_ts <= 0 or (dec_ts + h_sec + 60.0) > moment:
                     continue
                 sym = str(drow["symbol"] or "")
                 marked = _hypothetical_outcome(
@@ -622,7 +654,7 @@ def resolve_verified_paper_counterfactuals(
                         sym,
                         str(drow["setup"] or ""),
                         str(drow["result"] or ""),
-                        dec_ts,
+                        signal_ts,
                         int(h_sec),
                         float(label_ts),
                         float(cf_net),
@@ -649,16 +681,16 @@ def resolve_verified_paper_counterfactuals(
         # 3. Resolve matured `HOLD` bar observations
         pending_holds = pconn.execute(
             """
-            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec FROM (
-                SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec
+            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec, evaluated_at FROM (
+                SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec, evaluated_at
                 FROM paper_hold_observations
                 WHERE resolved_at IS NULL AND (bar_open_ts + 60 + horizon_sec) < ?
                 ORDER BY bar_open_ts ASC
                 LIMIT ?
             )
             UNION
-            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec FROM (
-                SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec
+            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec, evaluated_at FROM (
+                SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec, evaluated_at
                 FROM paper_hold_observations
                 WHERE resolved_at IS NULL AND (bar_open_ts + 60 + horizon_sec) < ?
                 ORDER BY bar_open_ts DESC
@@ -669,7 +701,14 @@ def resolve_verified_paper_counterfactuals(
         ).fetchall()
         hold_updates: list[tuple[float, float, str, str]] = []
         for hrow in pending_holds:
-            entry_ts = float(hrow["bar_open_ts"]) + 60.0
+            signal_ts = float(hrow["bar_open_ts"]) + 60.0
+            try:
+                evaluated = hrow["evaluated_at"]
+            except (IndexError, KeyError):
+                evaluated = None
+            entry_ts = entry_quote_time(signal_ts, None if evaluated is None else float(evaluated))
+            if entry_ts + int(hrow["horizon_sec"]) + 60.0 > moment:
+                continue
             marked = _hypothetical_outcome(
                 market_db_path,
                 symbol=str(hrow["symbol"]),

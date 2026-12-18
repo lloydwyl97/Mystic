@@ -1262,18 +1262,18 @@ class VerifiedPaper:
                 logger.debug("EXECUTABLE_QUOTE_RECORD_FAILED symbol=%s", symbol, exc_info=True)
         return stored
 
-    async def entries(self, bar, resolve_ask, cfg):
+    async def entries(self, bar, resolve_ask, cfg, *, evaluated_at: float | None = None):
         async with self.lock:
             if not enabled() or not self._bar_due(bar):
                 return True
-            from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
+            from backend.services.verified_alpha_signals import synchronized_bar_ready
 
-            ready = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(self.market), now_ts=float(bar) + 60.0)
-            if ready is not None and int(ready) < int(bar):
+            ready = await asyncio.to_thread(synchronized_bar_ready, str(self.market), int(bar))
+            if ready is False:
                 return False
             comparison = await self._comparison_runner()
             if comparison is None:
-                await self._entries(bar, resolve_ask, cfg)
+                await self._entries(bar, resolve_ask, cfg, evaluated_at=evaluated_at)
                 return True
             blocked, candidates = await self._entry_inputs(bar)
             await comparison.entries(bar, resolve_ask, cfg, blocked, candidates)
@@ -1283,12 +1283,13 @@ class VerifiedPaper:
         from backend.services.day_v2.config import DAY_V2_ENABLED
 
         blocked = await asyncio.to_thread(_operator_blocks, self.market)
-        btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar)
+        as_of = float(bar) + 60.0
+        btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar, now_ts=as_of)
         candidates = {}
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
-            signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=float(bar) + 60.0)
+            signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=as_of)
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
             if engine in btc:
                 signals.append(btc[engine])
@@ -1332,7 +1333,7 @@ class VerifiedPaper:
             decided = {r[0] for r in db.execute(f"SELECT opportunity FROM paper_decisions WHERE opportunity IN ({placeholders})", opp_ids)}
         return [s for s in signals if not hasattr(s, "opportunity_id") or s.opportunity_id not in decided]
 
-    async def _entries(self, bar, resolve_ask, cfg, *, inputs=None):
+    async def _entries(self, bar, resolve_ask, cfg, *, inputs=None, evaluated_at: float | None = None):
         if not enabled() or not self._bar_due(bar):
             return
         if not self.structural:
@@ -1343,7 +1344,14 @@ class VerifiedPaper:
             if len(signals) >= 1 and not self.structural:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
-                await self._candidate(engine, sig, resolve_ask, cfg, blocked)
+                await self._candidate(
+                    engine,
+                    sig,
+                    resolve_ask,
+                    cfg,
+                    blocked,
+                    allow_orders=evaluated_at is None or float(evaluated_at) <= float(bar) + 60.0 + 180.0,
+                )
             cadence = 300 if engine == SCALP else 900
             if not self.structural and int(bar) % cadence == 0 and self.market.is_file() and self.market.stat().st_size > 0:
                 emitted_syms = {str(getattr(s, "symbol", "")) for s in structural}
@@ -1363,6 +1371,7 @@ class VerifiedPaper:
                                 symbol=hsym,
                                 bar_open_ts=int(bar),
                                 ref_price=float(hbars[-1][4]),
+                                evaluated_at=time.time(),
                             )
         with _connect(self.path) as db, db:
             db.execute("UPDATE paper_account SET last_bar=? WHERE id=1", (bar,))
@@ -1393,7 +1402,7 @@ class VerifiedPaper:
             )
         return ordered
 
-    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked):
+    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked, *, allow_orders: bool = True):
         with _connect(self.path) as db:
             if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
                 return
@@ -1404,6 +1413,8 @@ class VerifiedPaper:
         if not result and (len(active) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE or any(p["symbol"] == sig.symbol for p in active)):
             result = "PAPER_ENGINE_CAPACITY_OR_SYMBOL_OPEN"
         fill = None
+        if not result and not allow_orders:
+            result = "EVALUATED_AFTER_ORDER_WINDOW"
         if not result:
             ask, age = await self._market_input(resolve_ask, sig.symbol)
             filters = await self._market_input(self.filters.get_symbol_filters, sig.symbol)

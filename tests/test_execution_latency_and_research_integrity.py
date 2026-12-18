@@ -166,6 +166,57 @@ def test_concurrent_1m_boundary_batch_and_immediate_verified_alpha_trigger(
     assert calls == {"day": 2, "scalp": 2}
 
 
+def test_timeout_missing_data_restart_and_outage_do_not_replay_orders(monkeypatch: pytest.MonkeyPatch) -> None:
+    integ = PortfolioEngineIntegration()
+    integ.engine = type("_StubEng", (), {"db_path": "unused"})()  # type: ignore[assignment]
+    calls: list[int] = []
+
+    class _Paper:
+        def __init__(self, result: bool | BaseException) -> None:
+            self.result = result
+
+        async def entries(self, bar: int, *_args: object, **_kwargs: object) -> bool:
+            calls.append(int(bar))
+            if isinstance(self.result, BaseException):
+                raise self.result
+            return self.result
+
+    original_wait = asyncio.wait_for
+
+    async def _timeout(coro: object, timeout: float = 0) -> bool:
+        close = getattr(coro, "close", None)
+        if close is not None:
+            close()
+        raise asyncio.TimeoutError
+
+    monkeypatch.setattr(asyncio, "wait_for", _timeout)
+    monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(True))
+    integ._last_verified_alpha_bar_open = 940
+    assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=1_000)) is False
+    assert integ._last_verified_alpha_bar_open == 940
+    assert calls == []
+
+    monkeypatch.setattr(asyncio, "wait_for", original_wait)
+    monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(False))
+    assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=1_060)) is False
+    assert integ._last_verified_alpha_bar_open == 940
+    assert calls == [1_000]
+
+    monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(True))
+    integ._last_verified_alpha_bar_open = 0
+    assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is True
+    assert calls == [1_000, 5_000]
+    assert integ._last_verified_alpha_bar_open == 5_000
+    assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is False
+    assert calls == [1_000, 5_000]
+
+    integ._last_verified_alpha_bar_open = 1_000
+    assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is True
+    assert calls[2] == 5_000 - 180
+    assert 1_060 not in calls
+    assert integ._last_verified_alpha_bar_open == 5_000
+
+
 def test_public_book_warmup_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr("backend.utils.binance_weight_limiter.try_consume_sync", lambda *_a, **_kw: True)
     monkeypatch.setattr("backend.utils.binance_weight_limiter.observe_headers_sync", lambda *_a, **_kw: None)
