@@ -219,6 +219,37 @@ def test_rebuild_keeps_the_original_target(tmp_path: Path) -> None:
     assert row[4] == "approximate_1m_close"
 
 
+def test_rebuild_prices_a_late_hold_at_the_evaluation_clock(tmp_path: Path) -> None:
+    market = tmp_path / "market.db"
+    paper = tmp_path / "paper.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+        _quote(db, 1200, 140.0, 150.0, 5.0, 5.0, json.dumps({"bids": [[140.0, 5.0]], "asks": [[150.0, 5.0]]}))
+        _quote(db, 1260, 148.0, 149.0, 5.0, 5.0, json.dumps({"bids": [[148.0, 5.0]], "asks": [[149.0, 5.0]]}))
+    early = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=1400)
+    late = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1200, horizon_sec=60, before=1400)
+    assert early is not None and late is not None and early[0] != late[0]
+    conn = sqlite3.connect(paper)
+    ensure_counterfactual_tables(conn)
+    conn.execute(
+        """
+        INSERT INTO paper_hold_observations (
+            hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec, evaluated_at,
+            resolved_at, counterfactual_net_return, price_basis, outcome_source
+        ) VALUES ('late','SCALP_V2','ETHUSDT',940,100,60,1200,1300,0.5,'preserved_unrebuilt','COUNTERFACTUAL_SIMULATED')
+        """
+    )
+    conn.commit()
+    rebuild_counterfactual_targets(conn, str(market), limit=10)
+    conn.commit()
+    row = conn.execute("SELECT counterfactual_net_return, price_basis FROM paper_hold_observations").fetchone()
+    conn.close()
+    assert row[0] == late[0]
+    assert row[1] == late[2]
+
+
 def test_a_later_label_cannot_enter_an_earlier_decision(tmp_path: Path) -> None:
     paper = tmp_path / "paper.db"
     conn = sqlite3.connect(paper)

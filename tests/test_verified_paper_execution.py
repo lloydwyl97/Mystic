@@ -490,6 +490,23 @@ async def test_a_late_bar_is_evaluated_without_submitting_an_order(tmp_path, pap
     assert results == {"EVALUATED_AFTER_ORDER_WINDOW"}
 
 
+@pytest.mark.asyncio
+async def test_comparison_forwards_the_evaluation_clock(tmp_path, monkeypatch):
+    seen = []
+
+    async def _record(_self, _bar, _resolve_ask, _cfg, *, inputs=None, evaluated_at=None):
+        del inputs
+        seen.append(evaluated_at)
+
+    monkeypatch.setattr(paper.VerifiedPaper, "_entries", _record)
+    runner = paper.VerifiedPaper(tmp_path / "market.db", cash=100, latency={})
+    from backend.services.paper_policy_comparison import PaperPolicyComparison
+
+    comparison = PaperPolicyComparison(runner)
+    await comparison.entries(1_000, None, None, False, {}, evaluated_at=2_000.0)
+    assert seen == [2_000.0, 2_000.0]
+
+
 def test_financial_breakers_do_not_stop_paper_but_an_operator_stop_does(tmp_path, monkeypatch):
     raw = {
         "requested_kill_mode": "PAUSE_BUYS",

@@ -119,6 +119,21 @@ def _connect(path, *, read_only=False):
     return closing(conn)
 
 
+def _write_retry(path, fn):
+    """Retry one paper-ledger transaction when another writer holds the file."""
+    delay = 0.05
+    for attempt in range(5):
+        try:
+            with _connect(path) as db, db:
+                return fn(db)
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower() or attempt == 4:
+                raise
+            time.sleep(delay)
+            delay *= 2
+    return None
+
+
 def _iso(ts):
     return datetime.fromtimestamp(ts, timezone.utc).isoformat()
 
@@ -1276,7 +1291,7 @@ class VerifiedPaper:
                 await self._entries(bar, resolve_ask, cfg, evaluated_at=evaluated_at)
                 return True
             blocked, candidates = await self._entry_inputs(bar)
-            await comparison.entries(bar, resolve_ask, cfg, blocked, candidates)
+            await comparison.entries(bar, resolve_ask, cfg, blocked, candidates, evaluated_at=evaluated_at)
             return True
 
     async def _entry_inputs(self, bar):
@@ -1592,6 +1607,7 @@ class VerifiedPaper:
         now = time.time()
         due = {p["engine_id"] for p in positions if now - self.last_exit_check.get(p["engine_id"], 0) >= intervals[p["engine_id"]]}
         cache = {}
+        locked_engines: set[str] = set()
         for p in positions:
             if p["engine_id"] not in due:
                 continue
@@ -1629,14 +1645,27 @@ class VerifiedPaper:
                 logger.debug("EXECUTABLE_MARK_RECORD_FAILED", exc_info=True)
             mark = book.bids[0][0]
             low = min(mark, p["low"])
-            with _connect(self.path) as db, db:
-                db.execute("UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?", (mark, low, p["opportunity"]))
-            if not p["dust"]:
-                # Date the decision at its own observed book, not the
-                # beginning of a potentially long multi-position cycle.
-                await self._exit(p, mark, low, observed_at)
+            try:
+                _write_retry(
+                    self.path,
+                    lambda db, mark=mark, low=low, opportunity=p["opportunity"]: db.execute(
+                        "UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?",
+                        (mark, low, opportunity),
+                    ),
+                )
+                if not p["dust"]:
+                    # Date the decision at its own observed book, not the
+                    # beginning of a potentially long multi-position cycle.
+                    await self._exit(p, mark, low, observed_at)
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                logger.warning("PAPER_EXIT_DB_LOCKED symbol=%s opportunity=%s", symbol, p["opportunity"])
+                locked_engines.add(p["engine_id"])
+                continue
         for engine in due:
-            self.last_exit_check[engine] = now
+            if engine not in locked_engines:
+                self.last_exit_check[engine] = now
         if due or now - getattr(self, "last_heartbeat", 0) >= min(intervals.values()):
             with _connect(self.path) as db, db:
                 self._pause(db, now)

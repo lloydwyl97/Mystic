@@ -623,6 +623,7 @@ def resolve_verified_paper_counterfactuals(
                 """,
                 (moment - 1860.0, max(1, int(max_batch) // 2), moment - 1860.0, max(1, int(max_batch) // 2)),
             ).fetchall()
+            _release_read(pconn)
 
             to_insert: list[tuple[Any, ...]] = []
             for drow in pending_decs:
@@ -699,6 +700,7 @@ def resolve_verified_paper_counterfactuals(
             """,
             (moment, max(1, int(max_batch) // 2), moment, max(1, int(max_batch) // 2)),
         ).fetchall()
+        _release_read(pconn)
         hold_updates: list[tuple[float, float, str, str]] = []
         for hrow in pending_holds:
             signal_ts = float(hrow["bar_open_ts"]) + 60.0
@@ -747,10 +749,44 @@ def resolve_verified_paper_counterfactuals(
     }
 
 
+def _release_read(conn: sqlite3.Connection) -> None:
+    """End a deferred read so a slow market lookup does not block paper writes."""
+    conn.commit()
+
+
+def _evaluated_entry_ts(row: sqlite3.Row) -> float:
+    signal = float(row["decision_at"])
+    try:
+        evaluated = row["evaluated_at"]
+    except (IndexError, KeyError):
+        evaluated = None
+    return entry_quote_time(signal, None if evaluated is None else float(evaluated))
+
+
+def _observation_select(conn: sqlite3.Connection, table: str) -> str:
+    if table == "paper_hold_observations":
+        return """
+            SELECT hold_id, engine_id, symbol, bar_open_ts + 60.0 AS decision_at, evaluated_at,
+                   horizon_sec, resolved_at, label_at, counterfactual_net_return, price_basis
+            FROM paper_hold_observations
+        """
+    observed = "NULL"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_decisions'").fetchone():
+        columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(paper_decisions)")}
+        if "observed_at" in columns:
+            observed = "(SELECT observed_at FROM paper_decisions d WHERE d.opportunity = paper_counterfactual_outcomes.opportunity)"
+    return f"""
+        SELECT opportunity, engine_id, symbol, decision_at, {observed} AS evaluated_at,
+               horizon_sec, resolved_at, label_at, counterfactual_net_return, price_basis
+        FROM paper_counterfactual_outcomes
+    """
+
+
 def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str, *, limit: int = 200) -> int:
     """Copy the stored target aside, then recompute it from a causal entry.
 
     Rows already preserved are left unchanged. Paper cash and fills are not touched.
+    A late evaluation is repriced at the evaluation clock, not the earlier signal close.
     """
     ensure_counterfactual_tables(conn)
     conn.row_factory = sqlite3.Row
@@ -759,10 +795,8 @@ def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str
         (
             "paper_counterfactual_outcomes",
             "opportunity",
-            """
-            SELECT opportunity, engine_id, symbol, decision_at, horizon_sec, resolved_at,
-                   counterfactual_net_return, price_basis
-            FROM paper_counterfactual_outcomes
+            f"""
+            {_observation_select(conn, "paper_counterfactual_outcomes")}
             WHERE original_net_return IS NULL
             ORDER BY decision_at ASC
             LIMIT ?
@@ -771,25 +805,25 @@ def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str
         (
             "paper_hold_observations",
             "hold_id",
-            """
-            SELECT hold_id, engine_id, symbol, bar_open_ts + 60.0 AS decision_at, horizon_sec, resolved_at,
-                   counterfactual_net_return, price_basis
-            FROM paper_hold_observations
+            f"""
+            {_observation_select(conn, "paper_hold_observations")}
             WHERE resolved_at IS NOT NULL AND original_net_return IS NULL
-            ORDER BY bar_open_ts ASC
+            ORDER BY decision_at ASC
             LIMIT ?
             """,
         ),
     )
     for table, key_name, query in specs:
         rows = conn.execute(query, (int(limit),)).fetchall()
+        _release_read(conn)
         for row in rows:
+            decision_ts = _evaluated_entry_ts(row)
             marked = _hypothetical_outcome(
                 market_db_path,
                 symbol=str(row["symbol"]),
-                decision_ts=float(row["decision_at"]),
+                decision_ts=decision_ts,
                 horizon_sec=int(row["horizon_sec"]),
-                before=float(row["decision_at"]) + int(row["horizon_sec"]) + 120.0,
+                before=decision_ts + int(row["horizon_sec"]) + 120.0,
             )
             if marked is None:
                 conn.execute(
@@ -801,6 +835,7 @@ def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str
                     """,
                     (row["counterfactual_net_return"], row["price_basis"], row[key_name]),
                 )
+                _release_read(conn)
                 continue
             net, label, basis = marked
             conn.execute(
@@ -812,6 +847,7 @@ def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str
                 """,
                 (row["counterfactual_net_return"], row["price_basis"], float(label), float(net), basis, row[key_name]),
             )
+            _release_read(conn)
             updated += 1
     return updated
 
@@ -837,10 +873,8 @@ def reconcile_counterfactual_execution(
         (
             "paper_counterfactual_outcomes",
             "opportunity",
-            """
-            SELECT opportunity, symbol, decision_at, horizon_sec, resolved_at, label_at,
-                   counterfactual_net_return, price_basis
-            FROM paper_counterfactual_outcomes
+            f"""
+            {_observation_select(conn, "paper_counterfactual_outcomes")}
             WHERE COALESCE(execution_revision, 0) < ?
             ORDER BY decision_at ASC
             LIMIT ?
@@ -849,25 +883,25 @@ def reconcile_counterfactual_execution(
         (
             "paper_hold_observations",
             "hold_id",
-            """
-            SELECT hold_id, symbol, bar_open_ts + 60.0 AS decision_at, horizon_sec, resolved_at, label_at,
-                   counterfactual_net_return, price_basis
-            FROM paper_hold_observations
+            f"""
+            {_observation_select(conn, "paper_hold_observations")}
             WHERE resolved_at IS NOT NULL AND COALESCE(execution_revision, 0) < ?
-            ORDER BY bar_open_ts ASC
+            ORDER BY decision_at ASC
             LIMIT ?
             """,
         ),
     )
     for table, key_name, query in specs:
         rows = conn.execute(query, (EXECUTION_REVISION, int(limit))).fetchall()
+        _release_read(conn)
         for row in rows:
+            decision_ts = _evaluated_entry_ts(row)
             marked = _hypothetical_outcome(
                 market_db_path,
                 symbol=str(row["symbol"]),
-                decision_ts=float(row["decision_at"]),
+                decision_ts=decision_ts,
                 horizon_sec=int(row["horizon_sec"]),
-                before=float(row["decision_at"]) + int(row["horizon_sec"]) + 120.0,
+                before=decision_ts + int(row["horizon_sec"]) + 120.0,
             )
             observed = float(row["label_at"]) if row["label_at"] is not None else float(row["resolved_at"])
             if marked is None:
@@ -928,6 +962,7 @@ def reconcile_counterfactual_execution(
                     EXECUTION_REVISION,
                 ),
             )
+            _release_read(conn)
             updated += 1
     return updated
 

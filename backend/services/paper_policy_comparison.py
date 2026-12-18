@@ -119,9 +119,12 @@ class PaperPolicyComparison:
             log.error("PAPER_STRUCTURAL_ARM_FAILED", exc_info=(type(structural), structural, structural.__traceback__))
         return structural
 
-    async def entries(self, bar, resolve_ask, cfg, blocked, candidates):
+    async def entries(self, bar, resolve_ask, cfg, blocked, candidates, *, evaluated_at=None):
         inputs = blocked, candidates
-        await self._paired(self.primary._entries(bar, resolve_ask, cfg, inputs=inputs), self.baseline._entries(bar, resolve_ask, cfg, inputs=inputs))
+        await self._paired(
+            self.primary._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at),
+            self.baseline._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at),
+        )
         try:
             await asyncio.to_thread(self._checkpoint, bar, candidates)
         except Exception:
