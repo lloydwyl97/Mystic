@@ -119,17 +119,30 @@ def _connect(path, *, read_only=False):
     return closing(conn)
 
 
-def _write_retry(path, fn):
-    """Retry one paper-ledger transaction when another writer holds the file."""
-    delay = 0.05
-    for attempt in range(5):
+def _write_once(path, fn, timeout):
+    conn = sqlite3.connect(path, timeout=timeout)
+    conn.row_factory = sqlite3.Row
+    try:
+        with conn:
+            return fn(conn)
+    finally:
+        conn.close()
+
+
+async def _paper_transaction(path, fn, *, timeout=0.2, attempts=3):
+    """Run one ledger transaction off the event loop.
+
+    A locked file fails quickly and yields between attempts, so one position
+    cannot freeze the portfolio loop or the positions behind it.
+    """
+    delay = 0.02
+    for attempt in range(attempts):
         try:
-            with _connect(path) as db, db:
-                return fn(db)
+            return await asyncio.to_thread(_write_once, path, fn, timeout)
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower() or attempt == 4:
+            if "locked" not in str(exc).lower() or attempt == attempts - 1:
                 raise
-            time.sleep(delay)
+            await asyncio.sleep(delay)
             delay *= 2
     return None
 
@@ -1154,7 +1167,7 @@ class VerifiedPaper:
         """Paper SCALP is never halted by the loss breaker."""
         return False
 
-    async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None):
+    async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None, submit_deadline=None):
         buy = side == "BUY"
         pre = await run_protected_preflight(
             symbol=symbol,
@@ -1180,6 +1193,8 @@ class VerifiedPaper:
             return None, "VENUE_MINIMUM"
         if side not in self.latency:
             return None, "NO_OBSERVED_VENUE_LATENCY"
+        if submit_deadline is not None and time.time() > float(submit_deadline):
+            return None, "EVALUATED_AFTER_ORDER_WINDOW"
         submitted = time.time()
         await asyncio.sleep(self.latency[side])
         book = await self._shared_book(symbol, priority="entry" if buy else "exit")
@@ -1366,6 +1381,7 @@ class VerifiedPaper:
                     cfg,
                     blocked,
                     allow_orders=evaluated_at is None or float(evaluated_at) <= float(bar) + 60.0 + 180.0,
+                    submit_deadline=None if evaluated_at is None else float(sig.bar_close_ts) + 180.0,
                 )
             cadence = 300 if engine == SCALP else 900
             if not self.structural and int(bar) % cadence == 0 and self.market.is_file() and self.market.stat().st_size > 0:
@@ -1417,7 +1433,7 @@ class VerifiedPaper:
             )
         return ordered
 
-    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked, *, allow_orders: bool = True):
+    async def _candidate(self, engine, sig, resolve_ask, cfg, blocked, *, allow_orders: bool = True, submit_deadline=None):
         with _connect(self.path) as db:
             if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
                 return
@@ -1461,7 +1477,16 @@ class VerifiedPaper:
                         return edge is not None
 
                     use_boundary = boundary if (engine == SCALP or not self.structural) else None
-                    fill, result = await self._try_fill(sig.symbol, "BUY", qty, ask, filters, budget=budget, boundary=use_boundary)
+                    fill, result = await self._try_fill(
+                        sig.symbol,
+                        "BUY",
+                        qty,
+                        ask,
+                        filters,
+                        budget=budget,
+                        boundary=use_boundary,
+                        submit_deadline=submit_deadline,
+                    )
 
         decision_epoch = round(float(sig.bar_close_ts))
         strategy = PAPER_SERIES.get(sig.setup) or sig.setup
@@ -1646,7 +1671,7 @@ class VerifiedPaper:
             mark = book.bids[0][0]
             low = min(mark, p["low"])
             try:
-                _write_retry(
+                await _paper_transaction(
                     self.path,
                     lambda db, mark=mark, low=low, opportunity=p["opportunity"]: db.execute(
                         "UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?",
@@ -1667,10 +1692,17 @@ class VerifiedPaper:
             if engine not in locked_engines:
                 self.last_exit_check[engine] = now
         if due or now - getattr(self, "last_heartbeat", 0) >= min(intervals.values()):
-            with _connect(self.path) as db, db:
-                self._pause(db, now)
-                db.execute("UPDATE paper_account SET heartbeat=? WHERE id=1", (time.time(),))
-            self.last_heartbeat = now
+            try:
+                await _paper_transaction(
+                    self.path,
+                    lambda db: (self._pause(db, now), db.execute("UPDATE paper_account SET heartbeat=? WHERE id=1", (time.time(),))),
+                )
+            except sqlite3.OperationalError as exc:
+                if "locked" not in str(exc).lower():
+                    raise
+                logger.warning("PAPER_HEARTBEAT_DB_LOCKED")
+            else:
+                self.last_heartbeat = now
 
     async def _exit(self, p, mark, low, now):
         from backend.services.paper_position_management import (
@@ -1685,14 +1717,16 @@ class VerifiedPaper:
         exit_setup = BTC_PAPER_EXIT_SETUP.get(setup, setup)
         cost = 2 * TAKER_FEE
         prior_net = None
-        with _connect(self.path) as db, db:
-            state = update_excursion(db, p["opportunity"], mark, price, cost)
-            prev_row = db.execute(
+
+        def _touch(db):
+            touched = update_excursion(db, p["opportunity"], mark, price, cost)
+            prev = db.execute(
                 "SELECT unrealized_net FROM paper_position_decisions WHERE opportunity=? AND evaluated_at<=? ORDER BY evaluated_at DESC LIMIT 1",
                 (p["opportunity"], float(now) - 4.0),
             ).fetchone()
-            if prev_row and prev_row[0] is not None:
-                prior_net = float(prev_row[0])
+            return touched, float(prev[0]) if prev and prev[0] is not None else None
+
+        state, prior_net = await _paper_transaction(self.path, _touch)
         managed = bool(state and state.get("lifecycle") in MANAGED_LIFECYCLES)
         highest = float(state["high_water"]) if managed else price
         atr = float(state["atr_15m"] or 0.0) if managed else 0.0
@@ -1717,8 +1751,13 @@ class VerifiedPaper:
                 now=now,
                 prev_net=prior_net,
             )
-            with _connect(self.path) as db, db:
-                db.execute("UPDATE paper_position_state SET continuation_net=? WHERE opportunity=?", (terminal, p["opportunity"]))
+            await _paper_transaction(
+                self.path,
+                lambda db, terminal=terminal, opportunity=p["opportunity"]: db.execute(
+                    "UPDATE paper_position_state SET continuation_net=? WHERE opportunity=?",
+                    (terminal, opportunity),
+                ),
+            )
         if engine == DAY:
             outcome = evaluate_day_v2_exit(
                 engine_id=engine,
@@ -1750,8 +1789,9 @@ class VerifiedPaper:
             )
         reason = p["exit_reason"] or ((outcome or {}).get("reason") if (outcome or {}).get("action") == "sell" else None)
         if managed and not self.structural:
-            with _connect(self.path) as db, db:
-                record_decision(
+            await _paper_transaction(
+                self.path,
+                lambda db: record_decision(
                     db,
                     opportunity=p["opportunity"],
                     now=now,
@@ -1770,15 +1810,21 @@ class VerifiedPaper:
                         "mae": float(state["mae"] or 0.0),
                         "feature_ts": float(state["feature_ts"] or 0.0),
                     },
-                )
+                ),
+            )
         if not reason:
             return
         filters = await self._market_input(self.filters.get_symbol_filters, symbol)
         if filters is None or filters.step_size <= 0:
             return
         qty = _floor(p["quantity"], filters.step_size)
-        with _connect(self.path) as db, db:
-            db.execute("UPDATE paper_positions SET exit_reason=?,dust=? WHERE opportunity=?", (reason, int(not _valid_amount(qty, mark, filters)), p["opportunity"]))
+        await _paper_transaction(
+            self.path,
+            lambda db: db.execute(
+                "UPDATE paper_positions SET exit_reason=?,dust=? WHERE opportunity=?",
+                (reason, int(not _valid_amount(qty, mark, filters)), p["opportunity"]),
+            ),
+        )
         if not _valid_amount(qty, mark, filters):
             return
         fill, _ = await self._try_fill(symbol, "SELL", qty, mark, filters)
@@ -1788,46 +1834,46 @@ class VerifiedPaper:
         entry_fee = p["remaining_entry_fee"] * sold / p["quantity"]
         net = sold * (px - price) - fee - entry_fee
         left = max(0, p["quantity"] - sold)
-        is_dust_rem = False
-        fully_closed = False
-        tot_pnl_pct = None
-        tot_pnl_usd = None
-        tot_gross_pct = None
-        avg_exit_price = None
-        ctx_snap = None
-        with _connect(self.path) as db, db:
+
+        def _settle(db):
+            closed = False
+            pnl_pct = None
+            pnl_usd = None
+            gross_pct = None
+            exit_px = None
+            context = None
             sell_fill_id = self._trade(db, engine, symbol, setup, "SELL", p["opportunity"], fill, reason=reason, pnl=net)
             db.execute("UPDATE paper_account SET cash=cash+? WHERE id=1", (sold * px - fee,))
             if left <= filters.step_size * 1e-8:
                 db.execute("DELETE FROM paper_positions WHERE opportunity=?", (p["opportunity"],))
-                fully_closed = True
+                closed = True
             else:
-                is_dust_rem = not _valid_amount(_floor(left, filters.step_size), mark, filters)
+                dust_left = not _valid_amount(_floor(left, filters.step_size), mark, filters)
                 db.execute(
                     "UPDATE paper_positions SET quantity=?,remaining_entry_fee=?,dust=? WHERE opportunity=?",
                     (
                         left,
                         max(0, p["remaining_entry_fee"] - entry_fee),
-                        int(is_dust_rem),
+                        int(dust_left),
                         p["opportunity"],
                     ),
                 )
-                fully_closed = bool(is_dust_rem and left <= filters.step_size * 1.01)
+                closed = bool(dust_left and left <= filters.step_size * 1.01)
             chain = db.execute(
                 "SELECT prediction_id, exit_order_ids_json, exit_fill_ids_json, entry_context_json FROM paper_execution_chain WHERE opportunity=?",
                 (p["opportunity"],),
             ).fetchone()
-            if fully_closed and not self.structural:
+            if closed and not self.structural:
                 legs = list(db.execute("SELECT side, quantity, price, fee, pnl FROM paper_trades WHERE opportunity=? ORDER BY filled, id", (p["opportunity"],)))
                 if len(legs) >= 2 and legs[0]["side"] == "BUY" and legs[0]["quantity"] > 0:
                     s_qty = sum(float(x["quantity"]) for x in legs[1:] if x["side"] == "SELL")
                     b_basis = (float(legs[0]["quantity"]) * float(legs[0]["price"]) + float(legs[0]["fee"])) * (s_qty / float(legs[0]["quantity"]))
                     if b_basis > 0 and s_qty > 0:
                         sell_value = sum(float(x["quantity"]) * float(x["price"]) for x in legs[1:] if x["side"] == "SELL")
-                        tot_pnl_usd = sum(float(x["pnl"] or 0.0) for x in legs[1:] if x["side"] == "SELL")
-                        avg_exit_price = sell_value / s_qty
-                        tot_pnl_pct = tot_pnl_usd / b_basis
-                        tot_gross_pct = avg_exit_price / float(legs[0]["price"]) - 1.0
+                        pnl_usd = sum(float(x["pnl"] or 0.0) for x in legs[1:] if x["side"] == "SELL")
+                        exit_px = sell_value / s_qty
+                        pnl_pct = pnl_usd / b_basis
+                        gross_pct = exit_px / float(legs[0]["price"]) - 1.0
             if chain is not None:
                 pred_id = str(chain["prediction_id"])
                 exit_orders = json.loads(chain["exit_order_ids_json"] or "[]")
@@ -1845,16 +1891,19 @@ class VerifiedPaper:
                     (
                         json.dumps(exit_orders),
                         json.dumps(exit_fills),
-                        "ROUND_TRIP_CLOSED" if fully_closed else "EXIT_PARTIAL",
-                        int(fully_closed),
+                        "ROUND_TRIP_CLOSED" if closed else "EXIT_PARTIAL",
+                        int(closed),
                         exit_filled,
-                        int(fully_closed),
+                        int(closed),
                         f"paper-learn:{pred_id}:{p['opportunity']}",
                         p["opportunity"],
                     ),
                 )
             if chain is not None and chain["entry_context_json"]:
-                ctx_snap = str(chain["entry_context_json"])
+                context = str(chain["entry_context_json"])
+            return closed, pnl_pct, pnl_usd, gross_pct, exit_px, context
+
+        fully_closed, tot_pnl_pct, tot_pnl_usd, tot_gross_pct, avg_exit_price, ctx_snap = await _paper_transaction(self.path, _settle)
         if fully_closed and not self.structural and tot_pnl_pct is not None:
             try:
                 from datetime import datetime, timezone

@@ -1,3 +1,4 @@
+import asyncio
 import json
 import sqlite3
 import time
@@ -505,6 +506,54 @@ async def test_comparison_forwards_the_evaluation_clock(tmp_path, monkeypatch):
     comparison = PaperPolicyComparison(runner)
     await comparison.entries(1_000, None, None, False, {}, evaluated_at=2_000.0)
     assert seen == [2_000.0, 2_000.0]
+
+
+@pytest.mark.asyncio
+async def test_submission_deadline_is_checked_after_preflight(tmp_path, monkeypatch):
+    called = []
+
+    class _Pre:
+        passed = True
+        book_age_sec = 0.1
+        protected_limit_price = 100.0
+        executable_qty = 1.0
+        reject_reason = None
+
+    async def _preflight(**_kwargs):
+        called.append(time.time())
+        return _Pre()
+
+    monkeypatch.setattr(paper, "run_protected_preflight", _preflight)
+    runner = paper.VerifiedPaper(tmp_path / "market.db", cash=100, latency={"BUY": 0.0, "SELL": 0.0})
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=1)
+    fill, result = await runner._try_fill("BTCUSDT", "BUY", 1, 100, filters, submit_deadline=time.time() - 1)
+    assert called
+    assert fill is None
+    assert result == "EVALUATED_AFTER_ORDER_WINDOW"
+
+
+@pytest.mark.asyncio
+async def test_locked_ledger_write_yields_the_event_loop(tmp_path):
+    path = tmp_path / "paper.db"
+    held = sqlite3.connect(path)
+    held.execute("CREATE TABLE paper_positions (opportunity TEXT)")
+    held.execute("BEGIN EXCLUSIVE")
+    ticks = 0
+
+    async def _tick():
+        nonlocal ticks
+        for _ in range(4):
+            await asyncio.sleep(0.05)
+            ticks += 1
+
+    task = asyncio.create_task(_tick())
+    started = time.time()
+    with pytest.raises(sqlite3.OperationalError):
+        await paper._paper_transaction(path, lambda db: db.execute("INSERT INTO paper_positions VALUES ('x')"), timeout=0.05, attempts=2)
+    await task
+    assert ticks >= 1
+    assert time.time() - started < 2
+    held.close()
 
 
 def test_financial_breakers_do_not_stop_paper_but_an_operator_stop_does(tmp_path, monkeypatch):

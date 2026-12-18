@@ -737,6 +737,7 @@ def resolve_verified_paper_counterfactuals(
             rebuild_counterfactual_targets(pconn, market_db_path, limit=max(1, int(max_batch)))
             reconcile_counterfactual_execution(pconn, market_db_path, limit=max(1, int(max_batch)), migrated_at=moment)
             stamp_learning_provenance(pconn, limit=max(1, int(max_batch)))
+            correct_late_evaluation_evidence(pconn, market_db_path, limit=max(1, int(max_batch)), migrated_at=moment)
     except sqlite3.Error:
         pass
     finally:
@@ -961,6 +962,96 @@ def reconcile_counterfactual_execution(
                     row[key_name],
                     EXECUTION_REVISION,
                 ),
+            )
+            _release_read(conn)
+            updated += 1
+    return updated
+
+
+LATE_WITHOUT_ENTRY_QUOTE = "late_evaluation_without_entry_quote"
+
+
+def correct_late_evaluation_evidence(conn: sqlite3.Connection, market_db_path: str, *, limit: int = 40, migrated_at: float | None = None) -> int:
+    """Move a preserved late evaluation onto the evaluation clock.
+
+    The original observation stays. A missing evaluation-time book is not
+    replaced with an invented price; that row stops being executable evidence.
+    ``available_at`` becomes this correction, so earlier decisions cannot see it.
+    """
+    ensure_counterfactual_tables(conn)
+    conn.row_factory = sqlite3.Row
+    moment = float(time.time() if migrated_at is None else migrated_at)
+    updated = 0
+    decision_clock = "NULL"
+    if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_decisions'").fetchone():
+        columns = {str(item[1]) for item in conn.execute("PRAGMA table_info(paper_decisions)")}
+        if "observed_at" in columns:
+            decision_clock = "(SELECT observed_at FROM paper_decisions d WHERE d.opportunity = paper_counterfactual_outcomes.opportunity)"
+    jobs = (
+        (
+            "paper_counterfactual_outcomes",
+            "opportunity",
+            f"""
+            SELECT opportunity, symbol, decision_at AS signal_ts, {decision_clock} AS evaluated_at,
+                   horizon_sec, counterfactual_net_return, price_basis
+            FROM paper_counterfactual_outcomes
+            WHERE price_basis=? AND {decision_clock} > decision_at + 30
+            ORDER BY decision_at ASC
+            LIMIT ?
+            """,
+        ),
+        (
+            "paper_hold_observations",
+            "hold_id",
+            """
+            SELECT hold_id, symbol, bar_open_ts + 60.0 AS signal_ts, evaluated_at,
+                   horizon_sec, counterfactual_net_return, price_basis
+            FROM paper_hold_observations
+            WHERE price_basis=? AND evaluated_at IS NOT NULL AND evaluated_at > bar_open_ts + 90
+            ORDER BY bar_open_ts ASC
+            LIMIT ?
+            """,
+        ),
+    )
+    for table, key_name, query in jobs:
+        rows = conn.execute(query, (SIZE_EXECUTABLE_BASIS, int(limit))).fetchall()
+        _release_read(conn)
+        for row in rows:
+            signal = float(row["signal_ts"])
+            evaluated = row["evaluated_at"]
+            if evaluated is None:
+                continue
+            entry_ts = entry_quote_time(signal, float(evaluated))
+            if entry_ts <= signal + 30.0:
+                continue
+            horizon = int(row["horizon_sec"])
+            late = _hypothetical_outcome(
+                market_db_path,
+                symbol=str(row["symbol"]),
+                decision_ts=entry_ts,
+                horizon_sec=horizon,
+                before=entry_ts + horizon + 120.0,
+            )
+            stored = row["counterfactual_net_return"]
+            if late is not None and late[2] == SIZE_EXECUTABLE_BASIS and stored is not None and math.isclose(float(stored), float(late[0]), abs_tol=1e-8):
+                continue
+            if late is not None and late[2] == SIZE_EXECUTABLE_BASIS:
+                net, label, basis = float(late[0]), float(late[1]), late[2]
+            else:
+                net, label, basis = stored, None, LATE_WITHOUT_ENTRY_QUOTE
+            conn.execute(
+                f"""
+                UPDATE {table}
+                SET prior_net_return=COALESCE(prior_net_return, ?),
+                    prior_price_basis=COALESCE(prior_price_basis, ?),
+                    prior_label_at=COALESCE(prior_label_at, label_at),
+                    counterfactual_net_return=?,
+                    price_basis=?,
+                    label_at=COALESCE(?, label_at),
+                    available_at=?
+                WHERE {key_name}=? AND price_basis=?
+                """,
+                (stored, row["price_basis"], net, basis, label, moment, row[key_name], SIZE_EXECUTABLE_BASIS),
             )
             _release_read(conn)
             updated += 1

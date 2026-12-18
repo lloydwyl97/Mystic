@@ -250,6 +250,78 @@ def test_rebuild_prices_a_late_hold_at_the_evaluation_clock(tmp_path: Path) -> N
     assert row[1] == late[2]
 
 
+def test_a_late_executable_outcome_is_corrected_without_touching_cash_or_the_original(tmp_path: Path) -> None:
+    market = tmp_path / "market.db"
+    paper = tmp_path / "paper.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+        _quote(db, 1200, 149.0, 150.0, 5.0, 5.0, json.dumps({"bids": [[149.0, 5.0]], "asks": [[150.0, 5.0]]}))
+        _quote(db, 1260, 151.0, 151.5, 5.0, 5.0, json.dumps({"bids": [[151.0, 5.0]], "asks": [[151.5, 5.0]]}))
+    early = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=1180)
+    late = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1200, horizon_sec=60, before=1380)
+    assert early is not None and late is not None and early[2] == "size_executable_quote" and late[2] == "size_executable_quote" and late[0] != early[0]
+    conn = sqlite3.connect(paper)
+    ensure_counterfactual_tables(conn)
+    conn.execute("CREATE TABLE paper_account (id INTEGER PRIMARY KEY, cash REAL, principal REAL)")
+    conn.execute("INSERT INTO paper_account VALUES (1, 459.40, 957.98)")
+    conn.execute(
+        """
+        CREATE TABLE paper_decisions (
+            opportunity TEXT PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT,
+            decision_at REAL, observed_at REAL, result TEXT
+        )
+        """
+    )
+    conn.execute("INSERT INTO paper_decisions VALUES ('late','DAY_V2','ETHUSDT','VWAP_REVERSION',1000,1200,'PAPER_VERIFIED_COOLDOWN')")
+    conn.execute("INSERT INTO paper_decisions VALUES ('nobook','DAY_V2','BTCUSDT','VWAP_REVERSION',1000,1200,'PAPER_VERIFIED_COOLDOWN')")
+    conn.execute(
+        """
+        INSERT INTO paper_counterfactual_outcomes (
+            opportunity, engine_id, symbol, setup, decision_result, decision_at, horizon_sec,
+            resolved_at, counterfactual_net_return, price_basis, outcome_source,
+            original_net_return, original_price_basis, label_at, available_at
+        ) VALUES ('late','DAY_V2','ETHUSDT','VWAP_REVERSION','PAPER_VERIFIED_COOLDOWN',1000,60,1300,?, 'size_executable_quote','COUNTERFACTUAL_SIMULATED',0.5,'size_executable_quote',1060,1300)
+        """,
+        (early[0],),
+    )
+    conn.execute(
+        """
+        INSERT INTO paper_counterfactual_outcomes (
+            opportunity, engine_id, symbol, setup, decision_result, decision_at, horizon_sec,
+            resolved_at, counterfactual_net_return, price_basis, outcome_source,
+            original_net_return, original_price_basis, label_at, available_at
+        ) VALUES ('nobook','DAY_V2','BTCUSDT','VWAP_REVERSION','PAPER_VERIFIED_COOLDOWN',1000,60,1300,-0.01,'size_executable_quote','COUNTERFACTUAL_SIMULATED',-0.2,'size_executable_quote',1060,1300)
+        """
+    )
+    conn.commit()
+    from backend.services.autonomous_research.counterfactual_learning import LATE_WITHOUT_ENTRY_QUOTE, correct_late_evaluation_evidence
+
+    changed = correct_late_evaluation_evidence(conn, str(market), limit=10, migrated_at=4000)
+    conn.commit()
+    assert changed == 2
+    assert tuple(conn.execute("SELECT cash, principal FROM paper_account").fetchone()) == (459.40, 957.98)
+    priced = tuple(
+        conn.execute("SELECT counterfactual_net_return, price_basis, original_net_return, prior_net_return, available_at FROM paper_counterfactual_outcomes WHERE opportunity='late'").fetchone()
+    )
+    withdrawn = tuple(conn.execute("SELECT counterfactual_net_return, price_basis, original_net_return, available_at FROM paper_counterfactual_outcomes WHERE opportunity='nobook'").fetchone())
+    conn.close()
+    assert priced[0] == late[0]
+    assert priced[1] == "size_executable_quote"
+    assert priced[2] == 0.5
+    assert priced[3] == early[0]
+    assert priced[4] == 4000
+    assert withdrawn[0] == -0.01
+    assert withdrawn[1] == LATE_WITHOUT_ENTRY_QUOTE
+    assert withdrawn[2] == -0.2
+    assert withdrawn[3] == 4000
+    _before, before_meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="DAY_V2", symbol="ETHUSDT", setup="VWAP_REVERSION", before_epoch=4000)
+    _after, after_meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="DAY_V2", symbol="ETHUSDT", setup="VWAP_REVERSION", before_epoch=4001)
+    assert before_meta["counterfactual_samples"] == 0
+    assert after_meta["counterfactual_samples"] == 1
+
+
 def test_a_later_label_cannot_enter_an_earlier_decision(tmp_path: Path) -> None:
     paper = tmp_path / "paper.db"
     conn = sqlite3.connect(paper)
