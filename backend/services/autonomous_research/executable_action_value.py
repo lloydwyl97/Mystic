@@ -1,13 +1,16 @@
-"""Causal BUY, HOLD, and SELL values for research.
+"""Horizon-specific expected returns for research decisions.
 
-SELL is the executable exit now. HOLD is the expected outcome of staying,
-after the same exit cost once. A deteriorating path can make SELL worth more
-than HOLD. These values do not place orders.
+Feature changes are not returns. A coefficient is learned from matured
+forward outcomes and cannot be applied outside the range those outcomes saw.
+A missing spread is not a free fill. Nothing here places an order.
 """
 
 from __future__ import annotations
 
 from backend.services.paper_position_management import verified_horizon_seconds
+
+FEATURES = ("momentum", "depth_change", "volatility_change", "relative_strength", "regime_change")
+MIN_CALIBRATION_SAMPLES = 24
 
 
 def _past(points: list[tuple[float, float]], as_of: float) -> list[float]:
@@ -15,14 +18,20 @@ def _past(points: list[tuple[float, float]], as_of: float) -> list[float]:
 
 
 def momentum_change(closes: list[tuple[float, float]], as_of: float, *, short: int = 3, long: int = 8) -> float | None:
-    """Acceleration of recent closes. Later closes cannot move the result."""
+    """Close acceleration in return units. Later closes are ignored."""
     values = _past(closes, as_of)
-    if len(values) < long + 1:
+    if len(values) < long + 1 or values[-1 - long] == 0:
         return None
-    short_move = values[-1] - values[-1 - short]
-    prior_move = values[-1 - short] - values[-1 - long]
-    base = abs(values[-1 - long]) or 1.0
-    return (short_move - prior_move) / base
+    short_move = values[-1] / values[-1 - short] - 1.0
+    prior_move = values[-1 - short] / values[-1 - long] - 1.0
+    return short_move - prior_move
+
+
+def relative_strength_feature(symbol: str, coin_return: float | None, btc_return: float | None) -> float | None:
+    """BTC has no relative-strength against itself. Other coins use their return minus BTC."""
+    if symbol.upper().startswith("BTC") or coin_return is None or btc_return is None:
+        return None
+    return float(coin_return) - float(btc_return)
 
 
 def spread_ratio(bid: float, ask: float) -> float | None:
@@ -33,73 +42,177 @@ def spread_ratio(bid: float, ask: float) -> float | None:
 
 
 def liquidity_change(depth: list[tuple[float, float]], as_of: float) -> float | None:
-    """Fractional change in displayed depth. Future depth is ignored."""
+    """Fractional displayed-depth change. One print, or a future print, is not a change."""
     values = _past(depth, as_of)
     if len(values) < 2 or values[-2] <= 0:
         return None
     return values[-1] / values[-2] - 1.0
 
 
-def _condition_path(
-    engine: str,
-    momentum: float | None,
-    depth_change: float | None,
-    volatility_change: float | None,
-    relative_strength: float | None,
-    regime_change: float | None,
-) -> float:
-    """SCALP weights the tape more. DAY weights regime and relative strength more."""
-    horizon = float(verified_horizon_seconds(engine))
-    short_w = min(1.0, 900.0 / horizon)
-    slow_w = min(1.0, horizon / 3600.0)
-    path = 0.0
-    if momentum is not None:
-        path += short_w * float(momentum)
-    if depth_change is not None:
-        path += short_w * float(depth_change)
-    if volatility_change is not None:
-        path -= short_w * float(volatility_change)
-    if relative_strength is not None:
-        path += slow_w * float(relative_strength)
-    if regime_change is not None:
-        path += slow_w * float(regime_change)
-    return path
+def _usable(samples: list[dict]) -> list[dict]:
+    kept = []
+    for sample in samples:
+        if sample.get("forward_return") is None or sample.get("spread") is None:
+            continue
+        available = sample.get("available_at")
+        label = sample.get("label_at")
+        if available is not None and label is not None and float(available) <= float(label):
+            continue
+        kept.append(sample)
+    return kept
+
+
+def _solve(matrix: list[list[float]], target: list[float]) -> list[float] | None:
+    size = len(target)
+    aug = [[*row, target[i]] for i, row in enumerate(matrix)]
+    for col in range(size):
+        pivot = max(range(col, size), key=lambda row: abs(aug[row][col]))
+        if abs(aug[pivot][col]) < 1e-12:
+            return None
+        aug[col], aug[pivot] = aug[pivot], aug[col]
+        scale = aug[col][col]
+        for j in range(col, size + 1):
+            aug[col][j] /= scale
+        for row in range(size):
+            if row == col:
+                continue
+            factor = aug[row][col]
+            for j in range(col, size + 1):
+                aug[row][j] -= factor * aug[col][j]
+    return [aug[i][size] for i in range(size)]
+
+
+def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
+    """Learn an expected forward return for one engine's authorized horizon.
+
+    Coefficients are zero until enough matured outcomes exist. Each feature is
+    clipped to the range those outcomes actually contained.
+    """
+    rows = _usable(samples)
+    horizon = verified_horizon_seconds(engine)
+    empty = {
+        "engine": engine,
+        "horizon_sec": horizon,
+        "n": len(rows),
+        "ready": False,
+        "intercept": 0.0,
+        "mean_spread": None,
+        "coefficients": dict.fromkeys(FEATURES, 0.0),
+        "minimum": dict.fromkeys(FEATURES, 0.0),
+        "maximum": dict.fromkeys(FEATURES, 0.0),
+        "prediction_floor": 0.0,
+        "prediction_cap": 0.0,
+    }
+    if len(rows) < MIN_CALIBRATION_SAMPLES:
+        return empty
+    y = [float(row["forward_return"]) for row in rows]
+    columns = []
+    bounds = {}
+    for name in FEATURES:
+        present = [float(row[name]) for row in rows if row.get(name) is not None]
+        if len(present) < MIN_CALIBRATION_SAMPLES:
+            bounds[name] = (0.0, 0.0, 0.0)
+            columns.append([0.0] * len(rows))
+            continue
+        center = sum(present) / len(present)
+        lo, hi = min(present), max(present)
+        bounds[name] = (center, lo, hi)
+        columns.append([0.0 if row.get(name) is None else min(hi, max(lo, float(row[name]))) - center for row in rows])
+    y_mean = sum(y) / len(y)
+    centered_y = [value - y_mean for value in y]
+    width = len(FEATURES)
+    gram = [[0.0] * width for _ in range(width)]
+    rhs = [0.0] * width
+    for i in range(len(rows)):
+        for a in range(width):
+            rhs[a] += columns[a][i] * centered_y[i]
+            for b in range(width):
+                gram[a][b] += columns[a][i] * columns[b][i]
+    strength = float(len(rows))
+    for a in range(width):
+        gram[a][a] += strength
+    beta = _solve(gram, rhs)
+    if beta is None:
+        return empty
+    return {
+        "engine": engine,
+        "horizon_sec": horizon,
+        "n": len(rows),
+        "ready": True,
+        "intercept": y_mean,
+        "mean_spread": sum(float(row["spread"]) for row in rows) / len(rows),
+        "coefficients": dict(zip(FEATURES, beta, strict=True)),
+        "minimum": {name: bounds[name][1] for name in FEATURES},
+        "maximum": {name: bounds[name][2] for name in FEATURES},
+        "center": {name: bounds[name][0] for name in FEATURES},
+        "prediction_floor": min(y),
+        "prediction_cap": max(y),
+    }
+
+
+def expected_forward_return(calibration: dict, features: dict[str, float | None]) -> float:
+    """Expected forward return in the units of the matured outcomes."""
+    if not calibration.get("ready"):
+        return 0.0
+    total = float(calibration["intercept"])
+    for name in FEATURES:
+        value = features.get(name)
+        if value is None or calibration["coefficients"][name] == 0.0:
+            continue
+        lo = float(calibration["minimum"][name])
+        hi = float(calibration["maximum"][name])
+        if hi < lo:
+            continue
+        clipped = min(hi, max(lo, float(value)))
+        total += float(calibration["coefficients"][name]) * (clipped - float(calibration["center"][name]))
+    return min(float(calibration["prediction_cap"]), max(float(calibration["prediction_floor"]), total))
 
 
 def action_values(
     *,
-    forecast_net: float,
     round_trip_cost: float,
-    spread: float | None = None,
+    spread: float | None,
+    open_net: float | None = None,
+    calibration: dict | None = None,
     momentum: float | None = None,
     depth_change: float | None = None,
     volatility_change: float | None = None,
     relative_strength: float | None = None,
     regime_change: float | None = None,
-    open_net: float | None = None,
     engine: str = "DAY_V2",
-) -> dict[str, float]:
-    """Compare BUY with cash, and an open HOLD with an immediate SELL.
+) -> dict[str, float] | None:
+    """BUY against cash, or HOLD against an immediate SELL.
 
-    Fees and spread are each applied once. HOLD and SELL share that exit cost,
-    so the expected path is what makes one larger than the other.
+    The exit cost is subtracted once from both HOLD and SELL. Only the learned
+    forward return can make one larger. Missing spread cannot be priced.
     """
-    fees = max(0.0, float(round_trip_cost))
-    spread_cost = max(0.0, float(spread or 0.0))
-    path = _condition_path(engine, momentum, depth_change, volatility_change, relative_strength, regime_change)
-    buy = float(forecast_net) + path - fees - spread_cost
+    if spread is None:
+        return None
+    model = calibration or fit_horizon_calibration([], engine=engine)
+    forward = expected_forward_return(
+        model,
+        {
+            "momentum": momentum,
+            "depth_change": depth_change,
+            "volatility_change": volatility_change,
+            "relative_strength": relative_strength,
+            "regime_change": regime_change,
+        },
+    )
+    spread_cost = max(0.0, float(spread))
+    trained_spread = model.get("mean_spread")
+    spread_gap = 0.0 if trained_spread is None else spread_cost - float(trained_spread)
+    exit_cost = max(0.0, float(round_trip_cost)) / 2.0 + spread_cost
     if open_net is None:
-        return {"BUY": buy, "HOLD": 0.0, "SELL": 0.0}
-    exit_cost = fees / 2.0 + spread_cost
+        return {"BUY": forward - spread_gap, "HOLD": 0.0, "SELL": 0.0}
     marked = float(open_net)
-    return {"BUY": buy, "HOLD": marked + path - exit_cost, "SELL": marked - exit_cost}
+    sell = marked - exit_cost
+    hold = marked + forward - spread_gap - exit_cost
+    return {"BUY": forward - spread_gap, "HOLD": hold, "SELL": sell}
 
 
 def sequential_account(episodes: list[dict[str, float | None]], *, starting_equity: float) -> dict[str, float]:
-    """Replay closed results for the adaptive arm, the structural arm, and cash.
-
-    A missing result adds nothing. This comparison does not authorize orders.
-    """
+    """Replay supplied closed results. This is not an execution simulation."""
     equity = {"adaptive": float(starting_equity), "structural": float(starting_equity), "cash": float(starting_equity)}
     for episode in episodes:
         for name in ("adaptive", "structural"):
