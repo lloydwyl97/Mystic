@@ -117,13 +117,26 @@ def test_executable_quote_round_trip_is_labeled_and_does_not_change_cash(tmp_pat
         db.row_factory = sqlite3.Row
         assert db.execute("SELECT cash, principal FROM paper_account").fetchone()[:] == (871.53, 957.98)
         assert db.execute("SELECT COUNT(*) FROM paper_trades").fetchone()[0] == 0
-        row = db.execute("SELECT price_basis, outcome_source, original_net_return FROM paper_counterfactual_outcomes WHERE opportunity='old'").fetchone()
+        row = db.execute(
+            """
+            SELECT price_basis, outcome_source, original_net_return, label_at, available_at
+            FROM paper_counterfactual_outcomes WHERE opportunity='old'
+            """
+        ).fetchone()
     assert row is not None
     assert row["price_basis"] == "size_executable_quote"
     assert row["outcome_source"] == "COUNTERFACTUAL_SIMULATED"
+    assert row["label_at"] < 3000
+    assert row["available_at"] == 3000
     marked = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
     assert marked is not None
     assert marked[2] == "size_executable_quote"
+    assert row["label_at"] == marked[1]
+    early, early_meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="DAY_V2", symbol="ETHUSDT", setup="VWAP_REVERSION", before_epoch=2000)
+    _late, late_meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="DAY_V2", symbol="ETHUSDT", setup="VWAP_REVERSION", before_epoch=3001)
+    assert early_meta["counterfactual_samples"] == 0
+    assert early == 0.0
+    assert late_meta["counterfactual_samples"] == 1
     no_quote = tmp_path / "noquote.db"
     _market(no_quote)
     approx = _hypothetical_outcome(str(no_quote), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)

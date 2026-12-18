@@ -626,7 +626,7 @@ def resolve_verified_paper_counterfactuals(
                         float(cf_net),
                         basis_tag,
                         float(label_ts),
-                        float(label_ts),
+                        float(moment),
                         EXECUTION_REVISION,
                     )
                 )
@@ -678,7 +678,7 @@ def resolve_verified_paper_counterfactuals(
             if marked is None:
                 continue
             cf_net, label_ts, basis_tag = marked
-            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), float(label_ts), EXECUTION_REVISION, str(hrow["hold_id"])))
+            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), float(moment), EXECUTION_REVISION, str(hrow["hold_id"])))
         if hold_updates:
             with pconn:
                 pconn.executemany(
@@ -783,9 +783,9 @@ def reconcile_counterfactual_execution(
 ) -> int:
     """Recompute return, basis, and label together. Keep the earlier record.
 
-    ``label_at`` is the market observation. ``available_at`` is when this
-    corrected record may enter a learning decision. Original provenance is left
-    in place. The values being replaced are copied into ``prior_*`` once.
+    ``label_at`` is the market observation. ``available_at`` is the resolver or
+    migration clock, when the learner received the record. Original provenance
+    is left in place. The values being replaced are copied into ``prior_*`` once.
     """
     ensure_counterfactual_tables(conn)
     conn.row_factory = sqlite3.Row
@@ -834,7 +834,7 @@ def reconcile_counterfactual_execution(
                 basis = row["price_basis"] or "preserved_unrebuilt"
             else:
                 net, label, basis = marked
-            available = float(label) if basis == SIZE_EXECUTABLE_BASIS else moment
+            available = moment
             conn.execute(
                 f"""
                 UPDATE {table}
