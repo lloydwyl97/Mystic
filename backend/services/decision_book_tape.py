@@ -636,6 +636,51 @@ def observed_quote_bid_between(
         return None
 
 
+def observed_quote_bid_depth(
+    db_path: str,
+    symbol: str,
+    start: float,
+    end: float,
+) -> dict[str, float] | None:
+    """First observed bid in the window, with the displayed top-of-book quantity.
+
+    This is a quote mark. It is not a fill and it does not prove the displayed
+    quantity could be lifted.
+    """
+    try:
+        sym = _bus(symbol)
+        if not sym or not (math.isfinite(start) and math.isfinite(end)) or end < start:
+            return None
+        lo = datetime.fromtimestamp(float(start), timezone.utc).isoformat()
+        hi = datetime.fromtimestamp(float(end), timezone.utc).isoformat()
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
+        try:
+            row = conn.execute(
+                f"""
+                SELECT ts_utc, best_bid, bid_qty_top5
+                FROM {TABLE}
+                WHERE book_source=? AND symbol=? AND best_bid>0
+                  AND ts_utc>=? AND ts_utc<=?
+                ORDER BY ts_utc, id LIMIT 1
+                """,
+                (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
+            ).fetchone()
+        finally:
+            conn.close()
+        if not row:
+            return None
+        stamp = datetime.fromisoformat(str(row[0])).timestamp()
+        bid = float(row[1])
+        qty = None if row[2] is None else float(row[2])
+        if not (start <= stamp <= end and math.isfinite(bid) and bid > 0):
+            return None
+        if qty is not None and not math.isfinite(qty):
+            qty = None
+        return {"bid": bid, "ts": stamp, "bid_qty": qty if qty is not None else float("nan")}
+    except (sqlite3.Error, TypeError, ValueError, OSError, OverflowError):
+        return None
+
+
 def observed_decision_ask(
     db_path: str,
     symbol: str,

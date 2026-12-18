@@ -849,6 +849,10 @@ def test_promoted_autonomous_strategy_participates_in_buy_hold_sell_and_demotes_
     assert ent_audit["economic_authority"] == "ACTIVE_PAPER"
     assert "regime_adjustment" in ent_audit
     assert "counterfactual_adjustment" in ent_audit
+    assert "hold_learning_samples" in ent_audit
+    assert "hold_learning_contribution" in ent_audit
+    assert ent_audit["hold_learning_lineage"] == "size_executable_hold_v1"
+    assert ent_audit["adjustment_cap"] == 0.00035
 
     # Active participation in managed lifecycle & continuation_terminal (SELL/HOLD)
     assert lifecycle_for(DAY, spec.setup_name) == "day_structure_managed_v1"

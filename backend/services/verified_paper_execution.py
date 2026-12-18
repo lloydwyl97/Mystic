@@ -902,7 +902,10 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         else {}
     )
 
-    from backend.services.autonomous_research.counterfactual_learning import get_counterfactual_forecast_adjustment
+    from backend.services.autonomous_research.counterfactual_learning import (
+        _adjustment_meta,
+        get_counterfactual_forecast_adjustment,
+    )
     from backend.services.autonomous_research.regime_intelligence import classify_causal_regime, compute_regime_entry_adjustment
     from backend.services.market_role_outcome_learner import get_active_paper_role_adjustment
 
@@ -970,7 +973,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
                 before_epoch=float(decision),
             )
             if pap_ready
-            else (0.0, {"confirmed_samples": 0, "counterfactual_samples": 0})
+            else (0.0, _adjustment_meta())
         )
         continuation_adv = _continuation_rank_adjustment(market_path, sig, float(decision))
         # Only a continuation that is worse than the posterior moves the rank.
@@ -991,7 +994,16 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             "regime_primary": getattr(regime_snap, "primary_label", None),
             "counterfactual_adjustment": cf_adj,
             "confirmed_forecast_error_samples": int(cf_meta.get("confirmed_samples") or 0),
+            "confirmed_contribution": float(cf_meta.get("confirmed_contribution") or 0.0),
             "counterfactual_samples": int(cf_meta.get("counterfactual_samples") or 0),
+            "counterfactual_contribution": float(cf_meta.get("counterfactual_contribution") or 0.0),
+            "hold_learning_samples": int(cf_meta.get("hold_samples") or 0),
+            "hold_learning_contribution": float(cf_meta.get("hold_contribution") or 0.0),
+            "hold_learning_lineage": cf_meta.get("hold_lineage"),
+            "adjustment_before_cap": float(cf_meta.get("unbounded_adjustment") or 0.0),
+            "adjustment_after_cap": float(cf_adj),
+            "adjustment_cap": float(cf_meta.get("adjustment_cap") or 0.00035),
+            "adjustment_cap_applied": bool(cf_meta.get("cap_applied")),
             "continuation_advantage": continuation_adv,
             "continuation_rank_pull": continuation_pull,
             "predictive_sd": uncertainty,
