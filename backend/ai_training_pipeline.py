@@ -492,7 +492,11 @@ def _purge_after_holdout_start(
                 continue
         kept_self.append(r)
     kept_oc = []
+    from backend.services.training_sample_eligibility import sample_is_fit_eligible
+
     for r in outcome_rows:
+        if not sample_is_fit_eligible(r):
+            continue
         cut = cutoffs.get(_sym(r.get("symbol")))
         if cut is not None:
             closed = _utc_ms(r.get("closed_at_utc"))

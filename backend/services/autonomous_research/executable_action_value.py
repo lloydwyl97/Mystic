@@ -1,10 +1,13 @@
-"""Causal BUY, HOLD, and SELL action values for research.
+"""Causal BUY, HOLD, and SELL values for research.
 
-These values use only observations at or before the decision. They are not an
-order policy: nothing in the execution path imports this module.
+SELL is the executable exit now. HOLD is the expected outcome of staying,
+after the same exit cost once. A deteriorating path can make SELL worth more
+than HOLD. These values do not place orders.
 """
 
 from __future__ import annotations
+
+from backend.services.paper_position_management import verified_horizon_seconds
 
 
 def _past(points: list[tuple[float, float]], as_of: float) -> list[float]:
@@ -37,26 +40,70 @@ def liquidity_change(depth: list[tuple[float, float]], as_of: float) -> float | 
     return values[-1] / values[-2] - 1.0
 
 
+def _condition_path(
+    engine: str,
+    momentum: float | None,
+    depth_change: float | None,
+    volatility_change: float | None,
+    relative_strength: float | None,
+    regime_change: float | None,
+) -> float:
+    """SCALP weights the tape more. DAY weights regime and relative strength more."""
+    horizon = float(verified_horizon_seconds(engine))
+    short_w = min(1.0, 900.0 / horizon)
+    slow_w = min(1.0, horizon / 3600.0)
+    path = 0.0
+    if momentum is not None:
+        path += short_w * float(momentum)
+    if depth_change is not None:
+        path += short_w * float(depth_change)
+    if volatility_change is not None:
+        path -= short_w * float(volatility_change)
+    if relative_strength is not None:
+        path += slow_w * float(relative_strength)
+    if regime_change is not None:
+        path += slow_w * float(regime_change)
+    return path
+
+
 def action_values(
     *,
     forecast_net: float,
     round_trip_cost: float,
-    spread: float | None,
-    momentum: float | None,
-    open_net: float | None,
+    spread: float | None = None,
+    momentum: float | None = None,
+    depth_change: float | None = None,
+    volatility_change: float | None = None,
+    relative_strength: float | None = None,
+    regime_change: float | None = None,
+    open_net: float | None = None,
+    engine: str = "DAY_V2",
 ) -> dict[str, float]:
-    """Executable-cost action values. HOLD cash is zero when flat.
+    """Compare BUY with cash, and an open HOLD with an immediate SELL.
 
-    While a position is open, HOLD is the open net and SELL is that net minus
-    the remaining exit cost. None of these values place an order.
+    Fees and spread are each applied once. HOLD and SELL share that exit cost,
+    so the expected path is what makes one larger than the other.
     """
-    entry_cost = max(0.0, float(round_trip_cost))
-    half_cost = entry_cost / 2.0
-    spread_penalty = max(0.0, float(spread or 0.0))
-    momentum_tilt = float(momentum or 0.0)
-    buy = float(forecast_net) - entry_cost - spread_penalty + momentum_tilt
+    fees = max(0.0, float(round_trip_cost))
+    spread_cost = max(0.0, float(spread or 0.0))
+    path = _condition_path(engine, momentum, depth_change, volatility_change, relative_strength, regime_change)
+    buy = float(forecast_net) + path - fees - spread_cost
     if open_net is None:
         return {"BUY": buy, "HOLD": 0.0, "SELL": 0.0}
-    hold = float(open_net)
-    sell = hold - half_cost - spread_penalty
-    return {"BUY": buy, "HOLD": hold, "SELL": sell}
+    exit_cost = fees / 2.0 + spread_cost
+    marked = float(open_net)
+    return {"BUY": buy, "HOLD": marked + path - exit_cost, "SELL": marked - exit_cost}
+
+
+def sequential_account(episodes: list[dict[str, float | None]], *, starting_equity: float) -> dict[str, float]:
+    """Replay closed results for the adaptive arm, the structural arm, and cash.
+
+    A missing result adds nothing. This comparison does not authorize orders.
+    """
+    equity = {"adaptive": float(starting_equity), "structural": float(starting_equity), "cash": float(starting_equity)}
+    for episode in episodes:
+        for name in ("adaptive", "structural"):
+            result = episode.get(name)
+            if result is not None:
+                equity[name] += float(result)
+    return equity

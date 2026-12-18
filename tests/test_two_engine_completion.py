@@ -264,6 +264,25 @@ def test_fifo_matches_quantity_and_leaves_unmatched_sell(tmp_path):
     assert report["matched_qty"] == pytest.approx(0.001999)
     assert report["unmatched_sell_qty"] > 0
     assert report["paper_rows"] == 1
+
+    ordered = tmp_path / "order.db"
+    conn = sqlite3.connect(ordered)
+    conn.execute(
+        """
+        CREATE TABLE live_exchange_fills (
+            id INTEGER PRIMARY KEY,
+            symbol TEXT, side TEXT, executed_qty REAL, avg_fill_price REAL,
+            fee_amount REAL, fee_asset TEXT, exchange_order_id TEXT,
+            event_ts_exchange TEXT, event_ts_recorded TEXT, cost_quote REAL
+        )
+        """
+    )
+    conn.execute("INSERT INTO live_exchange_fills VALUES (1,'ETH/USDT','BUY',1,100,0,'USDT','buy-first','2026-01-01T00:00:02+00:00','2026-01-01T00:00:09+00:00',100)")
+    conn.execute("INSERT INTO live_exchange_fills VALUES (2,'ETH/USDT','BUY',1,200,0,'USDT','buy-second','2026-01-01T00:00:03+00:00','2026-01-01T00:00:01+00:00',200)")
+    conn.execute("INSERT INTO live_exchange_fills VALUES (3,'ETH/USDT','SELL',1,150,0,'USDT','sell','2026-01-01T00:00:04+00:00','2026-01-01T00:00:01+00:00',150)")
+    conn.commit()
+    conn.close()
+    assert fifo_exchange_performance(ordered)["realized_pnl"] == pytest.approx(50.0)
     conn = sqlite3.connect(db)
     changed = quarantine_ghost_rows(conn)
     conn.commit()
