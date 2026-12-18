@@ -574,6 +574,16 @@ def test_ten_dimension_regime_intelligence_causal_and_no_arbitrary_gates(tmp_pat
         assert -0.0020 <= cont_adj <= 0.0020
 
 
+def test_scalp_hold_observations_use_the_five_minute_grid(tmp_path: Path):
+    paper_db = tmp_path / "verified_paper_execution.db"
+    sqlite3.connect(paper_db).close()
+    aligned = 1_700_000_400
+    assert aligned % 300 == 0 and aligned % 900 != 0
+    assert record_bar_hold_observation(str(paper_db), engine_id="SCALP_V2", symbol="BTCUSDT", bar_open_ts=aligned, ref_price=100.0) is True
+    assert record_bar_hold_observation(str(paper_db), engine_id="SCALP_V2", symbol="BTCUSDT", bar_open_ts=aligned + 60, ref_price=100.0) is False
+    assert record_bar_hold_observation(str(paper_db), engine_id="DAY_V2", symbol="BTCUSDT", bar_open_ts=aligned, ref_price=100.0) is False
+
+
 def test_counterfactual_and_confirmed_execution_learning_strict_separation(tmp_path: Path):
     """Area 6, 9 & 11: Confirmed fills vs simulated counterfactuals are strictly segregated & idempotent."""
     mkt_db = _build_realistic_market_db(tmp_path / "mkt.db", n_15m=320)

@@ -105,8 +105,13 @@ def record_bar_hold_observation(
     ref_price: float,
     regime_label: str = "",
 ) -> bool:
-    """Record a 15m bar `HOLD` state (when no signal fired) for forward counterfactual resolution."""
-    if int(bar_open_ts) % 900 != 0 or not (math.isfinite(ref_price) and ref_price > 0):
+    """Record a HOLD state when no signal fired, for forward counterfactual resolution.
+
+    DAY observations stay on the 15-minute grid. SCALP observations are accepted
+    on the 5-minute grid so a five-minute opportunity is not dropped.
+    """
+    step = 300 if str(engine_id).upper() == "SCALP_V2" else 900
+    if int(bar_open_ts) % step != 0 or not (math.isfinite(ref_price) and ref_price > 0):
         return False
     norm = str(symbol or "").strip().upper().replace("-", "").replace("/", "")
     hold_id = f"HOLD:{engine_id}:{norm}:{int(bar_open_ts)}"

@@ -1322,7 +1322,8 @@ class VerifiedPaper:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
                 await self._candidate(engine, sig, resolve_ask, cfg, blocked)
-            if not self.structural and int(bar) % 900 == 0 and self.market.is_file() and self.market.stat().st_size > 0:
+            cadence = 300 if engine == SCALP else 900
+            if not self.structural and int(bar) % cadence == 0 and self.market.is_file() and self.market.stat().st_size > 0:
                 emitted_syms = {str(getattr(s, "symbol", "")) for s in structural}
                 if len(emitted_syms) < 4:
                     from backend.services.autonomous_research.counterfactual_learning import record_bar_hold_observation
