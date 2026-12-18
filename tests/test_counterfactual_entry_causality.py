@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from datetime import datetime, timezone
 from pathlib import Path
@@ -12,6 +13,7 @@ from backend.services.autonomous_research.counterfactual_learning import (
     ensure_counterfactual_tables,
     get_counterfactual_forecast_adjustment,
     rebuild_counterfactual_targets,
+    reconcile_counterfactual_execution,
     resolve_verified_paper_counterfactuals,
 )
 
@@ -27,7 +29,7 @@ def _market(path: Path) -> None:
         """
         CREATE TABLE decision_book_tape (
             id INTEGER PRIMARY KEY, ts_utc TEXT, symbol TEXT, best_bid REAL, best_ask REAL,
-            bid_qty_top5 REAL, ask_qty_top5 REAL, book_age_sec REAL, book_source TEXT
+            bid_qty_top5 REAL, ask_qty_top5 REAL, book_age_sec REAL, book_source TEXT, levels_json TEXT
         )
         """
     )
@@ -61,12 +63,32 @@ def test_executable_quote_round_trip_is_labeled_and_does_not_change_cash(tmp_pat
     _market(market)
     with sqlite3.connect(market) as db:
         db.execute(
-            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source) VALUES (?,?,?,?,?,?,?,?)",
-            (datetime.fromtimestamp(990, timezone.utc).isoformat(), "ETHUSDT", 99.0, 101.0, 5.0, 5.0, 0.2, "paper_executable_quote"),
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source, levels_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                datetime.fromtimestamp(990, timezone.utc).isoformat(),
+                "ETHUSDT",
+                99.0,
+                101.0,
+                5.0,
+                5.0,
+                0.2,
+                "paper_executable_quote",
+                json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}),
+            ),
         )
         db.execute(
-            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source) VALUES (?,?,?,?,?,?,?,?)",
-            (datetime.fromtimestamp(1060, timezone.utc).isoformat(), "ETHUSDT", 110.0, 111.0, 5.0, 5.0, 0.2, "paper_executable_quote"),
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source, levels_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (
+                datetime.fromtimestamp(1060, timezone.utc).isoformat(),
+                "ETHUSDT",
+                110.0,
+                111.0,
+                5.0,
+                5.0,
+                0.2,
+                "paper_executable_quote",
+                json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}),
+            ),
         )
     with sqlite3.connect(paper) as db:
         db.execute("CREATE TABLE paper_account (id INTEGER PRIMARY KEY, cash REAL, principal REAL)")
@@ -209,3 +231,122 @@ def test_displayed_size_below_the_probe_stays_a_quote_mark(tmp_path: Path) -> No
     marked = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
     assert marked is not None
     assert marked[2] == "observed_quote_mark"
+
+
+def _quote(db, ts, bid, ask, bid_qty, ask_qty, levels) -> None:
+    db.execute(
+        "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source, levels_json) VALUES (?,?,?,?,?,?,?,?,?)",
+        (datetime.fromtimestamp(ts, timezone.utc).isoformat(), "ETHUSDT", bid, ask, bid_qty, ask_qty, 0.2, "paper_executable_quote", levels),
+    )
+
+
+def test_best_level_shortfall_uses_deeper_prices_when_the_aggregate_can_fill(tmp_path: Path) -> None:
+    market = tmp_path / "levels.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.1, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 0.1], [130.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+    walked = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    touch_market = tmp_path / "touch.db"
+    _market(touch_market)
+    with sqlite3.connect(touch_market) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+    touch = _hypothetical_outcome(str(touch_market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert walked is not None and touch is not None
+    assert walked[2] == "size_executable_quote"
+    assert touch[2] == "size_executable_quote"
+    assert walked[0] < touch[0]
+
+
+def test_aggregate_quantity_without_level_prices_is_not_size_executable(tmp_path: Path) -> None:
+    market = tmp_path / "aggregate.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        db.execute(
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source) VALUES (?,?,?,?,?,?,?,?)",
+            (datetime.fromtimestamp(990, timezone.utc).isoformat(), "ETHUSDT", 99.0, 101.0, 5.0, 5.0, 0.2, "paper_executable_quote"),
+        )
+        db.execute(
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source) VALUES (?,?,?,?,?,?,?,?)",
+            (datetime.fromtimestamp(1060, timezone.utc).isoformat(), "ETHUSDT", 110.0, 111.0, 5.0, 5.0, 0.2, "paper_executable_quote"),
+        )
+    marked = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert marked is not None
+    assert marked[2] == "cumulative_top5_mark"
+
+
+def test_corrected_record_waits_for_its_availability_time(tmp_path: Path) -> None:
+    paper = tmp_path / "paper.db"
+    conn = sqlite3.connect(paper)
+    ensure_counterfactual_tables(conn)
+    for i in range(5):
+        conn.execute(
+            """
+            INSERT INTO paper_hold_observations (
+                hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec,
+                resolved_at, label_at, available_at, counterfactual_net_return, price_basis, outcome_source
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (f"h{i}", "DAY_V2", "SOLUSDT", 900 + i * 900, 100, 3600, 1000, 1000, 5000, 0.01, "size_executable_quote", "COUNTERFACTUAL_SIMULATED"),
+        )
+    conn.commit()
+    conn.close()
+    early, early_meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="DAY_V2", symbol="SOLUSDT", setup="VWAP_REVERSION", before_epoch=3000)
+    _late, late_meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="DAY_V2", symbol="SOLUSDT", setup="VWAP_REVERSION", before_epoch=6000)
+    assert early_meta["hold_samples"] == 0
+    assert early == 0.0
+    assert late_meta["hold_samples"] == 5
+    assert late_meta["hold_contribution"] != 0.0
+
+
+def test_previously_rebuilt_record_keeps_originals_and_recomputes_together(tmp_path: Path) -> None:
+    market = tmp_path / "market.db"
+    paper = tmp_path / "paper.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        db.execute(
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source) VALUES (?,?,?,?,?,?,?,?)",
+            (datetime.fromtimestamp(990, timezone.utc).isoformat(), "ETHUSDT", 99.0, 101.0, 5.0, 5.0, 0.2, "paper_executable_quote"),
+        )
+        db.execute(
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source) VALUES (?,?,?,?,?,?,?,?)",
+            (datetime.fromtimestamp(1060, timezone.utc).isoformat(), "ETHUSDT", 110.0, 111.0, 5.0, 5.0, 0.2, "paper_executable_quote"),
+        )
+    conn = sqlite3.connect(paper)
+    ensure_counterfactual_tables(conn)
+    conn.execute(
+        """
+        INSERT INTO paper_counterfactual_outcomes (
+            opportunity, engine_id, symbol, setup, decision_result, decision_at, horizon_sec,
+            resolved_at, label_at, counterfactual_net_return, price_basis, outcome_source,
+            original_net_return, original_price_basis, original_resolved_at
+        ) VALUES ('old','DAY_V2','ETHUSDT','VWAP_REVERSION','PAPER_VERIFIED_COOLDOWN',1000,60,1200,1200,0.5,'size_executable_quote','COUNTERFACTUAL_SIMULATED',0.2,'observed_bid_mark',1100)
+        """
+    )
+    conn.commit()
+    changed = reconcile_counterfactual_execution(conn, str(market), limit=10, migrated_at=9000)
+    conn.commit()
+    row = conn.execute(
+        """
+        SELECT original_net_return, original_price_basis, original_resolved_at,
+               prior_net_return, prior_price_basis, prior_label_at,
+               counterfactual_net_return, price_basis, label_at, available_at, outcome_source
+        FROM paper_counterfactual_outcomes
+        """
+    ).fetchone()
+    conn.close()
+    marked = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=1180)
+    assert changed == 1
+    assert marked is not None
+    assert row[0] == 0.2
+    assert row[1] == "observed_bid_mark"
+    assert row[2] == 1100
+    assert row[3] == 0.5
+    assert row[4] == "size_executable_quote"
+    assert row[5] == 1200
+    assert row[6] == marked[0]
+    assert row[7] == marked[2] == "cumulative_top5_mark"
+    assert row[8] == marked[1]
+    assert row[9] == 9000
+    assert row[10] == "COUNTERFACTUAL_SIMULATED"

@@ -465,6 +465,39 @@ EXECUTABLE_FILL_SOURCE = "paper_executable_fill"
 EXECUTABLE_BID_SOURCES = (EXECUTABLE_QUOTE_SOURCE, EXECUTABLE_BOOK_SOURCE, EXECUTABLE_FILL_SOURCE)
 
 
+def displayed_book_levels(levels, *, depth: int = 5) -> list[list[float]]:
+    """Best-first price and quantity pairs, limited to the displayed depth."""
+    out: list[list[float]] = []
+    for level in list(levels or [])[:depth]:
+        try:
+            price, qty = float(level[0]), float(level[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if price > 0 and qty > 0 and math.isfinite(price) and math.isfinite(qty):
+            out.append([price, qty])
+    return out
+
+
+def _levels_json(bid_levels, ask_levels) -> str | None:
+    bids = displayed_book_levels(bid_levels)
+    asks = displayed_book_levels(ask_levels)
+    if not bids and not asks:
+        return None
+    return json.dumps({"bids": bids, "asks": asks})
+
+
+def _stored_levels(raw) -> tuple[list, list]:
+    if not raw:
+        return [], []
+    try:
+        payload = json.loads(raw)
+    except json.JSONDecodeError:
+        return [], []
+    if not isinstance(payload, dict):
+        return [], []
+    return list(payload.get("bids") or []), list(payload.get("asks") or [])
+
+
 def record_paper_executable(
     db_path: str,
     *,
@@ -479,6 +512,8 @@ def record_paper_executable(
     bid_qty: float | None = None,
     ask_qty: float | None = None,
     book_age_sec: float | None = None,
+    bid_levels=None,
+    ask_levels=None,
 ) -> bool:
     """Persist one observed book or one confirmed fill. Never invents the missing side.
 
@@ -506,7 +541,11 @@ def record_paper_executable(
         stamp = datetime.fromtimestamp(float(ts), timezone.utc).isoformat()
         identity = f"{kind}|{opportunity}|{role}|{stamp}"
         _ensure_table_at(db_path)
+        levels_raw = _levels_json(bid_levels, ask_levels)
         with connect_rw(db_path) as conn:
+            cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({TABLE})")}
+            if "levels_json" not in cols:
+                conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN levels_json TEXT")
             existing = conn.execute(
                 f"SELECT 1 FROM {TABLE} WHERE book_source=? AND symbol=? AND extras_json=? LIMIT 1",
                 (kind, sym, identity),
@@ -526,8 +565,8 @@ def record_paper_executable(
                     best_bid, best_ask, mid, spread_pct,
                     bid_qty_top5, ask_qty_top5, imbalance_top5,
                     ofi_5s, agg_flow_imbalance_5s, microprice_pressure,
-                    book_source, book_age_sec, extras_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    book_source, book_age_sec, extras_json, levels_json
+                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
                 """,
                 (
                     stamp,
@@ -551,6 +590,7 @@ def record_paper_executable(
                     kind,
                     _num(book_age_sec),
                     identity,
+                    levels_raw,
                 ),
             )
         return True
@@ -588,7 +628,8 @@ def _ensure_table_at(db_path: str) -> None:
                 extras_json TEXT,
                 realized_close_net REAL,
                 realized_fill_net REAL,
-                labeled_at TEXT
+                labeled_at TEXT,
+                levels_json TEXT
             )
             """
         )
@@ -655,16 +696,28 @@ def observed_quote_bid_depth(
         hi = datetime.fromtimestamp(float(end), timezone.utc).isoformat()
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
         try:
-            row = conn.execute(
-                f"""
-                SELECT ts_utc, best_bid, bid_qty_top5
-                FROM {TABLE}
-                WHERE book_source=? AND symbol=? AND best_bid>0
-                  AND ts_utc>=? AND ts_utc<=?
-                ORDER BY ts_utc, id LIMIT 1
-                """,
-                (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
-            ).fetchone()
+            try:
+                row = conn.execute(
+                    f"""
+                    SELECT ts_utc, best_bid, bid_qty_top5, levels_json
+                    FROM {TABLE}
+                    WHERE book_source=? AND symbol=? AND best_bid>0
+                      AND ts_utc>=? AND ts_utc<=?
+                    ORDER BY ts_utc, id LIMIT 1
+                    """,
+                    (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = conn.execute(
+                    f"""
+                    SELECT ts_utc, best_bid, bid_qty_top5, NULL
+                    FROM {TABLE}
+                    WHERE book_source=? AND symbol=? AND best_bid>0
+                      AND ts_utc>=? AND ts_utc<=?
+                    ORDER BY ts_utc, id LIMIT 1
+                    """,
+                    (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
+                ).fetchone()
         finally:
             conn.close()
         if not row:
@@ -672,11 +725,12 @@ def observed_quote_bid_depth(
         stamp = datetime.fromisoformat(str(row[0])).timestamp()
         bid = float(row[1])
         qty = None if row[2] is None else float(row[2])
+        _bids, _asks = _stored_levels(row[3])
         if not (start <= stamp <= end and math.isfinite(bid) and bid > 0):
             return None
         if qty is not None and not math.isfinite(qty):
             qty = None
-        return {"bid": bid, "ts": stamp, "bid_qty": qty if qty is not None else float("nan")}
+        return {"bid": bid, "ts": stamp, "bid_qty": qty if qty is not None else float("nan"), "bid_levels": _bids, "ask_levels": _asks}
     except (sqlite3.Error, TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -703,16 +757,28 @@ def observed_decision_ask(
         hi = datetime.fromtimestamp(moment, timezone.utc).isoformat()
         conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5)
         try:
-            row = conn.execute(
-                f"""
-                SELECT ts_utc, best_bid, best_ask, ask_qty_top5, book_age_sec
-                FROM {TABLE}
-                WHERE book_source=? AND symbol=? AND best_ask>0 AND best_bid>0
-                  AND ts_utc>=? AND ts_utc<=?
-                ORDER BY ts_utc DESC, id DESC LIMIT 1
-                """,
-                (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
-            ).fetchone()
+            try:
+                row = conn.execute(
+                    f"""
+                    SELECT ts_utc, best_bid, best_ask, ask_qty_top5, book_age_sec, levels_json
+                    FROM {TABLE}
+                    WHERE book_source=? AND symbol=? AND best_ask>0 AND best_bid>0
+                      AND ts_utc>=? AND ts_utc<=?
+                    ORDER BY ts_utc DESC, id DESC LIMIT 1
+                    """,
+                    (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
+                ).fetchone()
+            except sqlite3.OperationalError:
+                row = conn.execute(
+                    f"""
+                    SELECT ts_utc, best_bid, best_ask, ask_qty_top5, book_age_sec, NULL
+                    FROM {TABLE}
+                    WHERE book_source=? AND symbol=? AND best_ask>0 AND best_bid>0
+                      AND ts_utc>=? AND ts_utc<=?
+                    ORDER BY ts_utc DESC, id DESC LIMIT 1
+                    """,
+                    (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
+                ).fetchone()
         finally:
             conn.close()
         if not row:
@@ -732,7 +798,16 @@ def observed_decision_ask(
         spread = (ask - bid) / mid if mid > 0 else None
         if spread is None or spread > 0.02:
             return None
-        return {"ask": ask, "bid": bid, "ts": stamp, "spread": float(spread), "ask_qty": qty}
+        bids, asks = _stored_levels(row[5])
+        return {
+            "ask": ask,
+            "bid": bid,
+            "ts": stamp,
+            "spread": float(spread),
+            "ask_qty": qty,
+            "bid_levels": bids,
+            "ask_levels": asks,
+        }
     except (sqlite3.Error, TypeError, ValueError, OSError, OverflowError):
         return None
 

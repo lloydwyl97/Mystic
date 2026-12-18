@@ -168,6 +168,44 @@ def test_continuation_is_recorded_without_being_added_to_the_posterior(tmp_path,
     assert audit["sol"]["continuation_rank_pull"] < 0
 
 
+def test_hold_learning_contribution_changes_the_priority_score(tmp_path, monkeypatch):
+    learning = tmp_path / "learning.db"
+    paper_db = tmp_path / "paper.db"
+    paper_db.write_bytes(b"paper")
+    decision = 1796000100
+    eth = SimpleNamespace(symbol="ETHUSDT", opportunity_id="eth", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, score=0.0, engine_id="DAY_V2", close_price=100.0)
+    with closing(sqlite3.connect(learning)) as db, db:
+        db.executescript(FORECAST_SCHEMA)
+        model = json.dumps({paper.PAPER_POSTERIOR: {"n": 1, "training_ids": ["trained"], "estimate": -0.02, "predictive_sd": 0.05}})
+        db.execute(
+            "INSERT INTO adaptive_predecision VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            (paper.FORECAST_SPEC, "DAY", "ETH", decision, decision - 60, decision - 20, decision - 1, "[]", 0.02, model, "[]", "digest"),
+        )
+
+    def fake(_path, *, engine_id, symbol, setup, before_epoch):
+        from backend.services.autonomous_research.counterfactual_learning import _adjustment_meta
+
+        meta = _adjustment_meta()
+        meta["hold_samples"] = 8
+        meta["hold_contribution"] = 0.0001
+        meta["unbounded_adjustment"] = 0.0001
+        meta["capped_adjustment"] = 0.0001
+        return 0.0001, meta
+
+    monkeypatch.setattr(
+        "backend.services.autonomous_research.counterfactual_learning.get_counterfactual_forecast_adjustment",
+        fake,
+    )
+    _policy, _order, audit = paper._paper_priority(learning, [eth], decision, paper_path=paper_db)
+    held = audit["eth"]
+    assert held["hold_learning_samples"] == 8
+    assert held["hold_learning_contribution"] == 0.0001
+    assert held["hold_learning_lineage"] == "size_executable_hold_v1"
+    assert held["adjustment_cap"] == 0.00035
+    assert held["adjustment_after_cap"] == 0.0001
+    assert abs(held["expected_net"] - (held["posterior_estimate"] + held["hold_learning_contribution"])) < 1e-12
+
+
 def test_high_watermark_does_not_fall_when_equity_drops(tmp_path) -> None:
     market = tmp_path / "market.db"
     market.write_bytes(b"")

@@ -27,7 +27,9 @@ HYPOTHETICAL_NOTIONAL = 62.5
 ADJUSTMENT_CAP = 0.00035
 SIZE_EXECUTABLE_BASIS = "size_executable_quote"
 OBSERVED_QUOTE_BASIS = "observed_quote_mark"
+CUMULATIVE_TOP5_BASIS = "cumulative_top5_mark"
 HOLD_LEARNING_LINEAGE = "size_executable_hold_v1"
+EXECUTION_REVISION = 2
 
 COUNTERFACTUAL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_counterfactual_outcomes (
@@ -105,6 +107,16 @@ def ensure_counterfactual_tables(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN original_resolved_at REAL")
         if "label_at" not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN label_at REAL")
+        if "available_at" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN available_at REAL")
+        if "prior_net_return" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN prior_net_return REAL")
+        if "prior_price_basis" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN prior_price_basis TEXT")
+        if "prior_label_at" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN prior_label_at REAL")
+        if "execution_revision" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN execution_revision INTEGER")
 
 
 def record_bar_hold_observation(
@@ -334,6 +346,57 @@ def _entry_ref_price(market_db_path: str, symbol: str, decision_ts: float) -> fl
     return best_px
 
 
+def _clean_levels(levels, *, buy: bool) -> list[tuple[float, float]]:
+    rows: list[tuple[float, float]] = []
+    for level in list(levels or [])[:5]:
+        try:
+            price, qty = float(level[0]), float(level[1])
+        except (TypeError, ValueError, IndexError):
+            continue
+        if price > 0 and qty > 0 and math.isfinite(price) and math.isfinite(qty):
+            rows.append((price, qty))
+    rows.sort(key=lambda item: item[0] if buy else -item[0])
+    return rows
+
+
+def _walk_quote_notional(levels, notional: float) -> tuple[float, float] | None:
+    """Average ask and base quantity bought with ``notional`` quote currency."""
+    rows = _clean_levels(levels, buy=True)
+    if not rows or notional <= 0:
+        return None
+    remaining = float(notional)
+    base = 0.0
+    spent = 0.0
+    for price, qty in rows:
+        take = min(remaining, price * qty)
+        base += take / price
+        spent += take
+        remaining -= take
+        if remaining <= 1e-8:
+            break
+    if remaining > 1e-6 or base <= 0:
+        return None
+    return spent / base, base
+
+
+def _walk_base_quantity(levels, base_qty: float) -> float | None:
+    """Average bid received for selling ``base_qty``."""
+    rows = _clean_levels(levels, buy=False)
+    if not rows or base_qty <= 0:
+        return None
+    remaining = float(base_qty)
+    proceeds = 0.0
+    for price, qty in rows:
+        take = min(remaining, qty)
+        proceeds += take * price
+        remaining -= take
+        if remaining <= 1e-12:
+            break
+    if remaining > 1e-8 or proceeds <= 0:
+        return None
+    return proceeds / float(base_qty)
+
+
 def _quote_net(entry: float, bid: float, *, quantity: float, entry_fee: float) -> float | None:
     """Net return from a displayed ask to a later displayed bid, after both taker fees."""
     from backend.config.trading_economics import TAKER_FEE
@@ -356,9 +419,10 @@ def _hypothetical_outcome(
 ) -> tuple[float, float, str] | None:
     """Hypothetical long return.
 
-    ``size_executable_quote`` requires the displayed ask and bid quantities to
-    cover the probe. ``observed_quote_mark`` is the same prices without that
-    size. Neither is a confirmed fill. Candle prices stay approximate.
+    ``size_executable_quote`` walks stored price levels on both sides for the
+    probe notional. Cumulative five-level size without those prices is
+    ``cumulative_top5_mark`` and is not an executable fill. A touch quote that
+    cannot cover the probe is ``observed_quote_mark``.
     """
     from backend.config.trading_economics import TAKER_FEE
     from backend.services.decision_book_tape import observed_decision_ask, observed_quote_bid_depth
@@ -374,13 +438,25 @@ def _hypothetical_outcome(
         entry = float(quote["ask"])
         quantity = HYPOTHETICAL_NOTIONAL / entry
         entry_fee = HYPOTHETICAL_NOTIONAL * float(TAKER_FEE)
-        net = _quote_net(entry, float(depth["bid"]), quantity=quantity, entry_fee=entry_fee)
-        if net is not None:
-            entry_qty = float(quote["ask_qty"])
-            exit_qty = float(depth["bid_qty"])
-            size_ok = math.isfinite(entry_qty) and math.isfinite(exit_qty) and entry_qty >= quantity and exit_qty >= quantity
-            basis = SIZE_EXECUTABLE_BASIS if size_ok else OBSERVED_QUOTE_BASIS
-            return float(net), float(depth["ts"]), basis
+        ask_levels = quote.get("ask_levels") or []
+        bid_levels = depth.get("bid_levels") or []
+        if ask_levels and bid_levels:
+            walked = _walk_quote_notional(ask_levels, HYPOTHETICAL_NOTIONAL)
+            exit_px = _walk_base_quantity(bid_levels, walked[1]) if walked is not None else None
+            if walked is not None and exit_px is not None:
+                net = _quote_net(walked[0], exit_px, quantity=walked[1], entry_fee=entry_fee)
+                if net is not None:
+                    return float(net), float(depth["ts"]), SIZE_EXECUTABLE_BASIS
+            touch = _quote_net(entry, float(depth["bid"]), quantity=quantity, entry_fee=entry_fee)
+            if touch is not None:
+                return float(touch), float(depth["ts"]), OBSERVED_QUOTE_BASIS
+        touch = _quote_net(entry, float(depth["bid"]), quantity=quantity, entry_fee=entry_fee)
+        if touch is not None:
+            ask_qty = float(quote.get("ask_qty") or float("nan"))
+            bid_qty = float(depth.get("bid_qty") or float("nan"))
+            aggregate_covers = math.isfinite(ask_qty) and math.isfinite(bid_qty) and ask_qty * entry >= HYPOTHETICAL_NOTIONAL and bid_qty >= quantity
+            basis = CUMULATIVE_TOP5_BASIS if aggregate_covers else OBSERVED_QUOTE_BASIS
+            return float(touch), float(depth["ts"]), basis
     entry = None if quote is None else float(quote["ask"])
     entry_source = OBSERVED_QUOTE_BASIS if entry is not None else "approximate_1m_close"
     if entry is None:
@@ -550,6 +626,8 @@ def resolve_verified_paper_counterfactuals(
                         float(cf_net),
                         basis_tag,
                         float(label_ts),
+                        float(label_ts),
+                        EXECUTION_REVISION,
                     )
                 )
             if to_insert:
@@ -559,8 +637,8 @@ def resolve_verified_paper_counterfactuals(
                         INSERT OR IGNORE INTO paper_counterfactual_outcomes (
                             opportunity, engine_id, symbol, setup, decision_result,
                             decision_at, horizon_sec, resolved_at, counterfactual_net_return,
-                            price_basis, label_at, outcome_source
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
+                            price_basis, label_at, available_at, execution_revision, outcome_source
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
                         """,
                         to_insert,
                     )
@@ -600,13 +678,13 @@ def resolve_verified_paper_counterfactuals(
             if marked is None:
                 continue
             cf_net, label_ts, basis_tag = marked
-            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), str(hrow["hold_id"])))
+            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), float(label_ts), EXECUTION_REVISION, str(hrow["hold_id"])))
         if hold_updates:
             with pconn:
                 pconn.executemany(
                     """
                     UPDATE paper_hold_observations
-                    SET resolved_at=?, counterfactual_net_return=?, price_basis=?, label_at=?
+                    SET resolved_at=?, counterfactual_net_return=?, price_basis=?, label_at=?, available_at=?, execution_revision=?
                     WHERE hold_id=?
                     """,
                     hold_updates,
@@ -614,7 +692,7 @@ def resolve_verified_paper_counterfactuals(
             resolved_holds = len(hold_updates)
         with pconn:
             rebuild_counterfactual_targets(pconn, market_db_path, limit=max(1, int(max_batch)))
-            stamp_counterfactual_availability(pconn, market_db_path, limit=max(1, int(max_batch)))
+            reconcile_counterfactual_execution(pconn, market_db_path, limit=max(1, int(max_batch)), migrated_at=moment)
     except sqlite3.Error:
         pass
     finally:
@@ -696,23 +774,32 @@ def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str
     return updated
 
 
-def stamp_counterfactual_availability(conn: sqlite3.Connection, market_db_path: str, *, limit: int = 200) -> int:
-    """Record the observation time of an already stored target without moving the original clock.
+def reconcile_counterfactual_execution(
+    conn: sqlite3.Connection,
+    market_db_path: str,
+    *,
+    limit: int = 200,
+    migrated_at: float | None = None,
+) -> int:
+    """Recompute return, basis, and label together. Keep the earlier record.
 
-    Learning reads ``label_at``. A corrected exit print that is later than the
-    stored resolution cannot be used before that print existed.
+    ``label_at`` is the market observation. ``available_at`` is when this
+    corrected record may enter a learning decision. Original provenance is left
+    in place. The values being replaced are copied into ``prior_*`` once.
     """
     ensure_counterfactual_tables(conn)
     conn.row_factory = sqlite3.Row
+    moment = float(time.time() if migrated_at is None else migrated_at)
     updated = 0
     specs = (
         (
             "paper_counterfactual_outcomes",
             "opportunity",
             """
-            SELECT opportunity, symbol, decision_at, horizon_sec, resolved_at, price_basis
+            SELECT opportunity, symbol, decision_at, horizon_sec, resolved_at, label_at,
+                   counterfactual_net_return, price_basis
             FROM paper_counterfactual_outcomes
-            WHERE label_at IS NULL
+            WHERE COALESCE(execution_revision, 0) < ?
             ORDER BY decision_at ASC
             LIMIT ?
             """,
@@ -721,16 +808,17 @@ def stamp_counterfactual_availability(conn: sqlite3.Connection, market_db_path: 
             "paper_hold_observations",
             "hold_id",
             """
-            SELECT hold_id, symbol, bar_open_ts + 60.0 AS decision_at, horizon_sec, resolved_at, price_basis
+            SELECT hold_id, symbol, bar_open_ts + 60.0 AS decision_at, horizon_sec, resolved_at, label_at,
+                   counterfactual_net_return, price_basis
             FROM paper_hold_observations
-            WHERE resolved_at IS NOT NULL AND label_at IS NULL
+            WHERE resolved_at IS NOT NULL AND COALESCE(execution_revision, 0) < ?
             ORDER BY bar_open_ts ASC
             LIMIT ?
             """,
         ),
     )
     for table, key_name, query in specs:
-        rows = conn.execute(query, (int(limit),)).fetchall()
+        rows = conn.execute(query, (EXECUTION_REVISION, int(limit))).fetchall()
         for row in rows:
             marked = _hypothetical_outcome(
                 market_db_path,
@@ -739,18 +827,47 @@ def stamp_counterfactual_availability(conn: sqlite3.Connection, market_db_path: 
                 horizon_sec=int(row["horizon_sec"]),
                 before=float(row["decision_at"]) + int(row["horizon_sec"]) + 120.0,
             )
-            label = float(row["resolved_at"]) if marked is None else float(marked[1])
-            basis = row["price_basis"] if marked is None else marked[2]
+            observed = float(row["label_at"]) if row["label_at"] is not None else float(row["resolved_at"])
+            if marked is None:
+                net = row["counterfactual_net_return"]
+                label = observed
+                basis = row["price_basis"] or "preserved_unrebuilt"
+            else:
+                net, label, basis = marked
+            available = float(label) if basis == SIZE_EXECUTABLE_BASIS else moment
             conn.execute(
                 f"""
                 UPDATE {table}
-                SET original_resolved_at=COALESCE(original_resolved_at, resolved_at), label_at=?, price_basis=?
-                WHERE {key_name}=? AND label_at IS NULL
+                SET prior_net_return=COALESCE(prior_net_return, ?),
+                    prior_price_basis=COALESCE(prior_price_basis, ?),
+                    prior_label_at=COALESCE(prior_label_at, ?),
+                    counterfactual_net_return=?,
+                    price_basis=?,
+                    label_at=?,
+                    available_at=?,
+                    execution_revision=?
+                WHERE {key_name}=? AND COALESCE(execution_revision, 0) < ?
                 """,
-                (label, basis, row[key_name]),
+                (
+                    row["counterfactual_net_return"],
+                    row["price_basis"],
+                    observed,
+                    net,
+                    basis,
+                    float(label),
+                    available,
+                    EXECUTION_REVISION,
+                    row[key_name],
+                    EXECUTION_REVISION,
+                ),
             )
             updated += 1
     return updated
+
+
+def stamp_counterfactual_availability(conn: sqlite3.Connection, market_db_path: str, *, limit: int = 200) -> int:
+    """Compatibility wrapper. The consistent recompute is ``reconcile_counterfactual_execution``."""
+    return reconcile_counterfactual_execution(conn, market_db_path, limit=limit)
 
 
 def _adjustment_meta() -> dict[str, Any]:
@@ -769,7 +886,7 @@ def _adjustment_meta() -> dict[str, Any]:
         "adjustment_cap": ADJUSTMENT_CAP,
         "cap_applied": False,
         "hold_lineage": HOLD_LEARNING_LINEAGE,
-        "learning_clock": "label_at",
+        "learning_clock": "available_at",
     }
 
 
@@ -816,7 +933,7 @@ def get_counterfactual_forecast_adjustment(
                 shrink = len(ferrs) / (len(ferrs) + 8.0)
                 confirmed_component = 0.35 * shrink * mean_err
 
-        clock = "COALESCE(label_at, resolved_at)"
+        clock = "COALESCE(available_at, label_at, resolved_at)"
         if "paper_counterfactual_outcomes" in tables:
             cf_rows = conn.execute(
                 f"""

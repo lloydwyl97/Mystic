@@ -1205,6 +1205,8 @@ class VerifiedPaper:
                     source="paper_executable_quote",
                     bid_qty=_book_liquidity(book.bids),
                     ask_qty=_book_liquidity(book.asks),
+                    bid_levels=book.bids,
+                    ask_levels=book.asks,
                     book_age_sec=(float(freshness["book_age_ms"]) / 1000.0 if freshness.get("book_age_ms") is not None else None),
                 )
             except Exception:
@@ -1251,6 +1253,8 @@ class VerifiedPaper:
                     source="paper_executable_quote",
                     bid_qty=_book_liquidity(book.bids),
                     ask_qty=_book_liquidity(book.asks),
+                    bid_levels=book.bids,
+                    ask_levels=book.asks,
                     book_age_sec=freshness["book_age_ms"] / 1000.0,
                 ):
                     stored += 1
@@ -1600,6 +1604,8 @@ class VerifiedPaper:
                     source="paper_executable_quote",
                     bid_qty=_book_liquidity(book.bids),
                     ask_qty=_book_liquidity(book.asks),
+                    bid_levels=book.bids,
+                    ask_levels=book.asks,
                     book_age_sec=freshness["book_age_ms"] / 1000.0,
                 )
             except Exception:
