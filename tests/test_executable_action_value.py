@@ -17,6 +17,9 @@ def _samples(depth: float, forward: float, n: int = 24) -> list[dict]:
             "momentum": -0.01,
             "available_at": 20.0,
             "label_at": 10.0,
+            "decision_at": 1.0,
+            "outcome_revision": 1,
+            "outcome_revision_current": 1,
             "engine": "SCALP_V2",
             "symbol": "ETHUSDT",
             "horizon_sec": 1800,
@@ -44,6 +47,9 @@ def test_a_learned_deterioration_can_prefer_selling():
                 "momentum": momentum,
                 "available_at": 5.0,
                 "label_at": 1.0,
+                "decision_at": 1.0,
+                "outcome_revision": 1,
+                "outcome_revision_current": 1,
                 "engine": "SCALP_V2",
                 "symbol": "ETHUSDT",
                 "horizon_sec": 1800,
@@ -120,6 +126,9 @@ def test_a_missing_clock_and_the_other_engine_do_not_enter_the_fit():
             "horizon_sec": 3600,
             "available_at": 5.0,
             "label_at": 1.0,
+            "decision_at": 1.0,
+            "outcome_revision": 1,
+            "outcome_revision_current": 1,
             "complete": True,
         }
         for _ in range(24)
@@ -128,7 +137,19 @@ def test_a_missing_clock_and_the_other_engine_do_not_enter_the_fit():
         *day_rows,
         {"forward_return": 9.0, "spread": 0.001, "engine": "SCALP_V2", "symbol": "ETHUSDT", "horizon_sec": 1800, "available_at": 5.0, "label_at": 1.0, "complete": True},
         {"forward_return": 9.0, "spread": 0.001, "engine": "DAY_V2", "symbol": "BTCUSDT", "horizon_sec": 3600},
-        {"forward_return": 9.0, "spread": 0.001, "symbol": "BTCUSDT", "horizon_sec": 3600, "available_at": 5.0, "label_at": 1.0},
+        {
+            "forward_return": 9.0,
+            "spread": 0.001,
+            "engine": "DAY_V2",
+            "symbol": "BTCUSDT",
+            "horizon_sec": 3600,
+            "available_at": 5.0,
+            "label_at": 1.0,
+            "decision_at": 1.0,
+            "outcome_revision": 1,
+            "outcome_revision_current": 2,
+            "complete": True,
+        },
     ]
     assert fit_horizon_calibration(mixed, engine="SCALP_V2")["ready"] is False
     day = fit_horizon_calibration(mixed, engine="DAY_V2")
@@ -179,6 +200,9 @@ def test_a_research_sell_does_not_close_the_adaptive_position():
                 "momentum": momentum,
                 "available_at": 5.0,
                 "label_at": 1.0,
+                "decision_at": 1.0,
+                "outcome_revision": 1,
+                "outcome_revision_current": 1,
                 "engine": "DAY_V2",
                 "symbol": "BTCUSDT",
                 "horizon_sec": 3600,
@@ -245,3 +269,44 @@ def test_each_engine_reads_its_own_liquidity_horizon_and_a_miss_stops_out():
     stopped = [row for row in result["outcomes"] if row.get("engine") == "SCALP_V2" and row.get("symbol") == "SOLUSDT"]
     assert stopped and stopped[0]["label_at"] == 71.0
     assert stopped[0]["available_at"] == 201.0
+    assert stopped[0]["decision_at"] is not None
+    assert stopped[0]["outcome_revision"] == stopped[0]["outcome_revision_current"]
+
+
+def test_a_miss_does_not_take_a_real_buy_and_current_features_can_sell():
+    thin = {"bids": [(100.0, 5.0)], "asks": [(100.0, 0.2)], "spread": 0.001}
+    event = {"ts": 10.0, "received_at": 11.0, "books": {"BTCUSDT": thin}, "adaptive": {"SCALP_V2": {"BTCUSDT": True}}}
+    bought = simulate_executable_policy([event], policy="adaptive", starting_cash=1000.0, notional=500.0)
+    assert abs(bought["trades"][0]["qty"] - 0.2) < 1e-9
+    samples = []
+    for momentum, forward in ((-0.02, -0.03), (0.02, 0.03)):
+        samples.extend(
+            {
+                "forward_return": forward,
+                "spread": 0.001,
+                "momentum": momentum,
+                "available_at": 5.0,
+                "label_at": 1.0,
+                "decision_at": 1.0,
+                "outcome_revision": 1,
+                "outcome_revision_current": 1,
+                "engine": "DAY_V2",
+                "symbol": "BTCUSDT",
+                "horizon_sec": 3600,
+                "complete": True,
+            }
+            for _ in range(16)
+        )
+    model = fit_horizon_calibration(samples, engine="DAY_V2")
+    flat = {"bids": [(100.0, 5.0)], "asks": [(100.1, 5.0)], "spread": 0.001}
+    opened = {"ts": 10.0, "received_at": 11.0, "books": {"BTCUSDT": flat}, "features": {"BTCUSDT": {"momentum": 0.02}}, "adaptive": {"DAY_V2": {"BTCUSDT": True}}}
+    deteriorated = {"ts": 70.0, "received_at": 71.0, "books": {"BTCUSDT": flat}, "features": {"BTCUSDT": {"momentum": -0.02}}}
+    held = simulate_executable_policy([opened, deteriorated], policy="calibrated", starting_cash=1000.0, notional=50.0, calibrations={"DAY_V2": model}, freeze=True)
+    assert any(trade["side"] == "SELL" and trade["ts"] == 71.0 for trade in held["trades"])
+    same = {"ts": 70.0, "received_at": 71.0, "books": {"BTCUSDT": flat}, "features": {"BTCUSDT": {"momentum": 0.02}}}
+    kept = simulate_executable_policy([opened, same], policy="calibrated", starting_cash=1000.0, notional=50.0, calibrations={"DAY_V2": model}, freeze=True)
+    assert not any(trade["side"] == "SELL" for trade in kept["trades"])
+    values = action_values(round_trip_cost=0.0004, spread=0.001, open_net=0.01, momentum=-0.02, calibration=model, engine="DAY_V2")
+    assert values is not None
+    assert values["SELL"] == 0.01
+    assert values["HOLD"] < values["SELL"]

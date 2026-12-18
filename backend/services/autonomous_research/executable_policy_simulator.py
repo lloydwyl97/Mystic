@@ -155,29 +155,56 @@ def authorized_buy_quantity(
     return quantity
 
 
-def _sample(position: dict, *, forward_return: float, spread: float, label_at: float) -> dict:
+OUTCOME_REVISION = 1
+
+
+def _sample(position: dict, *, features: dict, forward_return: float, spread: float, decision_at: float, label_at: float) -> dict:
     return {
         "engine": position["engine"],
         "symbol": position["symbol"],
         "horizon_sec": position["horizon"],
-        "decision_at": position["opened"],
+        "decision_at": decision_at,
         "forward_return": forward_return,
         "spread": spread,
         "label_at": label_at,
         "available_at": None,
         "complete": True,
-        "outcome_revision": 1,
-        **position["features"],
+        "outcome_revision": OUTCOME_REVISION,
+        "outcome_revision_current": OUTCOME_REVISION,
+        **features,
     }
 
 
-def _finished(position: dict, spread: float | None, label_at: float) -> dict | None:
-    """One outcome for a fully closed decision. A partial slice is not a sample."""
+def _liquidation_net(position: dict, sold: tuple[float, float] | None) -> float | None:
+    """Net of the whole decision if the remainder is liquidated on this book."""
+    original = float(position.get("original_cost") or 0.0)
+    if sold is None or original <= 0 or float(position.get("qty") or 0.0) <= 0:
+        return None
+    filled, price = sold
+    proceeds = filled * price * (1.0 - TAKER_FEE)
+    unsold = float(position["cost"]) * (1.0 - filled / float(position["qty"]))
+    realized = float(position.get("realized_proceeds") or 0.0)
+    return (realized + proceeds + unsold - original) / original
+
+
+def _finished(position: dict, spread: float | None, label_at: float) -> list[dict]:
+    """Incremental outcomes for every held observation. A partial slice is not a sample."""
     original = float(position.get("original_cost") or 0.0)
     if spread is None or original <= 0 or float(position.get("qty") or 0.0) > 1e-12:
-        return None
-    proceeds = float(position.get("realized_proceeds") or 0.0)
-    return _sample(position, forward_return=(proceeds - original) / original, spread=float(spread), label_at=label_at)
+        return []
+    final = (float(position.get("realized_proceeds") or 0.0) - original) / original
+    observations = position.get("observations") or [{"features": position["features"], "baseline": 0.0, "decision_at": position["opened"]}]
+    return [
+        _sample(
+            position,
+            features=observation["features"],
+            forward_return=final - float(observation["baseline"]),
+            spread=float(spread),
+            decision_at=float(observation["decision_at"]),
+            label_at=label_at,
+        )
+        for observation in observations
+    ]
 
 
 def simulate_executable_policy(
@@ -259,8 +286,9 @@ def simulate_executable_policy(
                 features = _features(event, symbol, engine, now)
                 if position is not None and book and book.get("bids"):
                     sold_mark = _walk(book["bids"], position["qty"], buy=False)
-                    if sold_mark is not None and position["cost"] > 0:
-                        position["open_net"] = sold_mark[0] * sold_mark[1] * (1.0 - TAKER_FEE) / position["cost"] - 1.0
+                    baseline = _liquidation_net(position, sold_mark)
+                    if baseline is not None:
+                        position["open_net"] = baseline
                     touch = book["bids"][0][0]
                     if touch > 0:
                         position["worst"] = min(float(position.get("worst", touch)), float(touch))
@@ -271,19 +299,21 @@ def simulate_executable_policy(
                         spread = spread_ratio(float(touch), float(book["asks"][0][0]))
                     values = (
                         None
-                        if spread is None
+                        if spread is None or baseline is None
                         else action_values(
                             round_trip_cost=2.0 * TAKER_FEE,
                             spread=spread,
-                            open_net=position.get("open_net"),
+                            open_net=baseline,
                             calibration=model,
                             engine=engine,
-                            **position["features"],
+                            **features,
                         )
                     )
                     protective = adverse >= _catastrophic_pct(engine)
                     research_exit = policy == "calibrated" and values is not None and values["SELL"] > values["HOLD"]
                     exit_now = protective or now - float(position["opened"]) >= horizon or research_exit
+                    if not exit_now and baseline is not None:
+                        position.setdefault("observations", []).append({"features": dict(features), "baseline": baseline, "decision_at": now})
                     if exit_now:
                         sold = _walk(book["bids"], position["qty"], buy=False)
                         if sold is not None:
@@ -300,8 +330,8 @@ def simulate_executable_policy(
                             if position["qty"] <= 1e-12 or position["cost"] <= 1e-8:
                                 position["qty"] = 0.0
                                 finished = _finished(position, None if spread is None else float(spread), now)
-                                if finished is not None:
-                                    pending_misses.append({"outcome": finished})
+                                if finished:
+                                    pending_misses.append({"outcomes": finished})
                                 last_exit[key] = now
                                 del positions[key]
                     continue
@@ -348,7 +378,6 @@ def simulate_executable_policy(
                 if bought is None:
                     continue
                 qty, price = bought
-                book["asks"] = _consume(book["asks"], qty)
                 cost = qty * price * (1.0 + TAKER_FEE)
                 if cost > cash + 1e-9:
                     continue
@@ -364,22 +393,28 @@ def simulate_executable_policy(
                     "opened": now,
                     "entry_price": price,
                     "worst": price,
+                    "observations": [{"features": dict(features), "baseline": 0.0, "decision_at": now}],
                 }
                 if not take:
                     pending_misses.append(record)
                     continue
+                book["asks"] = _consume(book["asks"], qty)
                 cash -= cost
                 positions[key] = {**record, "open_net": 0.0}
                 trades.append({"engine": engine, "symbol": symbol, "side": "BUY", "net": 0.0, "ts": now, "qty": qty, "fee": qty * price * TAKER_FEE})
         still_pending = []
         for miss in pending_misses:
-            if miss.get("outcome") is not None:
-                if now > float(miss["outcome"]["label_at"]):
-                    done = dict(miss["outcome"])
-                    done["available_at"] = now
-                    learned.append(done)
-                else:
-                    still_pending.append(miss)
+            if miss.get("outcomes"):
+                waiting = []
+                for outcome in miss["outcomes"]:
+                    if now > float(outcome["label_at"]):
+                        done = dict(outcome)
+                        done["available_at"] = now
+                        learned.append(done)
+                    else:
+                        waiting.append(outcome)
+                if waiting:
+                    still_pending.append({"outcomes": waiting})
                 continue
             book = books.get(miss["symbol"])
             if book is None or not book.get("bids"):
@@ -392,9 +427,14 @@ def simulate_executable_policy(
             adverse = (entry_price - float(miss.get("worst", entry_price))) / entry_price if entry_price > 0 else 0.0
             due = adverse >= _catastrophic_pct(miss["engine"]) or now >= float(miss["opened"]) + float(miss["horizon"])
             if not due:
+                marked = _walk(list(book["bids"]), miss["qty"], buy=False)
+                baseline = _liquidation_net(miss, marked)
+                if baseline is not None:
+                    current = _features(event, miss["symbol"], miss["engine"], now)
+                    miss.setdefault("observations", []).append({"features": current, "baseline": baseline, "decision_at": now})
                 still_pending.append(miss)
                 continue
-            sold = _walk(book["bids"], miss["qty"], buy=False)
+            sold = _walk(list(book["bids"]), miss["qty"], buy=False)
             if sold is None:
                 still_pending.append(miss)
                 continue
@@ -404,15 +444,14 @@ def simulate_executable_policy(
             miss["realized_proceeds"] = float(miss.get("realized_proceeds") or 0.0) + proceeds
             miss["qty"] -= qty
             miss["cost"] -= miss["cost"] * fraction
-            book["bids"] = _consume(book["bids"], qty)
             spread = book.get("spread")
             if spread is None and book.get("asks"):
                 spread = spread_ratio(touch, float(book["asks"][0][0]))
             if miss["qty"] <= 1e-12 or miss["cost"] <= 1e-8:
                 miss["qty"] = 0.0
                 finished = _finished(miss, spread, now)
-                if finished is not None:
-                    still_pending.append({"outcome": finished})
+                if finished:
+                    still_pending.append({"outcomes": finished})
                 continue
             still_pending.append(miss)
         pending_misses = still_pending

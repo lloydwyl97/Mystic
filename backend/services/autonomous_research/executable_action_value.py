@@ -149,6 +149,8 @@ def _usable(samples: list[dict], *, engine: str) -> list[dict]:
             continue
         if sample.get("available_at") is None or sample.get("label_at") is None or sample.get("symbol") is None:
             continue
+        if sample.get("decision_at") is None or sample.get("outcome_revision") is None or sample.get("outcome_revision_current") is None:
+            continue
         if str(sample.get("engine") or "").upper() != wanted:
             continue
         if sample.get("horizon_sec") is None or int(sample["horizon_sec"]) != horizon:
@@ -158,9 +160,12 @@ def _usable(samples: list[dict], *, engine: str) -> list[dict]:
             spread = float(sample["spread"])
             available = float(sample["available_at"])
             label = float(sample["label_at"])
+            decision = float(sample["decision_at"])
+            revision = int(sample["outcome_revision"])
+            current = int(sample["outcome_revision_current"])
         except (TypeError, ValueError):
             continue
-        if not math.isfinite(forward) or not math.isfinite(spread) or available <= label:
+        if revision != current or decision > label or not math.isfinite(forward) or not math.isfinite(spread) or available <= label:
             continue
         kept.append(sample)
     return kept
@@ -289,11 +294,11 @@ def action_values(
     trend_deterioration: float | None = None,
     engine: str = "DAY_V2",
 ) -> dict[str, float] | None:
-    """BUY against cash, or HOLD against an immediate SELL.
+    """BUY against cash, or HOLD against the same liquidation as SELL.
 
-    ``forward`` and ``open_net`` are already net of the fee, the spread, and the
-    book walk. The spread adjustment is only the difference from the spread those
-    outcomes were trained on. Missing spread cannot be priced.
+    An open position's SELL is the executable liquidation now. HOLD is that
+    same liquidation plus the incremental return predicted from the features
+    supplied for this bar. The spread adjustment changes only that increment.
     """
     del round_trip_cost
     if spread is None:
@@ -314,13 +319,13 @@ def action_values(
     spread_cost = max(0.0, float(spread))
     trained_spread = model.get("mean_spread")
     spread_gap = 0.0 if trained_spread is None else spread_cost - float(trained_spread)
-    expected = forward - spread_gap
+    incremental = forward - spread_gap
     if open_net is None:
-        return {"BUY": expected if model.get("ready") else 0.0, "HOLD": 0.0, "SELL": 0.0}
-    marked = float(open_net)
+        return {"BUY": incremental if model.get("ready") else 0.0, "HOLD": 0.0, "SELL": 0.0}
+    baseline = float(open_net)
     if not model.get("ready"):
-        return {"BUY": 0.0, "HOLD": marked, "SELL": marked}
-    return {"BUY": expected, "HOLD": expected, "SELL": marked}
+        incremental = 0.0
+    return {"BUY": incremental if model.get("ready") else 0.0, "HOLD": baseline + incremental, "SELL": baseline}
 
 
 def sequential_account(episodes: list[dict[str, float | None]], *, starting_equity: float) -> dict[str, float]:
