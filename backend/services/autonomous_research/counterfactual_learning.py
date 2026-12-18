@@ -738,6 +738,7 @@ def resolve_verified_paper_counterfactuals(
             reconcile_counterfactual_execution(pconn, market_db_path, limit=max(1, int(max_batch)), migrated_at=moment)
             stamp_learning_provenance(pconn, limit=max(1, int(max_batch)))
             correct_late_evaluation_evidence(pconn, market_db_path, limit=max(1, int(max_batch)), migrated_at=moment)
+            record_stored_provenance(pconn, limit=max(1, int(max_batch)))
     except sqlite3.Error:
         pass
     finally:
@@ -968,6 +969,92 @@ def reconcile_counterfactual_execution(
     return updated
 
 
+def _same_recorded(left, right) -> bool:
+    if left is None or right is None:
+        return left is None and right is None
+    try:
+        return math.isclose(float(left), float(right), rel_tol=0.0, abs_tol=1e-12)
+    except (TypeError, ValueError):
+        return left == right
+
+
+def _provenance_entries(raw: str | None) -> list:
+    if not raw:
+        return []
+    try:
+        parsed = json.loads(raw)
+    except json.JSONDecodeError:
+        return []
+    return parsed if isinstance(parsed, list) else []
+
+
+def _append_provenance(conn: sqlite3.Connection, table: str, key_name: str, key, entry: dict) -> None:
+    current = conn.execute(f"SELECT learning_provenance_json FROM {table} WHERE {key_name}=?", (key,)).fetchone()
+    history = _provenance_entries(None if current is None else current[0])
+    history.append(entry)
+    conn.execute(f"UPDATE {table} SET learning_provenance_json=? WHERE {key_name}=?", (json.dumps(history), key))
+
+
+def record_stored_provenance(conn: sqlite3.Connection, *, limit: int = 200) -> int:
+    """Append the stored outcome when provenance still describes an older value.
+
+    The outcome, label clock, and availability time are not changed.
+    """
+    ensure_counterfactual_tables(conn)
+    conn.row_factory = sqlite3.Row
+    updated = 0
+    specs = (
+        (
+            "paper_counterfactual_outcomes",
+            "opportunity",
+            """
+            SELECT opportunity, counterfactual_net_return, price_basis, label_at, available_at, learning_provenance_json
+            FROM paper_counterfactual_outcomes
+            WHERE learning_provenance_json IS NOT NULL
+            ORDER BY decision_at ASC
+            """,
+        ),
+        (
+            "paper_hold_observations",
+            "hold_id",
+            """
+            SELECT hold_id, counterfactual_net_return, price_basis, label_at, available_at, learning_provenance_json
+            FROM paper_hold_observations
+            WHERE resolved_at IS NOT NULL AND learning_provenance_json IS NOT NULL
+            ORDER BY bar_open_ts ASC
+            """,
+        ),
+    )
+    for table, key_name, query in specs:
+        for row in conn.execute(query).fetchall():
+            history = _provenance_entries(row["learning_provenance_json"])
+            current = next((item for item in reversed(history) if item.get("role") == "current"), None)
+            if current is None:
+                continue
+            nets_match = _same_recorded(current.get("net_return"), row["counterfactual_net_return"])
+            clocks_match = _same_recorded(current.get("available_at"), row["available_at"])
+            if nets_match and current.get("price_basis") == row["price_basis"] and clocks_match:
+                continue
+            _append_provenance(
+                conn,
+                table,
+                key_name,
+                row[key_name],
+                {
+                    "version": len(history),
+                    "role": "current",
+                    "net_return": row["counterfactual_net_return"],
+                    "price_basis": row["price_basis"],
+                    "label_at": row["label_at"],
+                    "available_at": row["available_at"],
+                },
+            )
+            updated += 1
+            if updated >= int(limit):
+                return updated
+    return updated
+
+
 LATE_WITHOUT_ENTRY_QUOTE = "late_evaluation_without_entry_quote"
 
 
@@ -993,9 +1080,10 @@ def correct_late_evaluation_evidence(conn: sqlite3.Connection, market_db_path: s
             "opportunity",
             f"""
             SELECT opportunity, symbol, decision_at AS signal_ts, {decision_clock} AS evaluated_at,
-                   horizon_sec, counterfactual_net_return, price_basis
+                   horizon_sec, counterfactual_net_return, price_basis, label_at, available_at
             FROM paper_counterfactual_outcomes
             WHERE price_basis=? AND {decision_clock} > decision_at + 30
+              AND ifnull(learning_provenance_json, '') NOT LIKE '%"role": "evaluation_clock"%'
             ORDER BY decision_at ASC
             LIMIT ?
             """,
@@ -1005,9 +1093,10 @@ def correct_late_evaluation_evidence(conn: sqlite3.Connection, market_db_path: s
             "hold_id",
             """
             SELECT hold_id, symbol, bar_open_ts + 60.0 AS signal_ts, evaluated_at,
-                   horizon_sec, counterfactual_net_return, price_basis
+                   horizon_sec, counterfactual_net_return, price_basis, label_at, available_at
             FROM paper_hold_observations
             WHERE price_basis=? AND evaluated_at IS NOT NULL AND evaluated_at > bar_open_ts + 90
+              AND ifnull(learning_provenance_json, '') NOT LIKE '%"role": "evaluation_clock"%'
             ORDER BY bar_open_ts ASC
             LIMIT ?
             """,
@@ -1033,7 +1122,22 @@ def correct_late_evaluation_evidence(conn: sqlite3.Connection, market_db_path: s
                 before=entry_ts + horizon + 120.0,
             )
             stored = row["counterfactual_net_return"]
-            if late is not None and late[2] == SIZE_EXECUTABLE_BASIS and stored is not None and math.isclose(float(stored), float(late[0]), abs_tol=1e-8):
+            if late is not None and late[2] == SIZE_EXECUTABLE_BASIS and stored is not None and math.isclose(float(stored), float(late[0]), abs_tol=1e-6):
+                _append_provenance(
+                    conn,
+                    table,
+                    key_name,
+                    row[key_name],
+                    {
+                        "version": "evaluation_clock",
+                        "role": "evaluation_clock",
+                        "net_return": stored,
+                        "price_basis": row["price_basis"],
+                        "label_at": row["label_at"],
+                        "available_at": row["available_at"],
+                    },
+                )
+                _release_read(conn)
                 continue
             if late is not None and late[2] == SIZE_EXECUTABLE_BASIS:
                 net, label, basis = float(late[0]), float(late[1]), late[2]
@@ -1052,6 +1156,20 @@ def correct_late_evaluation_evidence(conn: sqlite3.Connection, market_db_path: s
                 WHERE {key_name}=? AND price_basis=?
                 """,
                 (stored, row["price_basis"], net, basis, label, moment, row[key_name], SIZE_EXECUTABLE_BASIS),
+            )
+            _append_provenance(
+                conn,
+                table,
+                key_name,
+                row[key_name],
+                {
+                    "version": "evaluation_clock",
+                    "role": "evaluation_clock",
+                    "net_return": net,
+                    "price_basis": basis,
+                    "label_at": label if label is not None else row["label_at"],
+                    "available_at": moment,
+                },
             )
             _release_read(conn)
             updated += 1

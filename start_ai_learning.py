@@ -24,6 +24,7 @@ _socket.getaddrinfo = _ipv4_only_getaddrinfo
 import asyncio
 import logging
 import sys
+import threading
 import time
 
 if not logging.getLogger().handlers:
@@ -161,8 +162,12 @@ async def _market_role_outcome_sync_loop() -> None:
         await asyncio.sleep(_SCALP_INGEST_INTERVAL_SEC)
 
 
-async def _verified_paper_counterfactual_loop() -> None:
-    """Resolve matured VerifiedPaper rejected/skipped decisions & HOLD observations every 5 minutes."""
+def _verified_paper_counterfactual_loop() -> None:
+    """Resolve matured paper decisions and holds every five minutes.
+
+    This runs on its own thread so a long model fit on the learning event
+    loop cannot postpone outcome resolution.
+    """
     from pathlib import Path
 
     while True:
@@ -175,7 +180,7 @@ async def _verified_paper_counterfactual_loop() -> None:
             db_path = str(DATABASE_PATH)
             paper_db = Path(db_path).resolve().with_name("verified_paper_execution.db")
             if paper_db.is_file():
-                res = await asyncio.to_thread(resolve_verified_paper_counterfactuals, str(paper_db), db_path)
+                res = resolve_verified_paper_counterfactuals(str(paper_db), db_path)
                 if any(res.get(k, 0) > 0 for k in ("resolved_decisions", "resolved_holds", "backfilled_errors")):
                     logger.info(
                         "PAPER_COUNTERFACTUAL_RESOLVE decisions=%d holds=%d forecast_errors=%d",
@@ -185,7 +190,7 @@ async def _verified_paper_counterfactual_loop() -> None:
                     )
         except Exception as exc:
             logger.debug("PAPER_COUNTERFACTUAL_RESOLVE_SKIPPED %s", exc)
-        await asyncio.sleep(_SCALP_INGEST_INTERVAL_SEC)
+        time.sleep(_SCALP_INGEST_INTERVAL_SEC)
 
 
 async def _autonomous_strategy_research_loop() -> None:
@@ -245,7 +250,7 @@ async def main() -> None:
         asyncio.ensure_future(_calibration_tracking_loop())
         asyncio.ensure_future(_multi_target_ml_retrain_loop())
         asyncio.ensure_future(_market_role_outcome_sync_loop())
-        asyncio.ensure_future(_verified_paper_counterfactual_loop())
+        threading.Thread(target=_verified_paper_counterfactual_loop, name="paper-counterfactual", daemon=True).start()
         asyncio.ensure_future(_autonomous_strategy_research_loop())
         while True:
             await asyncio.sleep(60)

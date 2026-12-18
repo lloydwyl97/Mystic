@@ -206,3 +206,26 @@ async def test_15m_bucket_repeat_signals_never_multicount_episodes_or_gaps(tmp_p
     assert report["by_engine"][paper.DAY]["closed_changed_batches"] == 1
     assert report["by_engine"][paper.DAY]["closed_batch_net_delta_usd"] == pytest.approx(1.50)
     assert paper.status(market)["engines"][paper.DAY]["adaptive_reorders"] == 1
+
+
+def test_partial_episode_scores_the_candidates_both_arms_recorded(tmp_path):
+    import json
+    import sqlite3
+
+    from backend.services.paper_policy_comparison import _evaluate_episode_row
+
+    adaptive = sqlite3.connect(tmp_path / "adaptive.db")
+    structural = sqlite3.connect(tmp_path / "structural.db")
+    for db in (adaptive, structural):
+        db.execute("CREATE TABLE paper_decisions (opportunity TEXT, result TEXT, decision_at REAL)")
+        db.execute("CREATE TABLE paper_trades (opportunity TEXT, side TEXT, quantity REAL)")
+    adaptive.execute("INSERT INTO paper_decisions VALUES ('kept','PAPER_VERIFIED_COOLDOWN',100)")
+    structural.execute("INSERT INTO paper_decisions VALUES ('kept','PAPER_VERIFIED_COOLDOWN',100)")
+    structural.execute("INSERT INTO paper_decisions VALUES ('absent','PAPER_ACCOUNT_BREAKER',100)")
+    structural.execute("CREATE TABLE policy_episodes (engine_id TEXT, decision_at INTEGER, candidates_json TEXT, disposition TEXT, net_delta REAL, PRIMARY KEY(engine_id, decision_at))")
+    _evaluate_episode_row(adaptive, structural, "DAY_V2", 100, json.dumps(["kept", "absent"]))
+    disposition, delta = structural.execute("SELECT disposition, net_delta FROM policy_episodes").fetchone()
+    assert disposition == "intersection_same_funding"
+    assert delta is None
+    adaptive.close()
+    structural.close()

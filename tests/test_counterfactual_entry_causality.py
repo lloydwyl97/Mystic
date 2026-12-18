@@ -301,6 +301,7 @@ def test_a_late_executable_outcome_is_corrected_without_touching_cash_or_the_ori
     changed = correct_late_evaluation_evidence(conn, str(market), limit=10, migrated_at=4000)
     conn.commit()
     assert changed == 2
+    assert correct_late_evaluation_evidence(conn, str(market), limit=10, migrated_at=9000) == 0
     assert tuple(conn.execute("SELECT cash, principal FROM paper_account").fetchone()) == (459.40, 957.98)
     priced = tuple(
         conn.execute("SELECT counterfactual_net_return, price_basis, original_net_return, prior_net_return, available_at FROM paper_counterfactual_outcomes WHERE opportunity='late'").fetchone()

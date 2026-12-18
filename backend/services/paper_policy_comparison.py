@@ -233,18 +233,22 @@ def _evaluate_episode_row(adaptive, structural, engine, decision, candidates):
     if not eval_keys:
         structural.execute("DELETE FROM policy_episodes WHERE engine_id=? AND decision_at=?", (engine, decision))
         return
+    complete = [k for k in eval_keys if k in a and k in b and a[k] not in _MISSING_EXECUTION and b[k] not in _MISSING_EXECUTION]
     outcome, delta = "execution_evidence_missing", None
-    if len(a) == len(eval_keys) and len(b) == len(eval_keys) and not _MISSING_EXECUTION.intersection(a.values()) and not _MISSING_EXECUTION.intersection(b.values()):
-        a_bought, b_bought = _bought(adaptive, a), _bought(structural, b)
+    if complete:
+        prefix = "intersection_" if len(complete) < len(eval_keys) else ""
+        decided_a = {k: a[k] for k in complete}
+        decided_b = {k: b[k] for k in complete}
+        a_bought, b_bought = _bought(adaptive, decided_a), _bought(structural, decided_b)
         if all(qty > 0 for qty in (*a_bought.values(), *b_bought.values())):
             if a_bought.keys() == b_bought.keys() and all(math.isclose(qty, b_bought[key], rel_tol=1e-8, abs_tol=1e-12) for key, qty in a_bought.items()):
-                outcome = "same_funding"
+                outcome = prefix + "same_funding"
             else:
                 net_a, net_b = _resolved_net(adaptive, a_bought), _resolved_net(structural, b_bought)
                 if net_a is None or net_b is None:
-                    outcome = "pending_close"
+                    outcome = prefix + "pending_close"
                 else:
-                    outcome, delta = "closed_changed_batches", net_a - net_b
+                    outcome, delta = prefix + "closed_changed_batches", net_a - net_b
     structural.execute(
         """INSERT INTO policy_episodes VALUES (?,?,?,?,?)
            ON CONFLICT(engine_id,decision_at) DO UPDATE SET candidates_json=excluded.candidates_json,disposition=excluded.disposition,net_delta=excluded.net_delta""",
@@ -304,9 +308,12 @@ def comparison_status(primary_path):
             funding = {}
             for engine in ENGINES:
                 count, same, missing, pending, done, delta = structural.execute(
-                    """SELECT count(*),count(*) FILTER(WHERE disposition='same_funding'),
-                              count(*) FILTER(WHERE disposition='execution_evidence_missing'),count(*) FILTER(WHERE disposition='pending_close'),
-                              count(*) FILTER(WHERE disposition='closed_changed_batches'),sum(net_delta)
+                    """SELECT count(*),
+                              count(*) FILTER(WHERE disposition IN ('same_funding','intersection_same_funding')),
+                              count(*) FILTER(WHERE disposition='execution_evidence_missing'),
+                              count(*) FILTER(WHERE disposition IN ('pending_close','intersection_pending_close')),
+                              count(*) FILTER(WHERE disposition IN ('closed_changed_batches','intersection_closed_changed_batches')),
+                              sum(net_delta)
                        FROM policy_episodes WHERE engine_id=?""",
                     (engine,),
                 ).fetchone()
