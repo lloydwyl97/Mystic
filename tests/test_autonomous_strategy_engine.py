@@ -593,7 +593,7 @@ def test_counterfactual_and_confirmed_execution_learning_strict_separation(tmp_p
     # Pick a 15m-aligned timestamp near the start of the 1m tail so >= 60m of future 1m bars exist
     dec_ts = None
     ref_px = 0.0
-    for r_ts, r_cl in rows[:30]:
+    for r_ts, r_cl in rows[1:40]:
         ep = int(datetime.strptime(r_ts, "%Y-%m-%d %H:%M:%S").replace(tzinfo=timezone.utc).timestamp())
         if ep % 900 == 0:
             dec_ts = float(ep)
@@ -707,7 +707,10 @@ def test_counterfactual_and_confirmed_execution_learning_strict_separation(tmp_p
     )
     assert -0.0005 <= adj <= 0.0005
     assert meta["confirmed_samples"] == 1
-    assert meta["counterfactual_samples"] == 1
+    assert meta["counterfactual_samples"] == 0
+    with sqlite3.connect(paper_db) as pconn:
+        basis = pconn.execute("SELECT price_basis FROM paper_counterfactual_outcomes WHERE opportunity='cf-opp-1'").fetchone()[0]
+    assert basis != "executable_quote"
 
 
 def test_full_research_cycle_wal_concurrency_and_paper_only_enforcement(tmp_path: Path, monkeypatch):

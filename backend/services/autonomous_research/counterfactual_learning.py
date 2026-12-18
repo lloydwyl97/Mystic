@@ -21,12 +21,7 @@ import sqlite3
 import time
 from typing import Any
 
-from backend.config.trading_economics import TAKER_FEE
-from backend.services.paper_position_management import (
-    horizon_mark_return,
-    horizon_quote_return,
-    verified_horizon_seconds,
-)
+from backend.services.paper_position_management import verified_horizon_seconds
 
 COUNTERFACTUAL_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_counterfactual_outcomes (
@@ -94,6 +89,12 @@ def ensure_counterfactual_tables(conn: sqlite3.Connection) -> None:
         conn.execute("ALTER TABLE paper_forecast_error_log ADD COLUMN horizon_counterfactual_net REAL")
     if "model_digest" not in cols:
         conn.execute("ALTER TABLE paper_forecast_error_log ADD COLUMN model_digest TEXT")
+    for table in ("paper_counterfactual_outcomes", "paper_hold_observations"):
+        existing = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({table})")}
+        if "original_net_return" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN original_net_return REAL")
+        if "original_price_basis" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN original_price_basis TEXT")
 
 
 def record_bar_hold_observation(
@@ -301,19 +302,74 @@ def forecast_lineage_counts(conn: sqlite3.Connection) -> dict[str, int]:
 
 
 def _entry_ref_price(market_db_path: str, symbol: str, decision_ts: float) -> float | None:
+    """Close of the last 1m bar that had already closed at the decision.
+
+    A candle whose close is after ``decision_ts`` is ignored. This is an
+    approximate reference, not an executable ask.
+    """
     from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
 
+    moment = float(decision_ts)
     try:
-        bars = ohlcv_bars_1m(market_db_path, symbol, float(decision_ts) - 180.0, float(decision_ts) + 60.0)
+        bars = ohlcv_bars_1m(market_db_path, symbol, moment - 180.0, moment + 1.0)
     except (OSError, sqlite3.Error):
         return None
     best_px = None
-    for opened, op, _hi, _lo, cl in bars:
-        if abs((opened + 60.0) - float(decision_ts)) <= 65.0 and cl > 0:
+    best_close = -1.0
+    for opened, _op, _hi, _lo, cl in bars:
+        close_t = float(opened) + 60.0
+        if close_t <= moment and cl > 0 and close_t >= best_close:
             best_px = float(cl)
-        elif abs(opened - float(decision_ts)) <= 30.0 and op > 0:
-            best_px = float(op)
+            best_close = close_t
     return best_px
+
+
+def _hypothetical_outcome(
+    market_db_path: str,
+    *,
+    symbol: str,
+    decision_ts: float,
+    horizon_sec: int,
+    before: float,
+) -> tuple[float, float, str] | None:
+    """Hypothetical long return. Executable only when the entry ask and exit bid were both quoted."""
+    from backend.config.trading_economics import TAKER_FEE
+    from backend.services.decision_book_tape import observed_decision_ask
+    from backend.services.paper_position_management import horizon_mark_return, horizon_quote_return
+
+    quote = observed_decision_ask(market_db_path, symbol, float(decision_ts))
+    if quote is not None:
+        entry = float(quote["ask"])
+        entry_source = "executable_quote"
+    else:
+        entry = _entry_ref_price(market_db_path, symbol, float(decision_ts))
+        entry_source = "approximate_1m_close"
+    if entry is None or entry <= 0:
+        return None
+    notional = 62.5
+    qty = notional / entry
+    entry_fee = notional * float(TAKER_FEE)
+    args = {
+        "symbol": symbol,
+        "entry_time": float(decision_ts),
+        "entry_price": entry,
+        "quantity": qty,
+        "entry_fee": entry_fee,
+        "horizon_sec": int(horizon_sec),
+        "before": float(before),
+    }
+    quoted_exit = horizon_quote_return(market_db_path, **args)
+    if quoted_exit is not None and entry_source == "executable_quote":
+        net, label_ts = quoted_exit
+        return float(net), float(label_ts), "executable_quote"
+    if quoted_exit is not None:
+        net, label_ts = quoted_exit
+        return float(net), float(label_ts), "approximate_entry_observed_exit"
+    closed_exit = horizon_mark_return(market_db_path, **args)
+    if closed_exit is None:
+        return None
+    net, label_ts = closed_exit
+    return float(net), float(label_ts), "approximate_1m_close"
 
 
 def resolve_verified_paper_counterfactuals(
@@ -400,16 +456,29 @@ def resolve_verified_paper_counterfactuals(
         if "paper_decisions" in tables:
             pending_decs = pconn.execute(
                 """
-                SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.result
-                FROM paper_decisions d
-                LEFT JOIN paper_counterfactual_outcomes cf ON cf.opportunity = d.opportunity
-                WHERE d.result != 'PAPER_FILLED'
-                  AND cf.opportunity IS NULL
-                  AND d.decision_at <= ?
-                ORDER BY d.decision_at DESC
-                LIMIT ?
+                SELECT opportunity, engine_id, symbol, setup, decision_at, result FROM (
+                    SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.result
+                    FROM paper_decisions d
+                    LEFT JOIN paper_counterfactual_outcomes cf ON cf.opportunity = d.opportunity
+                    WHERE d.result != 'PAPER_FILLED'
+                      AND cf.opportunity IS NULL
+                      AND d.decision_at <= ?
+                    ORDER BY d.decision_at ASC
+                    LIMIT ?
+                )
+                UNION
+                SELECT opportunity, engine_id, symbol, setup, decision_at, result FROM (
+                    SELECT d.opportunity, d.engine_id, d.symbol, d.setup, d.decision_at, d.result
+                    FROM paper_decisions d
+                    LEFT JOIN paper_counterfactual_outcomes cf ON cf.opportunity = d.opportunity
+                    WHERE d.result != 'PAPER_FILLED'
+                      AND cf.opportunity IS NULL
+                      AND d.decision_at <= ?
+                    ORDER BY d.decision_at DESC
+                    LIMIT ?
+                )
                 """,
-                (moment - 1860.0, int(max_batch)),
+                (moment - 1860.0, max(1, int(max_batch) // 2), moment - 1860.0, max(1, int(max_batch) // 2)),
             ).fetchall()
 
             to_insert: list[tuple[Any, ...]] = []
@@ -420,39 +489,16 @@ def resolve_verified_paper_counterfactuals(
                 if dec_ts <= 0 or (dec_ts + h_sec + 60.0) > moment:
                     continue
                 sym = str(drow["symbol"] or "")
-                ref_px = _entry_ref_price(market_db_path, sym, dec_ts)
-                if ref_px is None or ref_px <= 0:
-                    continue
-                # Include realistic entry ask spread/slippage (1.5 bps) + entry taker fee
-                eff_entry = ref_px * 1.00015
-                qty = 62.5 / eff_entry
-                entry_fee = 62.5 * float(TAKER_FEE)
-                rebuilt = horizon_quote_return(
+                marked = _hypothetical_outcome(
                     market_db_path,
                     symbol=sym,
-                    entry_time=dec_ts,
-                    entry_price=eff_entry,
-                    quantity=qty,
-                    entry_fee=entry_fee,
+                    decision_ts=dec_ts,
                     horizon_sec=h_sec,
                     before=moment,
                 )
-                basis_tag = "observed_bid_mark"
-                if rebuilt is None:
-                    rebuilt = horizon_mark_return(
-                        market_db_path,
-                        symbol=sym,
-                        entry_time=dec_ts,
-                        entry_price=eff_entry,
-                        quantity=qty,
-                        entry_fee=entry_fee,
-                        horizon_sec=h_sec,
-                        before=moment,
-                    )
-                    basis_tag = "closed_1m_bar"
-                if rebuilt is None:
+                if marked is None:
                     continue
-                cf_net, label_ts = rebuilt
+                cf_net, label_ts, basis_tag = marked
                 to_insert.append(
                     (
                         str(drow["opportunity"]),
@@ -484,47 +530,37 @@ def resolve_verified_paper_counterfactuals(
         # 3. Resolve matured `HOLD` bar observations
         pending_holds = pconn.execute(
             """
-            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec
-            FROM paper_hold_observations
-            WHERE resolved_at IS NULL AND (bar_open_ts + 60 + horizon_sec) < ?
-            ORDER BY bar_open_ts DESC LIMIT ?
+            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec FROM (
+                SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec
+                FROM paper_hold_observations
+                WHERE resolved_at IS NULL AND (bar_open_ts + 60 + horizon_sec) < ?
+                ORDER BY bar_open_ts ASC
+                LIMIT ?
+            )
+            UNION
+            SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec FROM (
+                SELECT hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec
+                FROM paper_hold_observations
+                WHERE resolved_at IS NULL AND (bar_open_ts + 60 + horizon_sec) < ?
+                ORDER BY bar_open_ts DESC
+                LIMIT ?
+            )
             """,
-            (moment, int(max_batch // 2)),
+            (moment, max(1, int(max_batch) // 2), moment, max(1, int(max_batch) // 2)),
         ).fetchall()
         hold_updates: list[tuple[float, float, str, str]] = []
         for hrow in pending_holds:
             entry_ts = float(hrow["bar_open_ts"]) + 60.0
-            eff_entry = float(hrow["ref_price"]) * 1.00015
-            if eff_entry <= 0:
-                continue
-            qty = 62.5 / eff_entry
-            entry_fee = 62.5 * float(TAKER_FEE)
-            rebuilt = horizon_quote_return(
+            marked = _hypothetical_outcome(
                 market_db_path,
                 symbol=str(hrow["symbol"]),
-                entry_time=entry_ts,
-                entry_price=eff_entry,
-                quantity=qty,
-                entry_fee=entry_fee,
+                decision_ts=entry_ts,
                 horizon_sec=int(hrow["horizon_sec"]),
                 before=moment,
             )
-            basis_tag = "observed_bid_mark"
-            if rebuilt is None:
-                rebuilt = horizon_mark_return(
-                    market_db_path,
-                    symbol=str(hrow["symbol"]),
-                    entry_time=entry_ts,
-                    entry_price=eff_entry,
-                    quantity=qty,
-                    entry_fee=entry_fee,
-                    horizon_sec=int(hrow["horizon_sec"]),
-                    before=moment,
-                )
-                basis_tag = "closed_1m_bar"
-            if rebuilt is None:
+            if marked is None:
                 continue
-            cf_net, label_ts = rebuilt
+            cf_net, label_ts, basis_tag = marked
             hold_updates.append((float(label_ts), float(cf_net), basis_tag, str(hrow["hold_id"])))
         if hold_updates:
             with pconn:
@@ -533,6 +569,8 @@ def resolve_verified_paper_counterfactuals(
                     hold_updates,
                 )
             resolved_holds = len(hold_updates)
+        with pconn:
+            rebuild_counterfactual_targets(pconn, market_db_path, limit=max(1, int(max_batch)))
     except sqlite3.Error:
         pass
     finally:
@@ -543,6 +581,68 @@ def resolve_verified_paper_counterfactuals(
         "resolved_holds": resolved_holds,
         "backfilled_errors": backfilled_errors,
     }
+
+
+def rebuild_counterfactual_targets(conn: sqlite3.Connection, market_db_path: str, *, limit: int = 200) -> int:
+    """Copy the stored target aside, then recompute it from a causal entry.
+
+    Rows already preserved are left unchanged. Paper cash and fills are not touched.
+    """
+    ensure_counterfactual_tables(conn)
+    conn.row_factory = sqlite3.Row
+    updated = 0
+    specs = (
+        (
+            "paper_counterfactual_outcomes",
+            "opportunity",
+            """
+            SELECT opportunity, engine_id, symbol, decision_at, horizon_sec, counterfactual_net_return, price_basis
+            FROM paper_counterfactual_outcomes
+            WHERE original_net_return IS NULL
+            ORDER BY decision_at ASC
+            LIMIT ?
+            """,
+        ),
+        (
+            "paper_hold_observations",
+            "hold_id",
+            """
+            SELECT hold_id, engine_id, symbol, bar_open_ts + 60.0 AS decision_at, horizon_sec,
+                   counterfactual_net_return, price_basis
+            FROM paper_hold_observations
+            WHERE resolved_at IS NOT NULL AND original_net_return IS NULL
+            ORDER BY bar_open_ts ASC
+            LIMIT ?
+            """,
+        ),
+    )
+    for table, key_name, query in specs:
+        rows = conn.execute(query, (int(limit),)).fetchall()
+        for row in rows:
+            marked = _hypothetical_outcome(
+                market_db_path,
+                symbol=str(row["symbol"]),
+                decision_ts=float(row["decision_at"]),
+                horizon_sec=int(row["horizon_sec"]),
+                before=float(row["decision_at"]) + int(row["horizon_sec"]) + 120.0,
+            )
+            if marked is None:
+                conn.execute(
+                    f"UPDATE {table} SET original_net_return=?, original_price_basis=?, price_basis='preserved_unrebuilt' WHERE {key_name}=? AND original_net_return IS NULL",
+                    (row["counterfactual_net_return"], row["price_basis"], row[key_name]),
+                )
+                continue
+            net, _label, basis = marked
+            conn.execute(
+                f"""
+                UPDATE {table}
+                SET original_net_return=?, original_price_basis=?, counterfactual_net_return=?, price_basis=?
+                WHERE {key_name}=? AND original_net_return IS NULL
+                """,
+                (row["counterfactual_net_return"], row["price_basis"], float(net), basis, row[key_name]),
+            )
+            updated += 1
+    return updated
 
 
 def get_counterfactual_forecast_adjustment(
@@ -564,7 +664,7 @@ def get_counterfactual_forecast_adjustment(
 
     Bounded strictly to `[-3.5, +3.5]` bps so it refines ranking without acting as a hard veto.
     """
-    meta = {"confirmed_samples": 0, "counterfactual_samples": 0, "mean_forecast_error": 0.0, "cf_mean_net": 0.0}
+    meta = {"confirmed_samples": 0, "counterfactual_samples": 0, "hold_samples": 0, "mean_forecast_error": 0.0, "cf_mean_net": 0.0, "hold_mean_net": 0.0}
     if not paper_db_path:
         return 0.0, meta
     try:
@@ -597,6 +697,7 @@ def get_counterfactual_forecast_adjustment(
                 SELECT counterfactual_net_return FROM paper_counterfactual_outcomes
                 WHERE engine_id=? AND setup=? AND symbol=? AND resolved_at < ?
                   AND outcome_source='COUNTERFACTUAL_SIMULATED'
+                  AND price_basis='executable_quote'
                 ORDER BY resolved_at DESC LIMIT 50
                 """,
                 (str(engine_id), str(setup), str(symbol), float(before_epoch)),
@@ -609,6 +710,26 @@ def get_counterfactual_forecast_adjustment(
                 # Strictly 0.20x weight vs confirmed fills
                 cf_shrink = len(cf_vals) / (len(cf_vals) + 15.0)
                 adj += 0.20 * cf_shrink * cf_mean
+
+        if "paper_hold_observations" in tables:
+            hold_rows = conn.execute(
+                """
+                SELECT counterfactual_net_return FROM paper_hold_observations
+                WHERE engine_id=? AND symbol=? AND resolved_at < ?
+                  AND price_basis='executable_quote'
+                  AND outcome_source='COUNTERFACTUAL_SIMULATED'
+                  AND counterfactual_net_return IS NOT NULL
+                ORDER BY resolved_at DESC LIMIT 50
+                """,
+                (str(engine_id), str(symbol).upper().replace("-", "").replace("/", ""), float(before_epoch)),
+            ).fetchall()
+            hold_vals = [float(r[0]) for r in hold_rows if r[0] is not None and math.isfinite(float(r[0]))]
+            meta["hold_samples"] = len(hold_vals)
+            if len(hold_vals) >= 5:
+                hold_mean = sum(hold_vals) / len(hold_vals)
+                meta["hold_mean_net"] = round(hold_mean, 6)
+                hold_shrink = len(hold_vals) / (len(hold_vals) + 15.0)
+                adj += 0.20 * hold_shrink * hold_mean
 
         bounded = float(max(-0.00035, min(0.00035, adj)))
         return bounded, meta
