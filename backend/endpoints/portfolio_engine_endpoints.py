@@ -674,7 +674,7 @@ async def get_portfolio_performance() -> dict[str, Any]:
                 "reconciliation_error": str(exc)[:200],
             }
 
-        return {
+        built = {
             "success": True,
             "pnl_presentation": pnl_presentation,
             "performance": {
@@ -710,6 +710,9 @@ async def get_portfolio_performance() -> dict[str, Any]:
             },
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
+        from backend.services.verified_paper_authority import apply_performance_authority
+
+        return apply_performance_authority(built, DATABASE_PATH)
     except Exception as e:
         logger.exception(f"Error getting portfolio performance: {e}")
         raise HTTPException(status_code=500, detail=str(e)) from e
@@ -979,7 +982,6 @@ async def get_portfolio_status() -> dict[str, Any]:
         from backend.services.verified_paper_authority import apply_status_authority
 
         status = apply_status_authority(status, DATABASE_PATH)
-        # Ensure we show non-zero equity from adopted data
         return {
             "success": True,
             "data": status,
@@ -987,11 +989,11 @@ async def get_portfolio_status() -> dict[str, Any]:
             "canonical_source": status.get("authoritative_book") or "portfolio_engine_ledger",
             "adopted_equity": status.get("total_equity", engine._total_equity),
             "adopted_cash": status.get("cash_balance", engine.cash_balance),
-            "adopted_positions": engine._count_live_slots(),
+            "adopted_positions": status.get("open_positions_count", engine._count_live_slots()),
             "dust_pending_positions_current": engine_status["dust_pending_positions_current"],
             "dust_drift_events_total": engine_status["dust_drift_events_total"],
             "dust_reconcile_runs_total": engine_status["dust_reconcile_runs_total"],
-            "accounting_check": "total_equity=account_equity=cash_balance+positions_value; performance_equity=principal_based_equity=principal+realized_pnl+unrealized_pnl",
+            "accounting_check": "verified_paper equity = cash + fee_adjusted_positions = principal + realized_pnl + unrealized_pnl; the portfolio ledger stays under legacy_portfolio_ledger",
             "timestamp": datetime.now(timezone.utc).isoformat(),
         }
     except HTTPException:

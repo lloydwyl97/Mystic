@@ -7,20 +7,20 @@ A missing spread is not a free fill. Nothing here places an order.
 
 from __future__ import annotations
 
+import math
 from itertools import pairwise
 
 from backend.services.paper_position_management import verified_horizon_seconds
 
-FEATURES = (
-    "momentum",
-    "liquidity",
-    "volatility_change",
-    "relative_strength",
-    "regime_change",
-    "order_flow",
-    "trend_deterioration",
-)
+DAY_FEATURES = ("momentum", "regime_change", "trend_deterioration", "relative_strength")
+SCALP_FEATURES = ("momentum", "order_flow", "liquidity", "volatility_change", "trend_deterioration")
+FEATURES = tuple(dict.fromkeys((*DAY_FEATURES, *SCALP_FEATURES)))
 MIN_CALIBRATION_SAMPLES = 24
+
+
+def features_for(engine: str) -> tuple[str, ...]:
+    """DAY learns continuation and regime. SCALP learns the short book."""
+    return SCALP_FEATURES if str(engine or "").upper() == "SCALP_V2" else DAY_FEATURES
 
 
 def _past(points: list[tuple[float, float]], as_of: float) -> list[float]:
@@ -57,6 +57,22 @@ def liquidity_change(depth: list[tuple[float, float]], as_of: float) -> float | 
     if len(values) < 2 or values[-2] <= 0:
         return None
     return values[-1] / values[-2] - 1.0
+
+
+def liquidity_over_horizon(depth: list[tuple[float, float]], as_of: float, lookback_sec: float) -> float | None:
+    """Depth change across one engine's own horizon. A later print is ignored."""
+    past = [(ts, value) for ts, value in depth if ts <= as_of]
+    if len(past) < 2:
+        return None
+    current = past[-1][1]
+    target = as_of - float(lookback_sec)
+    prior = None
+    for ts, value in past:
+        if ts <= target:
+            prior = value
+    if prior is None or prior <= 0 or current < 0:
+        return None
+    return current / prior - 1.0
 
 
 def _window_vol(window: list[float]) -> float | None:
@@ -122,20 +138,29 @@ def _feature_value(sample: dict, name: str) -> float | None:
 
 
 def _usable(samples: list[dict], *, engine: str) -> list[dict]:
+    """A calibrated row needs its engine, coin, horizon, and a later availability clock."""
     kept = []
     wanted = str(engine).upper()
+    horizon = verified_horizon_seconds(engine)
     for sample in samples:
-        if sample.get("forward_return") is None or sample.get("spread") is None or sample.get("available_at") is None:
+        if sample.get("complete") is False:
             continue
-        sample_engine = sample.get("engine")
-        if sample_engine is not None and str(sample_engine).upper() != wanted:
+        if sample.get("forward_return") is None or sample.get("spread") is None:
             continue
-        sample_horizon = sample.get("horizon_sec")
-        if sample_horizon is not None and int(sample_horizon) != verified_horizon_seconds(engine):
+        if sample.get("available_at") is None or sample.get("label_at") is None or sample.get("symbol") is None:
             continue
-        available = float(sample["available_at"])
-        label = sample.get("label_at")
-        if label is not None and available <= float(label):
+        if str(sample.get("engine") or "").upper() != wanted:
+            continue
+        if sample.get("horizon_sec") is None or int(sample["horizon_sec"]) != horizon:
+            continue
+        try:
+            forward = float(sample["forward_return"])
+            spread = float(sample["spread"])
+            available = float(sample["available_at"])
+            label = float(sample["label_at"])
+        except (TypeError, ValueError):
+            continue
+        if not math.isfinite(forward) or not math.isfinite(spread) or available <= label:
             continue
         kept.append(sample)
     return kept
@@ -168,6 +193,7 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
     clipped to the range those outcomes actually contained.
     """
     rows = _usable(samples, engine=engine)
+    names = features_for(engine)
     horizon = verified_horizon_seconds(engine)
     empty = {
         "engine": engine,
@@ -176,9 +202,9 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
         "ready": False,
         "intercept": 0.0,
         "mean_spread": None,
-        "coefficients": dict.fromkeys(FEATURES, 0.0),
-        "minimum": dict.fromkeys(FEATURES, 0.0),
-        "maximum": dict.fromkeys(FEATURES, 0.0),
+        "coefficients": dict.fromkeys(names, 0.0),
+        "minimum": dict.fromkeys(names, 0.0),
+        "maximum": dict.fromkeys(names, 0.0),
         "prediction_floor": 0.0,
         "prediction_cap": 0.0,
     }
@@ -187,7 +213,7 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
     y = [float(row["forward_return"]) for row in rows]
     columns = []
     bounds = {}
-    for name in FEATURES:
+    for name in names:
         present = [value for row in rows if (value := _feature_value(row, name)) is not None]
         if len(present) < MIN_CALIBRATION_SAMPLES:
             bounds[name] = (0.0, 0.0, 0.0)
@@ -199,7 +225,7 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
         columns.append([0.0 if (value := _feature_value(row, name)) is None else min(hi, max(lo, value)) - center for row in rows])
     y_mean = sum(y) / len(y)
     centered_y = [value - y_mean for value in y]
-    width = len(FEATURES)
+    width = len(names)
     gram = [[0.0] * width for _ in range(width)]
     rhs = [0.0] * width
     for i in range(len(rows)):
@@ -220,10 +246,10 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
         "ready": True,
         "intercept": y_mean,
         "mean_spread": sum(float(row["spread"]) for row in rows) / len(rows),
-        "coefficients": dict(zip(FEATURES, beta, strict=True)),
-        "minimum": {name: bounds[name][1] for name in FEATURES},
-        "maximum": {name: bounds[name][2] for name in FEATURES},
-        "center": {name: bounds[name][0] for name in FEATURES},
+        "coefficients": dict(zip(names, beta, strict=True)),
+        "minimum": {name: bounds[name][1] for name in names},
+        "maximum": {name: bounds[name][2] for name in names},
+        "center": {name: bounds[name][0] for name in names},
         "prediction_floor": min(y),
         "prediction_cap": max(y),
     }
@@ -234,9 +260,9 @@ def expected_forward_return(calibration: dict, features: dict[str, float | None]
     if not calibration.get("ready"):
         return 0.0
     total = float(calibration["intercept"])
-    for name in FEATURES:
+    for name in features_for(str(calibration.get("engine") or "")):
         value = features.get(name)
-        if value is None or calibration["coefficients"][name] == 0.0:
+        if value is None or name not in calibration["coefficients"] or calibration["coefficients"][name] == 0.0:
             continue
         lo = float(calibration["minimum"][name])
         hi = float(calibration["maximum"][name])
@@ -265,9 +291,11 @@ def action_values(
 ) -> dict[str, float] | None:
     """BUY against cash, or HOLD against an immediate SELL.
 
-    The exit cost is subtracted once from both HOLD and SELL. Only the learned
-    forward return can make one larger. Missing spread cannot be priced.
+    ``forward`` and ``open_net`` are already net of the fee, the spread, and the
+    book walk. The spread adjustment is only the difference from the spread those
+    outcomes were trained on. Missing spread cannot be priced.
     """
+    del round_trip_cost
     if spread is None:
         return None
     model = calibration or fit_horizon_calibration([], engine=engine)
@@ -286,13 +314,13 @@ def action_values(
     spread_cost = max(0.0, float(spread))
     trained_spread = model.get("mean_spread")
     spread_gap = 0.0 if trained_spread is None else spread_cost - float(trained_spread)
-    exit_cost = max(0.0, float(round_trip_cost)) / 2.0 + spread_cost
+    expected = forward - spread_gap
     if open_net is None:
-        return {"BUY": forward - spread_gap, "HOLD": 0.0, "SELL": 0.0}
+        return {"BUY": expected if model.get("ready") else 0.0, "HOLD": 0.0, "SELL": 0.0}
     marked = float(open_net)
-    sell = marked - exit_cost
-    hold = marked + forward - spread_gap - exit_cost
-    return {"BUY": forward - spread_gap, "HOLD": hold, "SELL": sell}
+    if not model.get("ready"):
+        return {"BUY": 0.0, "HOLD": marked, "SELL": marked}
+    return {"BUY": expected, "HOLD": expected, "SELL": marked}
 
 
 def sequential_account(episodes: list[dict[str, float | None]], *, starting_equity: float) -> dict[str, float]:

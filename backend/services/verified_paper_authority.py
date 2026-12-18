@@ -53,7 +53,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     block = ""
     active = [row for row in positions if not row["dust"]]
     dust = [row for row in positions if row["dust"]]
-    mark_value = sum(float(row["quantity"]) * float(row["mark"]) for row in positions)
+    mark_value = sum(float(row["quantity"]) * float(row["mark"]) * (1.0 - float(TAKER_FEE)) for row in positions)
     unrealized = sum(float(row["quantity"]) * (float(row["mark"]) * (1.0 - float(TAKER_FEE)) - float(row["entry_price"])) - float(row["remaining_entry_fee"] or 0.0) for row in positions)
     drawdown = (high - equity_f) / high if high > 0 else 0.0
     rows = []
@@ -231,6 +231,29 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["principal"] = view["principal"]
     payload["available_balance"] = view["cash_balance"]
     payload["authoritative_book"] = "verified_paper"
+    payload["buys"] = view["buys"]
+    payload["sells"] = view["sells"]
+    payload["closed_trades"] = view["sells"]
+    equity = float(view["total_equity"])
+    cash = float(view["cash_balance"])
+    positions_value = float(view["positions_value"])
+    realized = float(view["realized_pnl"])
+    unrealized = float(view["unrealized_pnl"])
+    principal = float(view["principal"])
+    payload["reconciliation"] = {
+        "authoritative_book": "verified_paper",
+        "equity": equity,
+        "cash_plus_positions": cash + positions_value,
+        "principal_plus_pnl": principal + realized + unrealized,
+        "cash_positions_gap": equity - (cash + positions_value),
+        "pnl_gap": equity - (principal + realized + unrealized),
+        "buys": view["buys"],
+        "sells": view["sells"],
+        "legacy_book": "portfolio_engine_ledger",
+        "legacy_principal": payload["legacy_portfolio_ledger"].get("principal"),
+        "legacy_cash_balance": payload["legacy_portfolio_ledger"].get("cash_balance"),
+        "legacy_realized_pnl": payload["legacy_portfolio_ledger"].get("realized_pnl"),
+    }
     if "two_engine_capital" in payload:
         payload["legacy_portfolio_ledger"]["two_engine_capital"] = payload.get("two_engine_capital")
     payload["two_engine_capital"] = _verified_two_engine_capital(view, market_path)
@@ -374,6 +397,78 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
     snapshot["entry_recovery"] = view["entry_recovery"]
     snapshot.update(_verified_paper_mode_labels())
     return snapshot
+
+
+def apply_performance_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
+    """Show verified-paper results. The portfolio-ledger copy stays nested and unchanged."""
+    from backend.services.verified_paper_execution import _connect, enabled, ledger_path
+
+    if not enabled():
+        return payload
+    view = read_verified_paper_view(market_path)
+    if view is None:
+        return payload
+    out = dict(payload)
+    out["legacy_portfolio_performance"] = out.get("performance")
+    out["legacy_trades"] = out.get("trades")
+    closed = int(view["sells"])
+    wins = int(view["winning_sells"])
+    equity = float(view["total_equity"])
+    cash = float(view["cash_balance"])
+    positions = float(view["positions_value"])
+    principal = float(view["principal"])
+    realized = float(view["realized_pnl"])
+    unrealized = float(view["unrealized_pnl"])
+    out["performance"] = {
+        "account_execution_mode": "paper",
+        "book": "verified_paper",
+        "realized_pnl": realized,
+        "unrealized_pnl": unrealized,
+        "total_pnl": realized + unrealized,
+        "total_trades": closed,
+        "winning_trades": wins,
+        "losing_trades": int(view["losing_sells"]),
+        "win_rate": (wins / closed * 100.0) if closed else 0.0,
+        "total_equity": equity,
+        "principal": principal,
+        "cash_balance": cash,
+        "positions_value": positions,
+        "buys": int(view["buys"]),
+        "sells": closed,
+    }
+    out["canonical_source"] = "verified_paper"
+    out["accounting_check"] = {
+        "book": "verified_paper",
+        "equity": equity,
+        "cash_plus_positions": cash + positions,
+        "principal_plus_pnl": principal + realized + unrealized,
+        "formula_1": "total_equity = cash_balance + fee_adjusted_positions_value",
+        "formula_2": "total_equity = principal + realized_pnl + unrealized_pnl",
+    }
+    path = ledger_path(market_path)
+    trades = []
+    with _connect(path, read_only=True) as db:
+        rows = db.execute(
+            "SELECT symbol, side, quantity, price, pnl, timestamp, engine_id FROM paper_trades "
+            "WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0 "
+            "ORDER BY filled DESC LIMIT 50"
+        ).fetchall()
+    for row in rows:
+        trades.append(
+            {
+                "symbol": row["symbol"],
+                "side": row["side"],
+                "quantity": row["quantity"],
+                "price": row["price"],
+                "pnl": row["pnl"],
+                "timestamp": row["timestamp"],
+                "engine_id": row["engine_id"],
+                "book": "verified_paper",
+            }
+        )
+    out["trades"] = trades
+    out["trades_book"] = "verified_paper"
+    return out
 
 
 def reconcile_execution_chains(db: sqlite3.Connection) -> int:

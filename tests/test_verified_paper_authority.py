@@ -269,6 +269,28 @@ def test_provenance_does_not_touch_an_empty_sentinel_or_old_boundaries(tmp_path)
     assert sqlite3.connect(market).execute("SELECT code_sha FROM strategy_version_boundaries").fetchone()[0] == "2dbf59d"
 
 
+def test_fee_adjusted_positions_match_equity_and_leave_balances_unchanged(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    paper = VerifiedPaper(market)
+    with sqlite3.connect(paper.path) as db:
+        before = db.execute("SELECT principal, cash FROM paper_account WHERE id=1").fetchone()
+        db.execute(
+            "INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("DAY_V2", "BTCUSDT", "BTC_LEAD_LAG_CATCHUP", "OPP", 1.0, 0.01, 100.0, 0.002, 110.0, 100.0, 0, None),
+        )
+        db.commit()
+    view = read_verified_paper_view(market)
+    after = sqlite3.connect(paper.path).execute("SELECT principal, cash FROM paper_account WHERE id=1").fetchone()
+    assert after == before
+    assert abs(view["cash_balance"] + view["positions_value"] - view["total_equity"]) < 1e-9
+    payload = apply_status_authority({"cash_balance": 1.0, "total_equity": 2.0, "principal": 1046.64, "realized_pnl": 9.0}, market)
+    assert abs(payload["reconciliation"]["cash_positions_gap"]) < 1e-9
+    assert payload["reconciliation"]["legacy_principal"] == 1046.64
+    assert payload["reconciliation"]["authoritative_book"] == "verified_paper"
+    assert payload["principal"] == before[0]
+
+
 def test_spread_bps_use_the_mid_and_not_a_percent_label():
     btc = book_payload(bid=46224.92, ask=46225.67, source="test", timestamp=1_797_000_000)
     eth = book_payload(bid=1429.25, ask=1429.45, source="test", timestamp=1_797_000_000)
