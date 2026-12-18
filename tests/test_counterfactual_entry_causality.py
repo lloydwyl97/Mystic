@@ -205,7 +205,7 @@ def test_a_later_label_cannot_enter_an_earlier_decision(tmp_path: Path) -> None:
                 original_resolved_at
             ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
-            (f"h{i}", "SCALP_V2", "ETHUSDT", 300 + i * 300, 100, 1800, 1000, 5000, 5000, 0.05, "size_executable_quote", "COUNTERFACTUAL_SIMULATED", 1000),
+            (f"h{i}", "SCALP_V2", "ETHUSDT", 300 + i * 300, 100, 1800, 1000, 5000, 5001, 0.05, "size_executable_quote", "COUNTERFACTUAL_SIMULATED", 1000),
         )
     conn.execute(
         """
@@ -418,6 +418,14 @@ def test_partial_book_and_stale_exit_are_not_executable(tmp_path: Path) -> None:
         )
     stale_mark = _hypothetical_outcome(str(stale), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
     assert stale_mark is None or stale_mark[2] != "size_executable_quote"
+    crossed = tmp_path / "crossed.db"
+    _market(crossed)
+    with sqlite3.connect(crossed) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[90.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+    impossible = _hypothetical_outcome(str(crossed), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert impossible is not None
+    assert impossible[2] != "size_executable_quote"
 
 
 def test_walked_round_trip_pays_both_taker_fees(tmp_path: Path) -> None:

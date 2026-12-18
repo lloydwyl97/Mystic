@@ -1265,13 +1265,19 @@ class VerifiedPaper:
     async def entries(self, bar, resolve_ask, cfg):
         async with self.lock:
             if not enabled() or not self._bar_due(bar):
-                return
+                return True
+            from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
+
+            ready = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(self.market), now_ts=float(bar) + 60.0)
+            if ready is not None and int(ready) < int(bar):
+                return False
             comparison = await self._comparison_runner()
             if comparison is None:
                 await self._entries(bar, resolve_ask, cfg)
-                return
+                return True
             blocked, candidates = await self._entry_inputs(bar)
             await comparison.entries(bar, resolve_ask, cfg, blocked, candidates)
+            return True
 
     async def _entry_inputs(self, bar):
         from backend.services.day_v2.config import DAY_V2_ENABLED
@@ -1282,7 +1288,7 @@ class VerifiedPaper:
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
-            signals = await asyncio.to_thread(evaluator, str(self.market))
+            signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=float(bar) + 60.0)
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
             if engine in btc:
                 signals.append(btc[engine])

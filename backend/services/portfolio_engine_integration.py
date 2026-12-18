@@ -2406,31 +2406,45 @@ class PortfolioEngineIntegration:
             db_path = getattr(engine, "db_path", None)
             cur_bar = bar_open_hint
             if cur_bar is None and db_path:
-                from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
+                from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open, next_verified_bar
 
                 cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
+            else:
+                from backend.services.verified_alpha_signals import next_verified_bar
             last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
-            if cur_bar is not None and cur_bar <= last_done:
+            if cur_bar is not None and int(cur_bar) <= last_done:
+                return False
+            if cur_bar is None:
                 return False
             paper = self._verified_paper_account()
-            if paper is not None:
-                from backend.services.binance_scalp.config import get_scalp_config
+            if paper is None:
+                await self._process_day_v2_verified_signals()
+                await self._process_scalp_v2_verified_signals()
+                self._last_verified_alpha_bar_open = max(last_done, int(cur_bar))
+                return True
+            from backend.services.binance_scalp.config import get_scalp_config
 
-                if cur_bar is None:
-                    return False
+            latest = int(cur_bar)
+            processed = False
+            for _ in range(4):
+                bar = next_verified_bar(int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0), latest)
+                if bar <= int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0):
+                    break
                 try:
-                    await asyncio.wait_for(
-                        paper.entries(cur_bar, self._resolve_day_executable_price, get_scalp_config()),
+                    consumed = await asyncio.wait_for(
+                        paper.entries(bar, self._resolve_day_executable_price, get_scalp_config()),
                         timeout=30,
                     )
                 except asyncio.TimeoutError:
-                    logger.warning("VERIFIED_ALPHA_BAR_TIMEOUT bar_open=%s", cur_bar)
-            else:
-                await self._process_day_v2_verified_signals()
-                await self._process_scalp_v2_verified_signals()
-            if cur_bar is not None:
-                self._last_verified_alpha_bar_open = max(last_done, int(cur_bar))
-            return True
+                    logger.warning("VERIFIED_ALPHA_BAR_TIMEOUT bar_open=%s", bar)
+                    break
+                if consumed is False:
+                    break
+                self._last_verified_alpha_bar_open = bar
+                processed = True
+                if bar >= latest:
+                    break
+            return processed
 
     def _verified_paper_account(self):
         from backend.services.verified_paper_execution import VerifiedPaper, enabled

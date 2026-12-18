@@ -412,8 +412,8 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
     assert all(s.symbol == "BTCUSDT" and s.setup not in signals.ALL_VERIFIED_SETUPS for s in btc.values())
     assert signals.evaluate_paper_btc_signals(str(market), bar, now_ts=bar + 241) == {}
     monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_: btc)
-    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_: [])
-    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_: [])
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: [])
     monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     runner = paper.VerifiedPaper(market, cash=960, latency={})
@@ -508,8 +508,8 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
         paper.DAY: [SimpleNamespace(bar_open_ts=bar - 60), SimpleNamespace(bar_open_ts=bar)],
         paper.SCALP: [SimpleNamespace(bar_open_ts=bar)],
     }
-    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda _: signals[paper.DAY])
-    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda _: signals[paper.SCALP])
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: signals[paper.DAY])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: signals[paper.SCALP])
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     seen = []
 

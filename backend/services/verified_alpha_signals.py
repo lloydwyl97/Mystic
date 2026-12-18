@@ -314,6 +314,22 @@ def latest_synchronized_closed_1m_bar_open(db_path: str, *, now_ts: float | None
     return min_open
 
 
+def next_verified_bar(last_done: int, latest: int, *, max_gap: int = 180) -> int:
+    """Return the next closed bar to evaluate.
+
+    A skipped minute is caught up. A gap longer than ``max_gap`` seconds starts
+    at the recent edge so an outage is not replayed as a burst of new orders.
+    """
+    latest_i = int(latest)
+    last_i = int(last_done or 0)
+    if last_i <= 0 or latest_i <= last_i:
+        return latest_i
+    catch_up = last_i + 60
+    if latest_i - catch_up > int(max_gap):
+        catch_up = latest_i - (int(max_gap) // 60) * 60
+    return catch_up
+
+
 def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Evaluate verified DAY_V2 BTC lead-lag catch-up signals on closed 1m bars."""
     moment = float(now_ts if now_ts is not None else time.time())

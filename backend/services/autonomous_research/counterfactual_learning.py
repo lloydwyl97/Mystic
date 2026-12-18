@@ -445,7 +445,7 @@ def _hypothetical_outcome(
         if ask_levels and bid_levels:
             walked = _walk_quote_notional(ask_levels, HYPOTHETICAL_NOTIONAL)
             exit_px = _walk_base_quantity(bid_levels, walked[1]) if walked is not None else None
-            if walked is not None and exit_px is not None:
+            if walked is not None and exit_px is not None and walked[0] + 1e-8 >= entry and exit_px <= float(depth["bid"]) + 1e-8:
                 net = _quote_net(walked[0], exit_px, quantity=walked[1], entry_fee=entry_fee)
                 if net is not None:
                     return float(net), float(depth["ts"]), SIZE_EXECUTABLE_BASIS
@@ -838,6 +838,29 @@ def reconcile_counterfactual_execution(
             else:
                 net, label, basis = marked
             available = moment
+            existing_prov = conn.execute(
+                f"SELECT learning_provenance_json FROM {table} WHERE {key_name}=?",
+                (row[key_name],),
+            ).fetchone()
+            provenance = None
+            if existing_prov and existing_prov[0]:
+                try:
+                    history = json.loads(existing_prov[0])
+                except json.JSONDecodeError:
+                    history = []
+                if not isinstance(history, list):
+                    history = []
+                history.append(
+                    {
+                        "version": EXECUTION_REVISION,
+                        "role": "reconciled",
+                        "net_return": net,
+                        "price_basis": basis,
+                        "label_at": float(label),
+                        "available_at": available,
+                    }
+                )
+                provenance = json.dumps(history)
             conn.execute(
                 f"""
                 UPDATE {table}
@@ -848,7 +871,8 @@ def reconcile_counterfactual_execution(
                     price_basis=?,
                     label_at=?,
                     available_at=?,
-                    execution_revision=?
+                    execution_revision=?,
+                    learning_provenance_json=COALESCE(?, learning_provenance_json)
                 WHERE {key_name}=? AND COALESCE(execution_revision, 0) < ?
                 """,
                 (
@@ -860,6 +884,7 @@ def reconcile_counterfactual_execution(
                     float(label),
                     available,
                     EXECUTION_REVISION,
+                    provenance,
                     row[key_name],
                     EXECUTION_REVISION,
                 ),
@@ -1012,7 +1037,7 @@ def get_counterfactual_forecast_adjustment(
                 confirmed_component = 0.35 * shrink * mean_err
 
         clock = "available_at"
-        fresh = "available_at IS NOT NULL AND (label_at IS NULL OR available_at >= label_at)"
+        fresh = "available_at IS NOT NULL AND (label_at IS NULL OR available_at > label_at)"
         if "paper_counterfactual_outcomes" in tables:
             cf_rows = conn.execute(
                 f"""
