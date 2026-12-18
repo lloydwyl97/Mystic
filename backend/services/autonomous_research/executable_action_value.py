@@ -7,9 +7,19 @@ A missing spread is not a free fill. Nothing here places an order.
 
 from __future__ import annotations
 
+from itertools import pairwise
+
 from backend.services.paper_position_management import verified_horizon_seconds
 
-FEATURES = ("momentum", "depth_change", "volatility_change", "relative_strength", "regime_change")
+FEATURES = (
+    "momentum",
+    "liquidity",
+    "volatility_change",
+    "relative_strength",
+    "regime_change",
+    "order_flow",
+    "trend_deterioration",
+)
 MIN_CALIBRATION_SAMPLES = 24
 
 
@@ -49,14 +59,83 @@ def liquidity_change(depth: list[tuple[float, float]], as_of: float) -> float | 
     return values[-1] / values[-2] - 1.0
 
 
-def _usable(samples: list[dict]) -> list[dict]:
+def _window_vol(window: list[float]) -> float | None:
+    returns = []
+    for earlier, later in pairwise(window):
+        if earlier == 0:
+            return None
+        returns.append(later / earlier - 1.0)
+    if len(returns) < 2:
+        return None
+    mean = sum(returns) / len(returns)
+    return (sum((item - mean) ** 2 for item in returns) / len(returns)) ** 0.5
+
+
+def volatility_change(closes: list[tuple[float, float]], as_of: float, *, short: int = 3, long: int = 8) -> float | None:
+    """Recent realized volatility minus the prior window. Later closes are ignored."""
+    values = _past(closes, as_of)
+    if len(values) < long + 1:
+        return None
+    recent = _window_vol(values[-(short + 1) :])
+    prior = _window_vol(values[-(long + 1) : -short])
+    if recent is None or prior is None:
+        return None
+    return recent - prior
+
+
+def regime_change(closes: list[tuple[float, float]], as_of: float, *, long: int = 8) -> float | None:
+    """Sign of a regime flip. Zero means the longer return kept its sign. Later closes are ignored."""
+    values = _past(closes, as_of)
+    if len(values) < long + 2 or values[-1 - long] == 0 or values[-2 - long] == 0:
+        return None
+    current = values[-1] / values[-1 - long] - 1.0
+    previous = values[-2] / values[-2 - long] - 1.0
+    if current == 0 or previous == 0 or (current > 0) == (previous > 0):
+        return 0.0
+    return 1.0 if current > 0 else -1.0
+
+
+def order_flow_feature(bid_quantity: float, ask_quantity: float) -> float | None:
+    """Displayed bid-versus-ask imbalance in [-1, 1]. Empty depth is not a flow reading."""
+    total = float(bid_quantity) + float(ask_quantity)
+    if total <= 0:
+        return None
+    return (float(bid_quantity) - float(ask_quantity)) / total
+
+
+def trend_deterioration(closes: list[tuple[float, float]], as_of: float, *, short: int = 3, long: int = 8) -> float | None:
+    """How much the newer move weakened versus the prior move. Later closes are ignored."""
+    values = _past(closes, as_of)
+    if len(values) < long + 1 or values[-1 - long] == 0 or values[-1 - short] == 0:
+        return None
+    short_move = values[-1] / values[-1 - short] - 1.0
+    prior_move = values[-1 - short] / values[-1 - long] - 1.0
+    return prior_move - short_move
+
+
+def _feature_value(sample: dict, name: str) -> float | None:
+    if sample.get(name) is not None:
+        return float(sample[name])
+    if name == "liquidity" and sample.get("depth_change") is not None:
+        return float(sample["depth_change"])
+    return None
+
+
+def _usable(samples: list[dict], *, engine: str) -> list[dict]:
     kept = []
+    wanted = str(engine).upper()
     for sample in samples:
-        if sample.get("forward_return") is None or sample.get("spread") is None:
+        if sample.get("forward_return") is None or sample.get("spread") is None or sample.get("available_at") is None:
             continue
-        available = sample.get("available_at")
+        sample_engine = sample.get("engine")
+        if sample_engine is not None and str(sample_engine).upper() != wanted:
+            continue
+        sample_horizon = sample.get("horizon_sec")
+        if sample_horizon is not None and int(sample_horizon) != verified_horizon_seconds(engine):
+            continue
+        available = float(sample["available_at"])
         label = sample.get("label_at")
-        if available is not None and label is not None and float(available) <= float(label):
+        if label is not None and available <= float(label):
             continue
         kept.append(sample)
     return kept
@@ -88,7 +167,7 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
     Coefficients are zero until enough matured outcomes exist. Each feature is
     clipped to the range those outcomes actually contained.
     """
-    rows = _usable(samples)
+    rows = _usable(samples, engine=engine)
     horizon = verified_horizon_seconds(engine)
     empty = {
         "engine": engine,
@@ -109,7 +188,7 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
     columns = []
     bounds = {}
     for name in FEATURES:
-        present = [float(row[name]) for row in rows if row.get(name) is not None]
+        present = [value for row in rows if (value := _feature_value(row, name)) is not None]
         if len(present) < MIN_CALIBRATION_SAMPLES:
             bounds[name] = (0.0, 0.0, 0.0)
             columns.append([0.0] * len(rows))
@@ -117,7 +196,7 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
         center = sum(present) / len(present)
         lo, hi = min(present), max(present)
         bounds[name] = (center, lo, hi)
-        columns.append([0.0 if row.get(name) is None else min(hi, max(lo, float(row[name]))) - center for row in rows])
+        columns.append([0.0 if (value := _feature_value(row, name)) is None else min(hi, max(lo, value)) - center for row in rows])
     y_mean = sum(y) / len(y)
     centered_y = [value - y_mean for value in y]
     width = len(FEATURES)
@@ -176,9 +255,12 @@ def action_values(
     calibration: dict | None = None,
     momentum: float | None = None,
     depth_change: float | None = None,
+    liquidity: float | None = None,
     volatility_change: float | None = None,
     relative_strength: float | None = None,
     regime_change: float | None = None,
+    order_flow: float | None = None,
+    trend_deterioration: float | None = None,
     engine: str = "DAY_V2",
 ) -> dict[str, float] | None:
     """BUY against cash, or HOLD against an immediate SELL.
@@ -193,10 +275,12 @@ def action_values(
         model,
         {
             "momentum": momentum,
-            "depth_change": depth_change,
+            "liquidity": liquidity if liquidity is not None else depth_change,
             "volatility_change": volatility_change,
             "relative_strength": relative_strength,
             "regime_change": regime_change,
+            "order_flow": order_flow,
+            "trend_deterioration": trend_deterioration,
         },
     )
     spread_cost = max(0.0, float(spread))
