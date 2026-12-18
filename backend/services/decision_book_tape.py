@@ -699,11 +699,12 @@ def observed_quote_bid_depth(
             try:
                 row = conn.execute(
                     f"""
-                    SELECT ts_utc, best_bid, bid_qty_top5, levels_json
-                    FROM {TABLE}
-                    WHERE book_source=? AND symbol=? AND best_bid>0
-                      AND ts_utc>=? AND ts_utc<=?
-                    ORDER BY ts_utc, id LIMIT 1
+                SELECT ts_utc, best_bid, bid_qty_top5, levels_json, book_age_sec
+                FROM {TABLE}
+                WHERE book_source=? AND symbol=? AND best_bid>0
+                  AND ts_utc>=? AND ts_utc<=?
+                  AND (book_age_sec IS NULL OR book_age_sec <= 30)
+                ORDER BY ts_utc, id LIMIT 1
                     """,
                     (EXECUTABLE_QUOTE_SOURCE, sym, lo, hi),
                 ).fetchone()

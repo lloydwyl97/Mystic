@@ -117,6 +117,8 @@ def ensure_counterfactual_tables(conn: sqlite3.Connection) -> None:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN prior_label_at REAL")
         if "execution_revision" not in existing:
             conn.execute(f"ALTER TABLE {table} ADD COLUMN execution_revision INTEGER")
+        if "learning_provenance_json" not in existing:
+            conn.execute(f"ALTER TABLE {table} ADD COLUMN learning_provenance_json TEXT")
 
 
 def record_bar_hold_observation(
@@ -693,6 +695,7 @@ def resolve_verified_paper_counterfactuals(
         with pconn:
             rebuild_counterfactual_targets(pconn, market_db_path, limit=max(1, int(max_batch)))
             reconcile_counterfactual_execution(pconn, market_db_path, limit=max(1, int(max_batch)), migrated_at=moment)
+            stamp_learning_provenance(pconn, limit=max(1, int(max_batch)))
     except sqlite3.Error:
         pass
     finally:
@@ -865,6 +868,81 @@ def reconcile_counterfactual_execution(
     return updated
 
 
+def stamp_learning_provenance(conn: sqlite3.Connection, *, limit: int = 200) -> int:
+    """Record original, prior, and current values once. Does not change the outcome."""
+    ensure_counterfactual_tables(conn)
+    conn.row_factory = sqlite3.Row
+    updated = 0
+    specs = (
+        (
+            "paper_counterfactual_outcomes",
+            "opportunity",
+            """
+            SELECT opportunity, original_net_return, original_price_basis, original_resolved_at,
+                   prior_net_return, prior_price_basis, prior_label_at,
+                   counterfactual_net_return, price_basis, label_at, available_at, execution_revision
+            FROM paper_counterfactual_outcomes
+            WHERE learning_provenance_json IS NULL
+            ORDER BY decision_at ASC
+            LIMIT ?
+            """,
+        ),
+        (
+            "paper_hold_observations",
+            "hold_id",
+            """
+            SELECT hold_id, original_net_return, original_price_basis, original_resolved_at,
+                   prior_net_return, prior_price_basis, prior_label_at,
+                   counterfactual_net_return, price_basis, label_at, available_at, execution_revision
+            FROM paper_hold_observations
+            WHERE resolved_at IS NOT NULL AND learning_provenance_json IS NULL
+            ORDER BY bar_open_ts ASC
+            LIMIT ?
+            """,
+        ),
+    )
+    for table, key_name, query in specs:
+        rows = conn.execute(query, (int(limit),)).fetchall()
+        for row in rows:
+            versions = []
+            if row["original_net_return"] is not None or row["original_price_basis"] is not None:
+                versions.append(
+                    {
+                        "version": 0,
+                        "role": "original",
+                        "net_return": row["original_net_return"],
+                        "price_basis": row["original_price_basis"],
+                        "clock": row["original_resolved_at"],
+                    }
+                )
+            if row["prior_net_return"] is not None or row["prior_price_basis"] is not None:
+                versions.append(
+                    {
+                        "version": 1,
+                        "role": "prior",
+                        "net_return": row["prior_net_return"],
+                        "price_basis": row["prior_price_basis"],
+                        "clock": row["prior_label_at"],
+                    }
+                )
+            versions.append(
+                {
+                    "version": int(row["execution_revision"] or 0),
+                    "role": "current",
+                    "net_return": row["counterfactual_net_return"],
+                    "price_basis": row["price_basis"],
+                    "label_at": row["label_at"],
+                    "available_at": row["available_at"],
+                }
+            )
+            conn.execute(
+                f"UPDATE {table} SET learning_provenance_json=? WHERE {key_name}=? AND learning_provenance_json IS NULL",
+                (json.dumps(versions), row[key_name]),
+            )
+            updated += 1
+    return updated
+
+
 def stamp_counterfactual_availability(conn: sqlite3.Connection, market_db_path: str, *, limit: int = 200) -> int:
     """Compatibility wrapper. The consistent recompute is ``reconcile_counterfactual_execution``."""
     return reconcile_counterfactual_execution(conn, market_db_path, limit=limit)
@@ -933,12 +1011,14 @@ def get_counterfactual_forecast_adjustment(
                 shrink = len(ferrs) / (len(ferrs) + 8.0)
                 confirmed_component = 0.35 * shrink * mean_err
 
-        clock = "COALESCE(available_at, label_at, resolved_at)"
+        clock = "available_at"
+        fresh = "available_at IS NOT NULL AND (label_at IS NULL OR available_at >= label_at)"
         if "paper_counterfactual_outcomes" in tables:
             cf_rows = conn.execute(
                 f"""
                 SELECT counterfactual_net_return FROM paper_counterfactual_outcomes
                 WHERE engine_id=? AND setup=? AND symbol=? AND {clock} < ?
+                  AND {fresh}
                   AND outcome_source='COUNTERFACTUAL_SIMULATED'
                   AND price_basis=?
                 ORDER BY {clock} DESC LIMIT 50
@@ -958,6 +1038,7 @@ def get_counterfactual_forecast_adjustment(
                 f"""
                 SELECT counterfactual_net_return FROM paper_hold_observations
                 WHERE engine_id=? AND symbol=? AND {clock} < ?
+                  AND {fresh}
                   AND price_basis=?
                   AND outcome_source='COUNTERFACTUAL_SIMULATED'
                   AND counterfactual_net_return IS NOT NULL

@@ -153,10 +153,10 @@ def test_executable_hold_reaches_the_forecast_adjustment(tmp_path: Path) -> None
             """
         INSERT INTO paper_hold_observations (
             hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec,
-            resolved_at, counterfactual_net_return, price_basis, outcome_source
-        ) VALUES (?,?,?,?,?,?,?,?,?,?)
+            resolved_at, available_at, counterfactual_net_return, price_basis, outcome_source
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
         """,
-            (f"h{i}", "SCALP_V2", "BTCUSDT", 300 + i * 300, 100, 1800, 2000 + i, net, "size_executable_quote", "COUNTERFACTUAL_SIMULATED"),
+            (f"h{i}", "SCALP_V2", "BTCUSDT", 300 + i * 300, 100, 1800, 2000 + i, 2000 + i, net, "size_executable_quote", "COUNTERFACTUAL_SIMULATED"),
         )
     conn.commit()
     conn.close()
@@ -201,11 +201,11 @@ def test_a_later_label_cannot_enter_an_earlier_decision(tmp_path: Path) -> None:
             """
             INSERT INTO paper_hold_observations (
                 hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec,
-                resolved_at, label_at, counterfactual_net_return, price_basis, outcome_source,
+                resolved_at, label_at, available_at, counterfactual_net_return, price_basis, outcome_source,
                 original_resolved_at
-            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
             """,
-            (f"h{i}", "SCALP_V2", "ETHUSDT", 300 + i * 300, 100, 1800, 1000, 5000, 0.05, "size_executable_quote", "COUNTERFACTUAL_SIMULATED", 1000),
+            (f"h{i}", "SCALP_V2", "ETHUSDT", 300 + i * 300, 100, 1800, 1000, 5000, 5000, 0.05, "size_executable_quote", "COUNTERFACTUAL_SIMULATED", 1000),
         )
     conn.execute(
         """
@@ -363,3 +363,118 @@ def test_previously_rebuilt_record_keeps_originals_and_recomputes_together(tmp_p
     assert row[8] == marked[1]
     assert row[9] == 9000
     assert row[10] == "COUNTERFACTUAL_SIMULATED"
+
+
+def test_missing_or_early_availability_cannot_enter_learning(tmp_path: Path) -> None:
+    paper = tmp_path / "paper.db"
+    conn = sqlite3.connect(paper)
+    ensure_counterfactual_tables(conn)
+    conn.execute(
+        """
+        INSERT INTO paper_hold_observations (
+            hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec,
+            resolved_at, label_at, available_at, counterfactual_net_return, price_basis, outcome_source
+        ) VALUES ('early','SCALP_V2','BTCUSDT',300,100,1800,1000,5000,1000,0.2,'size_executable_quote','COUNTERFACTUAL_SIMULATED')
+        """
+    )
+    conn.execute(
+        """
+        INSERT INTO paper_hold_observations (
+            hold_id, engine_id, symbol, bar_open_ts, ref_price, horizon_sec,
+            resolved_at, label_at, counterfactual_net_return, price_basis, outcome_source
+        ) VALUES ('unreceived','SCALP_V2','BTCUSDT',600,100,1800,1000,1000,0.2,'size_executable_quote','COUNTERFACTUAL_SIMULATED')
+        """
+    )
+    conn.commit()
+    conn.close()
+    _adj, meta = get_counterfactual_forecast_adjustment(str(paper), engine_id="SCALP_V2", symbol="BTCUSDT", setup="BTC_LEAD_LAG_SCALP", before_epoch=4000)
+    assert meta["hold_samples"] == 0
+
+
+def test_partial_book_and_stale_exit_are_not_executable(tmp_path: Path) -> None:
+    partial = tmp_path / "partial.db"
+    _market(partial)
+    with sqlite3.connect(partial) as db:
+        _quote(db, 990, 99.0, 100.0, 0.05, 0.05, json.dumps({"bids": [[99.0, 1.0]], "asks": [[100.0, 0.05]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+    marked = _hypothetical_outcome(str(partial), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert marked is not None
+    assert marked[2] != "size_executable_quote"
+    thin_bid = tmp_path / "thinbid.db"
+    _market(thin_bid)
+    with sqlite3.connect(thin_bid) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 0.01, 5.0, json.dumps({"bids": [[110.0, 0.01]], "asks": [[111.0, 5.0]]}))
+    one_side = _hypothetical_outcome(str(thin_bid), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert one_side is not None
+    assert one_side[2] != "size_executable_quote"
+    stale = tmp_path / "stale.db"
+    _market(stale)
+    with sqlite3.connect(stale) as db:
+        _quote(db, 990, 99.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[99.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        db.execute(
+            "INSERT INTO decision_book_tape (ts_utc, symbol, best_bid, best_ask, bid_qty_top5, ask_qty_top5, book_age_sec, book_source, levels_json) VALUES (?,?,?,?,?,?,?,?,?)",
+            (datetime.fromtimestamp(1060, timezone.utc).isoformat(), "ETHUSDT", 110.0, 111.0, 5.0, 5.0, 120.0, "paper_executable_quote", json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]})),
+        )
+    stale_mark = _hypothetical_outcome(str(stale), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert stale_mark is None or stale_mark[2] != "size_executable_quote"
+
+
+def test_walked_round_trip_pays_both_taker_fees(tmp_path: Path) -> None:
+    from backend.config.trading_economics import TAKER_FEE
+
+    market = tmp_path / "fees.db"
+    _market(market)
+    with sqlite3.connect(market) as db:
+        _quote(db, 990, 100.0, 101.0, 5.0, 5.0, json.dumps({"bids": [[100.0, 5.0]], "asks": [[101.0, 5.0]]}))
+        _quote(db, 1060, 110.0, 111.0, 5.0, 5.0, json.dumps({"bids": [[110.0, 5.0]], "asks": [[111.0, 5.0]]}))
+    marked = _hypothetical_outcome(str(market), symbol="ETHUSDT", decision_ts=1000, horizon_sec=60, before=2000)
+    assert marked is not None
+    assert marked[2] == "size_executable_quote"
+    gross = (110.0 - 101.0) / 101.0
+    assert marked[0] < gross - (2 * TAKER_FEE) + 1e-9
+
+
+def test_provenance_and_migration_leave_the_account_unchanged(tmp_path: Path) -> None:
+    from backend.services.autonomous_research.counterfactual_learning import stamp_learning_provenance
+
+    market = tmp_path / "market.db"
+    paper = tmp_path / "paper.db"
+    _market(market)
+    conn = sqlite3.connect(paper)
+    ensure_counterfactual_tables(conn)
+    conn.execute("CREATE TABLE paper_account (id INTEGER PRIMARY KEY, cash REAL, principal REAL)")
+    conn.execute("INSERT INTO paper_account VALUES (1, 431.01, 957.98)")
+    conn.execute("CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, opportunity TEXT, side TEXT, pnl REAL, filled REAL)")
+    conn.execute("INSERT INTO paper_trades VALUES (1, 'fill', 'SELL', -1.25, 1000)")
+    conn.execute(
+        """
+        INSERT INTO paper_counterfactual_outcomes (
+            opportunity, engine_id, symbol, setup, decision_result, decision_at, horizon_sec,
+            resolved_at, label_at, available_at, counterfactual_net_return, price_basis, outcome_source,
+            original_net_return, original_price_basis, original_resolved_at,
+            prior_net_return, prior_price_basis, prior_label_at, execution_revision
+        ) VALUES (
+            'old','DAY_V2','ETHUSDT','VWAP_REVERSION','PAPER_VERIFIED_COOLDOWN',1000,60,
+            1200,1060,9000,-0.01,'cumulative_top5_mark','COUNTERFACTUAL_SIMULATED',
+            0.2,'observed_bid_mark',1100,0.5,'size_executable_quote',1200,2
+        )
+        """
+    )
+    conn.commit()
+    written = stamp_learning_provenance(conn, limit=10)
+    conn.commit()
+    raw = conn.execute("SELECT learning_provenance_json, counterfactual_net_return, price_basis FROM paper_counterfactual_outcomes").fetchone()
+    account = conn.execute("SELECT cash, principal FROM paper_account").fetchone()
+    trades = conn.execute("SELECT COUNT(*), SUM(pnl) FROM paper_trades").fetchone()
+    conn.close()
+    versions = json.loads(raw[0])
+    assert written == 1
+    assert [item["role"] for item in versions] == ["original", "prior", "current"]
+    assert versions[0]["net_return"] == 0.2
+    assert versions[1]["price_basis"] == "size_executable_quote"
+    assert versions[2]["price_basis"] == "cumulative_top5_mark"
+    assert raw[1] == -0.01
+    assert tuple(account) == (431.01, 957.98)
+    assert trades[0] == 1
+    assert trades[1] == -1.25
