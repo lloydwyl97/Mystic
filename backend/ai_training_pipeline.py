@@ -503,7 +503,14 @@ def _purge_after_holdout_start(
     for sym in {_sym(r.get("symbol")) for r in kept_self} | {_sym(r.get("symbol")) for r in kept_oc} | set(cutoffs):
         anchors = sorted(int(r.get("label_anchor_4h_open_ms") or 0) for r in kept_self if _sym(r.get("symbol")) == sym)
         ids = sorted(int(r.get("id") or 0) for r in kept_oc if _sym(r.get("symbol")) == sym)
-        digest = hashlib.sha256(json.dumps([anchors, ids]).encode()).hexdigest()
+        eligibility = [(int(r.get("id") or 0), r.get("eligibility")) for r in kept_oc if _sym(r.get("symbol")) == sym]
+        outcome_revision = [(int(r.get("id") or 0), r.get("outcome_revision")) for r in kept_oc if _sym(r.get("symbol")) == sym]
+        digest = hashlib.sha256(
+            json.dumps(
+                {"anchors": anchors, "outcome_ids": ids, "eligibility": eligibility, "outcome_revision": outcome_revision},
+                sort_keys=True,
+            ).encode()
+        ).hexdigest()
         cut = cutoffs.get(sym)
         info[sym] = {
             "training_data_end": datetime.fromtimestamp(cut / 1000, tz=timezone.utc).isoformat() if cut is not None else None,
@@ -995,6 +1002,9 @@ class AITrainingDataPipeline:
                             if len(data_points) <= 0:
                                 continue
                             recent_points = data_points[-1000:] if len(data_points) > 1000 else data_points
+                            from backend.services.training_sample_eligibility import sample_is_fit_eligible
+
+                            recent_points = [point for point in recent_points if sample_is_fit_eligible(point)]
                             all_features.extend(recent_points)
 
                         # Do not shuffle: labels are sequential next-step within symbol; shuffling would leak future across symbols/times.

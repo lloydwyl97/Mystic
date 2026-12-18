@@ -104,10 +104,11 @@ def fifo_exchange_performance(db_path: str | Path) -> dict[str, Any]:
         rows = conn.execute(
             """
             SELECT symbol, side, executed_qty, avg_fill_price, fee_amount, fee_asset,
-                   exchange_order_id, COALESCE(event_ts_exchange, event_ts_recorded, '')
+                   exchange_order_id, event_ts_recorded
             FROM live_exchange_fills
             WHERE exchange_order_id IS NOT NULL AND exchange_order_id != ''
-            ORDER BY event_ts_exchange, id
+              AND event_ts_recorded IS NOT NULL AND event_ts_recorded != ''
+            ORDER BY event_ts_recorded, id
             """
         ).fetchall()
         lots: dict[str, list[_Lot]] = {}

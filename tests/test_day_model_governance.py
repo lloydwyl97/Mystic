@@ -326,6 +326,9 @@ def test_no_training_row_leaks_into_holdout():
     assert [r["label_anchor_4h_open_ms"] for r in kept_self] == [t10 - 2 * h4]
     assert [r["id"] for r in kept_oc] == [1]
     assert info[SYM]["training_data_end"].startswith("2026-03-01T10:00")
+    revised = [dict(outcomes[0], eligibility="eligible", outcome_revision=2), outcomes[1]]
+    _, _, revised_info = _purge_after_holdout_start(self_rows, revised, windows)
+    assert revised_info[SYM]["training_fingerprint"] != info[SYM]["training_fingerprint"]
 
 
 def test_candidate_trained_past_holdout_start_cannot_promote(models, tmp_path):

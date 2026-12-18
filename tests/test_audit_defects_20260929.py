@@ -77,8 +77,11 @@ def test_d2_stale_provenance_from_another_lot_is_ignored():
     assert close_is_dust(pos, "NET_PROFIT_EXIT") is True
 
 
-def _fill(qty, px, ts, oid="1"):
-    return {"id": 7, "executed_qty": qty, "avg_fill_price": px, "event_ts_exchange": ts, "exchange_order_id": oid}
+def _fill(qty, px, ts, oid="1", *, recorded=None):
+    row = {"id": 7, "executed_qty": qty, "avg_fill_price": px, "event_ts_exchange": ts, "exchange_order_id": oid}
+    if recorded is not False:
+        row["event_ts_recorded"] = ts if recorded is None else recorded
+    return row
 
 
 def test_e_real_close_needs_executable_venue_sell_near_exit():
@@ -88,6 +91,8 @@ def test_e_real_close_needs_executable_venue_sell_near_exit():
     assert rep.real_close_evidence(t, [_fill(0.08, 1.52, t - 3.0)]) is None
     assert rep.real_close_evidence(t, [_fill(59.7, 1.52, t - 3600.0)]) is None
     assert rep.real_close_evidence(t, []) is None
+    exchange_only = _fill(59.7, 1.52, t - 3.0, "506876898", recorded=False)
+    assert rep.real_close_evidence(t, [exchange_only]) is None
 
 
 def test_f_repair_changes_metadata_only():

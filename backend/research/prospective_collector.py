@@ -425,6 +425,11 @@ def fit_frozen_models(trading_db_path: str | Path) -> dict[str, FrozenStrategyMo
                 last_end = int(r["end_t"])
         if len(indep) < MIN_TRAIN:
             continue
+        from backend.services.training_sample_eligibility import sample_is_fit_eligible
+
+        indep = [row for row in indep if sample_is_fit_eligible(row)]
+        if len(indep) < MIN_TRAIN:
+            continue
         x = np.array([[float(r["feats"][f]) for f in FEATURES] for r in indep], dtype=float)
         heads: dict[str, tuple[np.ndarray, np.ndarray, np.ndarray]] = {}
         means: dict[str, float] = {}

@@ -40,7 +40,7 @@ def real_close_evidence(exit_epoch: float, sell_fills: list[dict[str, Any]]) -> 
     for f in sell_fills or []:
         qty = float(f.get("executed_qty") or 0.0)
         px = float(f.get("avg_fill_price") or 0.0)
-        ts = _epoch(f.get("event_ts_exchange") or f.get("event_ts_recorded"))
+        ts = _epoch(f.get("event_ts_recorded"))
         if qty * px < MIN_EXECUTABLE_SELL_NOTIONAL or not ts:
             continue
         gap = abs(ts - float(exit_epoch or 0.0))

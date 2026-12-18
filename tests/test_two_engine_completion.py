@@ -253,6 +253,7 @@ def test_fifo_matches_quantity_and_leaves_unmatched_sell(tmp_path):
     )
     conn.execute("INSERT INTO live_exchange_fills VALUES (1,'BTC/USDT','BUY',0.002,100000,0.000001,'BTC','b1','t1','t1',200)")
     conn.execute("INSERT INTO live_exchange_fills VALUES (2,'BTC/USDT','SELL',0.003,101000,0.1,'USDT','s1','t2','t2',303)")
+    conn.execute("INSERT INTO live_exchange_fills VALUES (3,'BTC/USDT','SELL',0.002,101000,0.1,'USDT','s-unreconciled','t9',NULL,202)")
     conn.execute("CREATE TABLE paper_trades (id INTEGER PRIMARY KEY, side TEXT, mode TEXT, order_id TEXT, pnl REAL, exit_reason TEXT)")
     conn.execute("INSERT INTO paper_trades VALUES (1,'SELL','paper','',1.0,'MANUAL')")
     conn.commit()
