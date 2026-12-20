@@ -349,6 +349,15 @@ def test_future_busy_file_does_not_suppress_the_watchdog(tmp_path: Path):
 
 def test_watchdog_starts_a_missing_supervisor_before_a_full_restart(tmp_path: Path):
     env = os.environ.copy()
+    # The fixture must simulate a missing supervisor, not find the production
+    # supervisor on a host that is simultaneously running the PAPER system.
+    bin_dir = tmp_path / "bin"
+    bin_dir.mkdir()
+    pgrep = bin_dir / "pgrep"
+    pgrep.write_text("#!/bin/sh\nexit 1\n")
+    pgrep.chmod(0o755)
+    env["PATH"] = str(bin_dir) + os.pathsep + env.get("PATH", "")
+    env["MYSTIC_SUPERVISOR_BUSY"] = str(tmp_path / "busy")
     env.update(
         {
             "MYSTIC_DEPLOY_LOCK": str(tmp_path / "deploy.lock"),
