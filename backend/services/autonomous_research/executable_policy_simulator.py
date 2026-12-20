@@ -156,12 +156,13 @@ def authorized_buy_quantity(
     return quantity
 
 
-OUTCOME_REVISION = 1
+OUTCOME_REVISION = 2
 
 
-def _sample(position: dict, *, features: dict, forward_return: float, spread: float, decision_at: float, label_at: float) -> dict:
+def _sample(position: dict, *, action_head: str, features: dict, forward_return: float, spread: float, decision_at: float, label_at: float) -> dict:
     return {
         "engine": position["engine"],
+        "action_head": action_head,
         "symbol": position["symbol"],
         "horizon_sec": position["horizon"],
         "decision_at": decision_at,
@@ -182,6 +183,8 @@ def _liquidation_net(position: dict, sold: tuple[float, float] | None) -> float 
     if sold is None or original <= 0 or float(position.get("qty") or 0.0) <= 0:
         return None
     filled, price = sold
+    if filled + 1e-12 < float(position["qty"]):
+        return None  # an unsold remainder at cost is not executable liquidation
     proceeds = filled * price * (1.0 - TAKER_FEE)
     unsold = float(position["cost"]) * (1.0 - filled / float(position["qty"]))
     realized = float(position.get("realized_proceeds") or 0.0)
@@ -191,21 +194,32 @@ def _liquidation_net(position: dict, sold: tuple[float, float] | None) -> float 
 def _finished(position: dict, spread: float | None, label_at: float) -> list[dict]:
     """Incremental outcomes for every held observation. A partial slice is not a sample."""
     original = float(position.get("original_cost") or 0.0)
-    if spread is None or original <= 0 or float(position.get("qty") or 0.0) > 1e-12:
+    if original <= 0 or float(position.get("qty") or 0.0) > 1e-12:
         return []
     final = (float(position.get("realized_proceeds") or 0.0) - original) / original
-    observations = position.get("observations") or [{"features": position["features"], "baseline": 0.0, "decision_at": position["opened"]}]
+    observations = position.get("observations") or []
     return [
         _sample(
             position,
+            action_head=observation["action_head"],
             features=observation["features"],
             forward_return=final - float(observation["baseline"]),
-            spread=float(spread),
+            spread=float(observation["spread"]),
             decision_at=float(observation["decision_at"]),
             label_at=label_at,
         )
         for observation in observations
+        if observation.get("spread") is not None
     ]
+
+
+def _observe_continuation(position: dict, features: dict, baseline: float, spread: float, now: float) -> None:
+    observations = position.setdefault("observations", [])
+    if now < position["opened"] + position["horizon"] / 2:
+        return
+    if any(observation["action_head"] == "HOLD" for observation in observations):
+        return
+    observations.append({"action_head": "HOLD", "features": dict(features), "baseline": baseline, "decision_at": now, "spread": spread})
 
 
 def simulate_executable_policy(
@@ -217,6 +231,7 @@ def simulate_executable_policy(
     max_positions: int = VERIFIED_MAX_CONCURRENT_PER_ENGINE,
     calibration: dict | None = None,
     calibrations: dict | None = None,
+    continuation_calibrations: dict | None = None,
     seed_outcomes: list[dict] | None = None,
     freeze: bool = False,
 ) -> dict:
@@ -230,12 +245,16 @@ def simulate_executable_policy(
     positions: dict[tuple[str, str], dict] = {}
     learned: list[dict] = [dict(row) for row in (seed_outcomes or [])]
     models: dict[str, dict | None] = dict.fromkeys(ENGINES)
+    hold_models: dict[str, dict | None] = dict.fromkeys(ENGINES)
     supplied = dict(calibrations or {})
     if calibration is not None and calibration.get("engine"):
         supplied[str(calibration["engine"])] = calibration
     for engine, model in supplied.items():
-        if engine in models and isinstance(model, dict) and model.get("ready"):
+        if engine in models and isinstance(model, dict) and model.get("ready") and model.get("action_head") == "BUY":
             models[engine] = model
+    for engine, model in (continuation_calibrations or {}).items():
+        if engine in hold_models and isinstance(model, dict) and model.get("ready") and model.get("action_head") == "HOLD":
+            hold_models[engine] = model
     pending_misses: list[dict] = []
     trades: list[dict] = []
     peak = cash
@@ -266,6 +285,9 @@ def simulate_executable_policy(
                 fitted = fit_horizon_calibration(learned, engine=engine, before_epoch=now)
                 if fitted.get("ready"):
                     models[engine] = fitted
+                hold_fit = fit_horizon_calibration(learned, engine=engine, action_head="HOLD", before_epoch=now)
+                if hold_fit.get("ready"):
+                    hold_models[engine] = hold_fit
         books = {}
         for symbol, book in (event.get("books") or {}).items():
             books[symbol] = {
@@ -301,16 +323,18 @@ def simulate_executable_policy(
                             round_trip_cost=2.0 * TAKER_FEE,
                             spread=spread,
                             open_net=baseline,
-                            calibration=model,
+                            calibration=hold_models[engine],
                             engine=engine,
                             **features,
                         )
                     )
                     protective = adverse >= _catastrophic_pct(engine)
-                    research_exit = policy == "calibrated" and values is not None and values["SELL"] > values["HOLD"]
+                    research_exit = policy == "calibrated" and now >= position["opened"] + horizon / 2 and not position.get("continuation_evaluated") and values is not None and values["SELL"] > values["HOLD"]
+                    if now >= position["opened"] + horizon / 2 and values is not None:
+                        position["continuation_evaluated"] = True
                     exit_now = protective or now - float(position["opened"]) >= horizon or research_exit
-                    if not exit_now and baseline is not None:
-                        position.setdefault("observations", []).append({"features": dict(features), "baseline": baseline, "decision_at": now})
+                    if not exit_now and baseline is not None and spread is not None:
+                        _observe_continuation(position, features, baseline, float(spread), now)
                     if exit_now:
                         sold = _walk(book["bids"], position["qty"], buy=False)
                         if sold is not None:
@@ -390,7 +414,7 @@ def simulate_executable_policy(
                     "opened": now,
                     "entry_price": price,
                     "worst": price,
-                    "observations": [{"features": dict(features), "baseline": 0.0, "decision_at": now}],
+                    "observations": [{"action_head": "BUY", "features": dict(features), "baseline": 0.0, "decision_at": now, "spread": float(book["spread"])}],
                 }
                 if not take:
                     pending_misses.append(record)
@@ -428,7 +452,9 @@ def simulate_executable_policy(
                 baseline = _liquidation_net(miss, marked)
                 if baseline is not None:
                     current = _features(event, miss["symbol"], miss["engine"], now)
-                    miss.setdefault("observations", []).append({"features": current, "baseline": baseline, "decision_at": now})
+                    spread = book.get("spread")
+                    if spread is not None:
+                        _observe_continuation(miss, current, baseline, float(spread), now)
                 still_pending.append(miss)
                 continue
             sold = _walk(list(book["bids"]), miss["qty"], buy=False)
@@ -471,6 +497,7 @@ def simulate_executable_policy(
         "pending": len(pending_misses),
         "models": {engine: None if models[engine] is None else {"ready": bool(models[engine].get("ready")), "n": models[engine].get("n")} for engine in ENGINES},
         "calibrations": {engine: models[engine] for engine in ENGINES},
+        "continuation_calibrations": hold_models,
     }
 
 

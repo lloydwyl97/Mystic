@@ -145,7 +145,7 @@ def _feature_value(sample: dict, name: str) -> float | None:
     return None
 
 
-def _usable(samples: list[dict], *, engine: str, before_epoch: float | None = None) -> list[dict]:
+def _usable(samples: list[dict], *, engine: str, action_head: str, before_epoch: float | None = None) -> list[dict]:
     """Only complete, current, finite evidence available before a decision may train."""
     kept = []
     wanted = str(engine).upper()
@@ -153,6 +153,8 @@ def _usable(samples: list[dict], *, engine: str, before_epoch: float | None = No
     if before_epoch is not None and _finite_number(before_epoch) is None:
         return kept
     for sample in samples:
+        if sample.get("action_head") != action_head:
+            continue
         if sample.get("complete") is not True or not sample.get("symbol"):
             continue
         if str(sample.get("engine") or "").upper() != wanted:
@@ -195,17 +197,20 @@ def _solve(matrix: list[list[float]], target: list[float]) -> list[float] | None
     return [aug[i][size] for i in range(size)]
 
 
-def fit_horizon_calibration(samples: list[dict], *, engine: str, before_epoch: float | None = None) -> dict:
+def fit_horizon_calibration(samples: list[dict], *, engine: str, action_head: str = "BUY", before_epoch: float | None = None) -> dict:
     """Learn an expected forward return for one engine's authorized horizon.
 
     Coefficients are zero until enough matured outcomes exist. Each feature is
     clipped to the range those outcomes actually contained.
     """
-    rows = _usable(samples, engine=engine, before_epoch=before_epoch)
+    if action_head not in ("BUY", "HOLD"):
+        raise ValueError("unknown action head")
+    rows = _usable(samples, engine=engine, action_head=action_head, before_epoch=before_epoch)
     names = features_for(engine)
     horizon = verified_horizon_seconds(engine)
     empty = {
         "engine": engine,
+        "action_head": action_head,
         "horizon_sec": horizon,
         "n": len(rows),
         "ready": False,
@@ -222,16 +227,20 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str, before_epoch: f
     y = [float(row["forward_return"]) for row in rows]
     columns = []
     bounds = {}
+    scales = {}
     for name in names:
         present = [value for row in rows if (value := _feature_value(row, name)) is not None]
         if len(present) < MIN_CALIBRATION_SAMPLES:
             bounds[name] = (0.0, 0.0, 0.0)
+            scales[name] = 1.0
             columns.append([0.0] * len(rows))
             continue
         center = sum(present) / len(present)
         lo, hi = min(present), max(present)
+        scale = math.sqrt(sum((v - center) ** 2 for v in present) / len(present))
+        scales[name] = scale if scale > 1e-12 else 1.0
         bounds[name] = (center, lo, hi)
-        columns.append([0.0 if (value := _feature_value(row, name)) is None else min(hi, max(lo, value)) - center for row in rows])
+        columns.append([0.0 if (value := _feature_value(row, name)) is None else (min(hi, max(lo, value)) - center) / scales[name] for row in rows])
     y_mean = sum(y) / len(y)
     centered_y = [value - y_mean for value in y]
     width = len(names)
@@ -250,12 +259,13 @@ def fit_horizon_calibration(samples: list[dict], *, engine: str, before_epoch: f
         return empty
     return {
         "engine": engine,
+        "action_head": action_head,
         "horizon_sec": horizon,
         "n": len(rows),
         "ready": True,
         "intercept": y_mean,
         "mean_spread": sum(float(row["spread"]) for row in rows) / len(rows),
-        "coefficients": dict(zip(names, beta, strict=True)),
+        "coefficients": {name: coef / scales[name] for name, coef in zip(names, beta, strict=True)},
         "minimum": {name: bounds[name][1] for name in names},
         "maximum": {name: bounds[name][2] for name in names},
         "center": {name: bounds[name][0] for name in names},
@@ -301,14 +311,18 @@ def action_values(
     """BUY against cash, or HOLD against the same liquidation as SELL.
 
     An open position's SELL is the executable liquidation now. HOLD is that
-    same liquidation plus the incremental return predicted from the features
-    supplied for this bar. The spread adjustment changes only that increment.
+    same liquidation plus the separate continuation prediction. The entry
+    spread adjustment is never applied to the incremental liquidation target.
     """
     del round_trip_cost
     spread = _finite_number(spread)
     if spread is None or spread < 0 or (open_net is not None and _finite_number(open_net) is None):
         return None
-    model = calibration or fit_horizon_calibration([], engine=engine)
+    head = "BUY" if open_net is None else "HOLD"
+    model = calibration or fit_horizon_calibration([], engine=engine, action_head=head)
+    if model.get("action_head") != head:
+        # Older mixed-target artifacts are not interchangeable with either head.
+        model = fit_horizon_calibration([], engine=engine, action_head=head)
     if str(model.get("engine") or "").upper() != str(engine).upper() or model.get("horizon_sec") != verified_horizon_seconds(engine):
         return None
     forward = expected_forward_return(
@@ -326,13 +340,13 @@ def action_values(
     spread_cost = max(0.0, float(spread))
     trained_spread = model.get("mean_spread")
     spread_gap = 0.0 if trained_spread is None else spread_cost - float(trained_spread)
-    incremental = forward - spread_gap
+    incremental = forward - spread_gap if head == "BUY" else forward
     if open_net is None:
         return {"BUY": incremental if model.get("ready") else 0.0, "HOLD": 0.0, "SELL": 0.0}
     baseline = float(open_net)
     if not model.get("ready"):
         incremental = 0.0
-    return {"BUY": incremental if model.get("ready") else 0.0, "HOLD": baseline + incremental, "SELL": baseline}
+    return {"BUY": 0.0, "HOLD": baseline + incremental, "SELL": baseline}
 
 
 def sequential_account(episodes: list[dict[str, float | None]], *, starting_equity: float) -> dict[str, float]:
