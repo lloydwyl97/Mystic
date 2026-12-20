@@ -11,6 +11,7 @@ from backend.services.spread_book_telemetry import book_payload
 from backend.services.verified_paper_authority import (
     apply_dashboard_authority,
     apply_day_health_authority,
+    apply_performance_authority,
     apply_status_authority,
     read_verified_paper_view,
     reconcile_execution_chains,
@@ -299,3 +300,36 @@ def test_spread_bps_use_the_mid_and_not_a_percent_label():
     assert btc["spread_bps"] < 0.2
     assert 1.3 < eth["spread_bps"] < 1.5
     assert SCHEMA
+
+
+def test_paper_aliases_presentation_and_operator_pause(tmp_path, monkeypatch):
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    paper = market.with_name("verified_paper_execution.db")
+    with sqlite3.connect(market) as db:
+        db.execute("CREATE TABLE portfolio_engine_ledger (id INTEGER, kill_switch_mode TEXT, kill_switch_reason TEXT)")
+        db.execute("INSERT INTO portfolio_engine_ledger VALUES (1,'PAUSE_BUYS','operator')")
+    with sqlite3.connect(paper) as db:
+        db.execute(
+            "INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+            ("DAY_V2", "BTCUSDT", "VWAP_REVERSION", "dust", 1, 0.001, 100, 0.001, 110, 100, 1, None),
+        )
+    legacy = {"primary_result_label": "LIVE", "primary_result_usd": 999}
+    out = apply_status_authority({"cash_usdt": 999, "pnl_presentation": legacy, "dust_market_value": 99}, market)
+    assert out["cash_usdt"] == out["cash_balance"]
+    assert out["net_liquidatable_equity"] == out["total_equity"]
+    assert out["dust_pending_positions_current"] == 1
+    assert out["dust_market_value"] == pytest.approx(out["positions_value"])
+    assert out["positions"] == []
+    assert out["dust_positions"][0]["symbol"] == "BTCUSDT"
+    assert out["effective_entry_permitted"] is False
+    assert out["pause_reason"] == "PAPER_OPERATOR_PAUSE"
+    assert out["pnl_presentation"]["primary_result_usd"] == out["realized_pnl"]
+    assert out["pnl_presentation"]["book"] == "verified_paper"
+    assert out["legacy_portfolio_ledger"]["pnl_presentation"] == legacy
+    perf = apply_performance_authority({"pnl_presentation": legacy}, market)
+    assert perf["pnl_presentation"]["primary_result_usd"] == perf["performance"]["realized_pnl"]
+    assert perf["legacy_pnl_presentation"] == legacy
+    dash = apply_dashboard_authority({"performance": {"pnl_presentation": legacy}}, market)
+    assert dash["performance"]["pnl_presentation"]["primary_result_usd"] == dash["performance"]["performance"]["realized_pnl"]
+    assert dash["legacy_portfolio_ledger"]["pnl_presentation"] == legacy

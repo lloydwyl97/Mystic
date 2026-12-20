@@ -985,7 +985,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             sealed_mtf=sealed_mtf,
             market_mtf_map=market_mtf_map,
         )
-        role_learned_adj, role_samples = get_active_paper_role_adjustment(role_dbs, sig.symbol, eng_family, mtf_ctx) if role_dbs else (0.0, 0)
+        role_learned_adj, role_samples = get_active_paper_role_adjustment(role_dbs, sig.symbol, eng_family, mtf_ctx, before_epoch=float(decision)) if role_dbs else (0.0, 0)
         regime_snap = None
         if mkt_ready:
             if sig.symbol not in regime_cache:
@@ -1328,7 +1328,7 @@ class VerifiedPaper:
             from backend.services.paper_position_management import discovery_day_signals, structure_day_signals
 
             present = {getattr(sig, "opportunity_id", None) for sig in candidates[DAY]}
-            for extra in (*structure_day_signals(str(self.market), int(bar)), *discovery_day_signals(str(self.market), int(bar))):
+            for extra in (*structure_day_signals(str(self.market), int(bar), now_ts=as_of), *discovery_day_signals(str(self.market), int(bar), now_ts=as_of)):
                 if extra.opportunity_id not in present:
                     candidates[DAY].append(extra)
                     present.add(extra.opportunity_id)

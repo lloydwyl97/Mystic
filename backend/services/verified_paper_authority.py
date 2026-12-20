@@ -31,7 +31,7 @@ def _sqlite_file(path: Path) -> bool:
 def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     """Read-only view of the verified paper book. None when the ledger is absent."""
     from backend.config.trading_economics import TAKER_FEE
-    from backend.services.verified_paper_execution import VerifiedPaper, _connect, ledger_path
+    from backend.services.verified_paper_execution import VerifiedPaper, _connect, _operator_blocks, ledger_path
 
     path = ledger_path(market_path)
     if not path.is_file():
@@ -50,7 +50,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     high = float(account["high"])
     equity_f = float(equity)
     resume_equity = high * float(EQUITY_CIRCUIT_BREAKER_FRACTION)
-    block = ""
+    block = "PAPER_OPERATOR_PAUSE" if _operator_blocks(market_path) else ""
     active = [row for row in positions if not row["dust"]]
     dust = [row for row in positions if row["dust"]]
     mark_value = sum(float(row["quantity"]) * float(row["mark"]) * (1.0 - float(TAKER_FEE)) for row in positions)
@@ -100,6 +100,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         "losing_sells": sells - wins,
         "active_positions": len(active),
         "dust_positions": len(dust),
+        "dust_market_value": sum(float(row["quantity"]) * float(row["mark"]) * (1.0 - float(TAKER_FEE)) for row in dust),
         "position_rows": rows,
         "entry_permitted": block == "",
         "trading_paused": block != "",
@@ -172,6 +173,24 @@ def _verified_paper_mode_labels() -> dict[str, Any]:
     }
 
 
+def _paper_presentation(view: dict[str, Any]) -> dict[str, Any]:
+    """Do not describe the historical live ledger as current paper performance."""
+    return {
+        "book": "verified_paper",
+        "account_execution_mode": "paper",
+        "primary_result_label": "PAPER (verified realized sell P&L, after fees)",
+        "primary_result_usd": view["realized_pnl"],
+        "primary_result_is_exchange_reconciled": False,
+        "paper_realized_usd": view["realized_pnl"],
+        "unrealized_pnl": view["unrealized_pnl"],
+        "total_pnl": view["realized_pnl"] + view["unrealized_pnl"],
+        "current_equity_usd": view["total_equity"],
+        "net_liquidatable_equity_usd": view["total_equity"],
+        "contributed_principal_usd": view["principal"],
+        "paper_is_not_live_performance": True,
+    }
+
+
 def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
     """Point operator fields at the paper book and keep the ledger copy."""
     from backend.services.verified_paper_execution import enabled
@@ -203,6 +222,14 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
         "failsafe_active",
         "kill_switch",
         "day_entry_enabled",
+        "cash_usdt",
+        "net_liquidatable_equity",
+        "pnl_presentation",
+        "positions",
+        "open_positions",
+        "dust_positions",
+        "dust_market_value",
+        "dust_pending_positions_current",
     )
     payload["legacy_portfolio_ledger"] = {"book": "portfolio_engine_ledger", **{key: payload.get(key) for key in legacy_keys if key in payload}}
     for key in (
@@ -230,6 +257,14 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
             payload[key] = view[key]
     payload["principal"] = view["principal"]
     payload["available_balance"] = view["cash_balance"]
+    payload["cash_usdt"] = view["cash_balance"]
+    payload["net_liquidatable_equity"] = view["total_equity"]
+    payload["pnl_presentation"] = _paper_presentation(view)
+    payload["open_positions"] = [row for row in view["position_rows"] if not row["dust"]]
+    payload["positions"] = payload["open_positions"]
+    payload["dust_positions"] = [row for row in view["position_rows"] if row["dust"]]
+    payload["dust_market_value"] = view["dust_market_value"]
+    payload["dust_pending_positions_current"] = view["dust_positions"]
     payload["authoritative_book"] = "verified_paper"
     payload["buys"] = view["buys"]
     payload["sells"] = view["sells"]
@@ -324,6 +359,7 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
         "operator": snapshot.get("operator"),
         "positions": snapshot.get("positions"),
         "performance": (snapshot.get("performance") or {}).get("performance"),
+        "pnl_presentation": (snapshot.get("performance") or {}).get("pnl_presentation"),
     }
     risk = dict(snapshot.get("risk") or {})
     risk.update(
@@ -386,6 +422,7 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
         }
     )
     performance["performance"] = block
+    performance["pnl_presentation"] = _paper_presentation(view)
     snapshot["performance"] = performance
     snapshot["positions"] = {
         "positions": view["position_rows"],
@@ -411,6 +448,8 @@ def apply_performance_authority(payload: dict[str, Any], market_path: str | Path
     out = dict(payload)
     out["legacy_portfolio_performance"] = out.get("performance")
     out["legacy_trades"] = out.get("trades")
+    out["legacy_pnl_presentation"] = out.get("pnl_presentation")
+    out["pnl_presentation"] = _paper_presentation(view)
     closed = int(view["sells"])
     wins = int(view["winning_sells"])
     equity = float(view["total_equity"])

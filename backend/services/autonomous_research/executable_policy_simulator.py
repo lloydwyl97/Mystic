@@ -7,6 +7,7 @@ simulator does not submit orders.
 
 from __future__ import annotations
 
+import math
 from types import SimpleNamespace
 
 from backend.config.trading_economics import TAKER_FEE
@@ -242,16 +243,6 @@ def simulate_executable_policy(
     last_mark = cash
     last_exit: dict[tuple[str, str], float] = {}
 
-    def _matured(engine: str, now: float) -> list[dict]:
-        return [
-            row
-            for row in learned
-            if row.get("engine") == engine
-            and row.get("available_at") is not None
-            and float(row["available_at"]) <= now
-            and (row.get("label_at") is None or float(row["available_at"]) > float(row["label_at"]))
-        ]
-
     def _mark(event: dict) -> float:
         equity = cash
         for (_engine, symbol), pos in positions.items():
@@ -260,13 +251,19 @@ def simulate_executable_policy(
             equity += pos["cost"] if sold is None else sold[0] * sold[1] * (1.0 - TAKER_FEE) + pos["cost"] * (1.0 - sold[0] / pos["qty"])
         return equity
 
-    ordered = [event for event in events if event.get("received_at") is not None and float(event["received_at"]) + 1e-12 >= float(event["ts"])]
+    def valid_clock(event: dict) -> bool:
+        try:
+            receipt, quote = float(event["received_at"]), float(event["ts"])
+        except (KeyError, TypeError, ValueError, OverflowError):
+            return False
+        return math.isfinite(receipt) and math.isfinite(quote) and receipt >= quote
+
+    ordered = [event for event in events if valid_clock(event)]
     for event in sorted(ordered, key=lambda item: float(item["received_at"])):
         now = float(event["received_at"])
         if not freeze:
             for engine in ENGINES:
-                matured = _matured(engine, now)
-                fitted = fit_horizon_calibration(matured, engine=engine)
+                fitted = fit_horizon_calibration(learned, engine=engine, before_epoch=now)
                 if fitted.get("ready"):
                     models[engine] = fitted
         books = {}

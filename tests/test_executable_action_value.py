@@ -310,3 +310,26 @@ def test_a_miss_does_not_take_a_real_buy_and_current_features_can_sell():
     assert values is not None
     assert values["SELL"] == 0.01
     assert values["HOLD"] < values["SELL"]
+
+
+
+def test_calibration_rejects_invalid_and_not_yet_available_evidence():
+    import math
+
+    valid = {"engine": "DAY_V2", "symbol": "BTCUSDT", "horizon_sec": 3600, "complete": True, "decision_at": 1.0,
+             "label_at": 3601.0, "available_at": 3602.0, "outcome_revision": 1, "outcome_revision_current": 1,
+             "spread": 0.001, "forward_return": 0.002, "momentum": 0.01}
+    rows = [dict(valid) for _ in range(24)]
+    for invalid in (
+        {"available_at": float("nan")}, {"label_at": float("inf")}, {"decision_at": float("nan")},
+        {"horizon_sec": "bad"}, {"spread": -0.001}, {"complete": None}, {"outcome_revision": 1.5},
+        {"available_at": 4000.0}, {"available_at": 5000.0},
+    ):
+        rows.append(dict(valid, **invalid))
+    assert fit_horizon_calibration(rows, engine="DAY_V2", before_epoch=3602.0)["n"] == 0
+    model = fit_horizon_calibration(rows, engine="DAY_V2", before_epoch=4000.0)
+    assert model["ready"] and model["n"] == 24
+    assert math.isfinite(action_values(round_trip_cost=0.0, spread=0.001, momentum=float("nan"),
+                                       calibration=model, engine="DAY_V2")["BUY"])
+    assert action_values(round_trip_cost=0.0, spread=float("nan"), calibration=model, engine="DAY_V2") is None
+    assert action_values(round_trip_cost=0.0, spread=0.001, calibration=model, engine="SCALP_V2") is None

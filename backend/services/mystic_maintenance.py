@@ -470,9 +470,16 @@ def select_retained(
     ``keep_daily`` distinct days and the newest per ISO week for ``keep_weekly`` weeks.
     """
     keep: set[Path] = set()
-    newest = newest_verified(backups)
-    if newest:
-        keep.add(newest.path)
+    # Always preserve two distinct verified generations when they exist,
+    # including in aggressive mode; a compressed copy is a restore point.
+    seen_restore_times: set[datetime] = set()
+    for b in sorted((b for b in backups if b.verified), key=lambda b: b.ts, reverse=True):
+        if b.ts in seen_restore_times:
+            continue
+        keep.add(b.path)
+        seen_restore_times.add(b.ts)
+        if len(seen_restore_times) == 2:
+            break
     verified_count = sum(1 for b in backups if b.verified)
     for b in backups:
         if b.path.name in pinned:
@@ -527,6 +534,16 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
         # verified backup or the last remaining verified fallback.
         apply_backup_retention(cfg, mode="normal", dry_run=False, opened=open_paths())
         free = shutil.disk_usage(cfg.backup_dir).free
+        # A large live database can outgrow the space available for a second
+        # raw copy. Keep the previous verified restore point losslessly, but
+        # permit its checked compression before taking the new online backup.
+        # Do not sacrifice the disk reserve or an open or pinned restore point.
+        if free < need:
+            previous = newest_verified(list_backups(cfg.backup_dir))
+            if previous and not previous.compressed and previous.path.name not in pinned_names(cfg.backup_dir) and not _is_open(previous.path, open_paths()):
+                res = compress_backup(previous, owner=cfg.owner, reserve_bytes=cfg.backup_free_reserve_bytes)
+                logger.info("MAINT backup_headroom_compression %s", json.dumps(res))
+                free = shutil.disk_usage(cfg.backup_dir).free
     if free < need:
         logger.warning("BACKUP_SKIPPED_INSUFFICIENT_SPACE free_bytes=%s need_bytes=%s", free, need)
         return {"status": "skipped", "reason": "insufficient_free_space", "free_bytes": free, "need_bytes": need}
@@ -534,13 +551,30 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
     final = cfg.backup_dir / backup_name(ts)
     if dry_run:
         return {"status": "dry_run", "would_write": str(final), "estimated_bytes": db_bytes}
+    return _write_verified_snapshot(db, final, owner=cfg.owner, reason=reason, ts=ts, reserve_bytes=cfg.backup_free_reserve_bytes)
+
+
+def _write_verified_snapshot(db: Path, final: Path, *, owner: str, reason: str, ts: datetime, reserve_bytes: int) -> dict[str, Any]:
+    """Publish a self-contained, integrity-checked SQLite copy and manifest."""
     partial = final.with_name(final.name + ".partial")
     started = time.monotonic()
     try:
-        src = sqlite3.connect(str(db), timeout=60)
+        src = sqlite3.connect(f"file:{db}?mode=ro", uri=True, timeout=60)
         dst = sqlite3.connect(str(partial))
         try:
-            src.backup(dst)
+
+            def check_headroom(_status: int, _remaining: int, _total: int) -> None:
+                if shutil.disk_usage(final.parent).free < reserve_bytes + 2 * 1024**2:
+                    raise OSError("backup copy would consume disk reserve")
+
+            # Pin the source read transaction so writes on another connection cannot
+            # restart a multi-gigabyte WAL backup on every page batch. The reader
+            # is released immediately after copying; integrity/hash checks are on
+            # the destination only. The progress reserve also covers WAL growth.
+            src.execute("BEGIN")
+            src.execute("SELECT name FROM sqlite_master LIMIT 1").fetchone()
+            src.backup(dst, pages=256, progress=check_headroom)
+            src.rollback()
             # A self-contained single file: no -wal/-shm sidecars appear when it is read
             # (the app re-enables WAL on its own connections after a restore).
             dst.execute("PRAGMA journal_mode=DELETE")
@@ -560,7 +594,7 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
         # unverified file, which the next verify pass adopts. A partial name is never
         # treated as a finished backup.
         partial.replace(final)
-        _chown(final, cfg.owner)
+        _chown(final, owner)
         manifest = {
             "name": final.name,
             "source": str(db),
@@ -573,7 +607,7 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
             "reason": reason,
         }
         _write_json_atomic(manifest_path_for(final), manifest)
-        _chown(manifest_path_for(final), cfg.owner)
+        _chown(manifest_path_for(final), owner)
     except Exception as exc:
         partial.unlink(missing_ok=True)
         return {"status": "error", "error": str(exc)[:300]}
@@ -591,6 +625,69 @@ ADOPT_MIN_AGE_SEC = 600
 ADOPTED_REASON = "adopted_unverified"
 DEPLOY_SNAPSHOT_REASON = "deploy_snapshot"
 DEPLOY_SNAPSHOT_GLOB = "mystic_trading*.db"
+
+
+def backup_paper_ledgers(cfg: MaintConfig, *, dry_run: bool) -> dict[str, Any]:
+    """Back up the actual verified paper account and its separate comparator.
+
+    These are independent SQLite snapshots, not an atomic multi-DB checkpoint.
+    Each ledger retains its own verified generations. Legacy/main backup cleanup
+    must not mistake these account snapshots for its own catalog files.
+    """
+    root = cfg.backups_root / "verified-paper-ledgers"
+    reports: dict[str, Any] = {}
+    now = utc_now().replace(microsecond=0)
+    for name in ("verified_paper_execution", "verified_paper_structural"):
+        db = cfg.repo / f"{name}.db"
+        if not db.is_file():
+            reports[name] = {"status": "missing_source"}
+            continue
+        folder = root / name
+        prefix = f"{name}_"
+
+        def catalog(folder: Path = folder, prefix: str = prefix) -> list[BackupInfo]:
+            out = []
+            if not folder.is_dir():
+                return out
+            for path in folder.iterdir():
+                match = re.fullmatch(re.escape(prefix) + r"(\d{8}T\d{6}Z)\.db", path.name)
+                if not match or not path.is_file() or path.is_symlink():
+                    continue
+                try:
+                    ts = datetime.strptime(match.group(1), "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc)
+                    manifest = json.loads(manifest_path_for(path).read_text())
+                    if isinstance(manifest, dict):
+                        out.append(BackupInfo(path, ts, False, manifest))
+                except (OSError, ValueError):
+                    continue
+            return out
+
+        previous = newest_verified(catalog())
+        if previous and now - previous.ts < timedelta(hours=cfg.backup_interval_hours):
+            reports[name] = {"status": "current", "path": str(previous.path), "verified_utc": previous.manifest.get("verified_utc")}
+            continue
+        final = folder / f"{prefix}{now.strftime('%Y%m%dT%H%M%SZ')}.db"
+        if dry_run:
+            reports[name] = {"status": "dry_run", "would_write": str(final)}
+            continue
+        folder.mkdir(parents=True, exist_ok=True)
+        need = int((db.stat().st_size + _size(Path(f"{db}-wal"))) * 1.05) + cfg.backup_free_reserve_bytes
+        if shutil.disk_usage(folder).free < need:
+            reports[name] = {"status": "skipped", "reason": "insufficient_free_space"}
+            continue
+        result = _write_verified_snapshot(db, final, owner=cfg.owner, reason="verified_paper_ledger", ts=now, reserve_bytes=cfg.backup_free_reserve_bytes)
+        reports[name] = result
+        if result.get("status") != "ok":
+            continue
+        backups = catalog()
+        keep = select_retained(backups, now=now, keep_hourly=cfg.keep_hourly, keep_daily=cfg.keep_daily, keep_weekly=cfg.keep_weekly, pinned=pinned_names(folder))
+        opened = open_paths()
+        for b in backups:
+            if b.path not in keep and b.verified and not _is_open(b.path, opened):
+                b.path.unlink()
+                b.manifest_path.unlink(missing_ok=True)
+    failed = any(result.get("status") in {"error", "skipped", "missing_source"} for result in reports.values())
+    return {"status": "error" if failed else "ok", "ledgers": reports}
 
 
 def verify_unverified_backups(
@@ -783,18 +880,25 @@ def unmanaged_backups(cfg: MaintConfig) -> list[dict[str, Any]]:
     return sorted(rows, key=lambda r: r["bytes"], reverse=True)
 
 
-def compress_backup(info: BackupInfo, *, owner: str = "mystic") -> dict[str, Any]:
+def compress_backup(info: BackupInfo, *, owner: str = "mystic", reserve_bytes: int = 2 * GIB) -> dict[str, Any]:
     """gzip a verified backup; the original is removed only after the round trip matches."""
     src = info.path
     gz = src.with_name(src.name + ".gz")
     partial = gz.with_name(gz.name + ".partial")
     expected = info.manifest.get("sha256")
+    if not info.verified or info.compressed:
+        return {"status": "error", "error": "not a verified raw backup"}
     h = hashlib.sha256()
     try:
         with open(src, "rb") as fin, gzip.open(partial, "wb", compresslevel=6) as fout:
             for chunk in iter(lambda: fin.read(4 * 1024 * 1024), b""):
+                # Leave headroom even for incompressible pages and a busy live DB.
+                if shutil.disk_usage(src.parent).free < reserve_bytes + len(chunk) + 65536:
+                    raise OSError("backup compression would consume disk reserve")
                 h.update(chunk)
                 fout.write(chunk)
+        with open(partial, "rb") as fh:
+            os.fsync(fh.fileno())
         if h.hexdigest() != expected:
             partial.unlink(missing_ok=True)
             return {"status": "error", "error": "source changed since verification"}
@@ -898,7 +1002,7 @@ def apply_backup_retention(
         _action(actions, "compress_backup", b.path, dry_run=dry_run, bytes=size)
         if dry_run:
             continue
-        res = (compress or (lambda info: compress_backup(info, owner=cfg.owner)))(b)
+        res = (compress or (lambda info: compress_backup(info, owner=cfg.owner, reserve_bytes=cfg.backup_free_reserve_bytes)))(b)
         if res.get("status") == "ok":
             reclaimed += size - int(res.get("bytes_after") or 0)
         else:
@@ -1330,11 +1434,15 @@ def passive_wal_checkpoint(db_path: Path) -> dict[str, Any]:
 
 
 def expected_reboot_kernel(pkgs: str | None) -> str | None:
+    # Package-manager output can name both the preceding and replacement
+    # kernel. Compare version components, not the first line or text order.
+    versions = []
     for line in str(pkgs or "").splitlines():
-        name = line.strip()
-        if name.startswith("linux-image-") and name.endswith("-generic"):
-            return name.removeprefix("linux-image-")
-    return None
+        match = re.fullmatch(r"linux-image-(\d+(?:[.-]\d+)+)-generic", line.strip())
+        if match:
+            version = match.group(1)
+            versions.append((tuple(int(part) for part in re.split(r"[.-]", version)), f"{version}-generic"))
+    return max(versions)[1] if versions else None
 
 
 def exchange_open_orders_count(env_file: Path | None = None) -> int | None:
@@ -1579,8 +1687,14 @@ def post_reboot_checks(cfg: MaintConfig) -> list[str]:
         failures.append(f"status_http:{code}")
     else:
         live = data.get("always_live") or {}
-        if str(live.get("execution_mode") or "").upper() != "LIVE":
+        # AGENTS.md: the verified-paper account is the only authorized order
+        # authority. A healthy paper restart must not be reported as a failure.
+        if str(live.get("execution_mode") or "").upper() != "PAPER":
             failures.append(f"execution_mode:{live.get('execution_mode')}")
+        if str(live.get("configured_mode") or "").upper() != "PAPER":
+            failures.append(f"configured_mode:{live.get('configured_mode')}")
+        if live.get("day_live") is not False or live.get("scalp_live") is not False:
+            failures.append("real_money_execution_not_confirmed_off")
         if str(data.get("kill_switch_mode") or "").upper() != "RESUME":
             failures.append(f"kill_switch:{data.get('kill_switch_mode')}")
         if str(data.get("account_status") or "").upper() != "HEALTHY":
@@ -1731,6 +1845,9 @@ def run_maintenance(
             report["temp"] = clean_temp(cfg, mode=mode, dry_run=dry_run, opened=opened)
             report["logs"] = apply_log_retention(cfg, mode=mode, dry_run=dry_run, opened=opened)
             report["errors"] += report["logs"].get("errors", [])
+            report["paper_ledger_backup"] = owner_task("backup-paper-ledgers", *(["--dry-run"] if dry_run else []))
+            if report["paper_ledger_backup"].get("status") == "error":
+                report["errors"].append("paper_ledger_backup_failed")
             if backup_due(cfg):
                 report["backup_create"] = owner_task("backup-create", *(["--dry-run"] if dry_run else []))
                 if report["backup_create"].get("status") == "error":

@@ -129,47 +129,51 @@ def trend_deterioration(closes: list[tuple[float, float]], as_of: float, *, shor
     return prior_move - short_move
 
 
+def _finite_number(value) -> float | None:
+    try:
+        number = float(value)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return number if math.isfinite(number) else None
+
+
 def _feature_value(sample: dict, name: str) -> float | None:
     if sample.get(name) is not None:
-        return float(sample[name])
-    if name == "liquidity" and sample.get("depth_change") is not None:
-        return float(sample["depth_change"])
+        return _finite_number(sample[name])
+    if name == "liquidity":
+        return _finite_number(sample.get("depth_change"))
     return None
 
 
-def _usable(samples: list[dict], *, engine: str) -> list[dict]:
-    """A calibrated row needs its engine, coin, horizon, and a later availability clock."""
+def _usable(samples: list[dict], *, engine: str, before_epoch: float | None = None) -> list[dict]:
+    """Only complete, current, finite evidence available before a decision may train."""
     kept = []
     wanted = str(engine).upper()
     horizon = verified_horizon_seconds(engine)
+    if before_epoch is not None and _finite_number(before_epoch) is None:
+        return kept
     for sample in samples:
-        if sample.get("complete") is False:
-            continue
-        if sample.get("forward_return") is None or sample.get("spread") is None:
-            continue
-        if sample.get("available_at") is None or sample.get("label_at") is None or sample.get("symbol") is None:
-            continue
-        if sample.get("decision_at") is None or sample.get("outcome_revision") is None or sample.get("outcome_revision_current") is None:
+        if sample.get("complete") is not True or not sample.get("symbol"):
             continue
         if str(sample.get("engine") or "").upper() != wanted:
             continue
-        if sample.get("horizon_sec") is None or int(sample["horizon_sec"]) != horizon:
+        if _finite_number(sample.get("horizon_sec")) != horizon:
             continue
-        try:
-            forward = float(sample["forward_return"])
-            spread = float(sample["spread"])
-            available = float(sample["available_at"])
-            label = float(sample["label_at"])
-            decision = float(sample["decision_at"])
-            revision = int(sample["outcome_revision"])
-            current = int(sample["outcome_revision_current"])
-        except (TypeError, ValueError):
+        forward = _finite_number(sample.get("forward_return"))
+        spread = _finite_number(sample.get("spread"))
+        available = _finite_number(sample.get("available_at"))
+        label = _finite_number(sample.get("label_at"))
+        decision = _finite_number(sample.get("decision_at"))
+        revision = _finite_number(sample.get("outcome_revision"))
+        current = _finite_number(sample.get("outcome_revision_current"))
+        if any(value is None for value in (forward, spread, available, label, decision, revision, current)):
             continue
-        if revision != current or decision > label or not math.isfinite(forward) or not math.isfinite(spread) or available <= label:
+        if spread < 0 or revision != current or not revision.is_integer() or decision > label or available <= label:
+            continue
+        if before_epoch is not None and available >= before_epoch:
             continue
         kept.append(sample)
     return kept
-
 
 def _solve(matrix: list[list[float]], target: list[float]) -> list[float] | None:
     size = len(target)
@@ -191,13 +195,13 @@ def _solve(matrix: list[list[float]], target: list[float]) -> list[float] | None
     return [aug[i][size] for i in range(size)]
 
 
-def fit_horizon_calibration(samples: list[dict], *, engine: str) -> dict:
+def fit_horizon_calibration(samples: list[dict], *, engine: str, before_epoch: float | None = None) -> dict:
     """Learn an expected forward return for one engine's authorized horizon.
 
     Coefficients are zero until enough matured outcomes exist. Each feature is
     clipped to the range those outcomes actually contained.
     """
-    rows = _usable(samples, engine=engine)
+    rows = _usable(samples, engine=engine, before_epoch=before_epoch)
     names = features_for(engine)
     horizon = verified_horizon_seconds(engine)
     empty = {
@@ -266,7 +270,7 @@ def expected_forward_return(calibration: dict, features: dict[str, float | None]
         return 0.0
     total = float(calibration["intercept"])
     for name in features_for(str(calibration.get("engine") or "")):
-        value = features.get(name)
+        value = _finite_number(features.get(name))
         if value is None or name not in calibration["coefficients"] or calibration["coefficients"][name] == 0.0:
             continue
         lo = float(calibration["minimum"][name])
@@ -301,9 +305,12 @@ def action_values(
     supplied for this bar. The spread adjustment changes only that increment.
     """
     del round_trip_cost
-    if spread is None:
+    spread = _finite_number(spread)
+    if spread is None or spread < 0 or (open_net is not None and _finite_number(open_net) is None):
         return None
     model = calibration or fit_horizon_calibration([], engine=engine)
+    if str(model.get("engine") or "").upper() != str(engine).upper() or model.get("horizon_sec") != verified_horizon_seconds(engine):
+        return None
     forward = expected_forward_return(
         model,
         {

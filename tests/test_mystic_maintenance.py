@@ -604,6 +604,8 @@ def _owner_task_direct(cfg):
         dry = "--dry-run" in args
         if task == "backup-create":
             return m.create_backup(cfg, dry_run=dry)
+        if task == "backup-paper-ledgers":
+            return m.backup_paper_ledgers(cfg, dry_run=dry)
         if task == "db-report":
             return m.db_report(cfg.live_db, checkpoint_threshold_bytes=cfg.wal_checkpoint_bytes, dry_run=dry)
         return m.db_table_retention(cfg.live_db, dry_run=dry)
@@ -702,3 +704,118 @@ def test_open_orders_probe_loads_env_file_and_unknown_on_auth_failure(tmp_path, 
     monkeypatch.setattr(lrs, "_fetch_exchange_account_auth", missing)
     assert m.exchange_open_orders_count(env) is None
     monkeypatch.delenv("MAINT_TEST_PROBE_KEY", raising=False)
+
+
+def test_backup_headroom_compresses_last_verified_copy(cfg, monkeypatch):
+    import shutil
+    from types import SimpleNamespace
+
+    _live_db(cfg)
+    t = m.utc_now() - timedelta(days=2)
+    content = b"prior verified backup" * 10000
+    previous = _fake_backup(cfg, t, payload=content)
+    mp = m.manifest_path_for(previous)
+    meta = json.loads(mp.read_text())
+    meta["sha256"] = m.sha256_file(previous)
+    mp.write_text(json.dumps(meta))
+    real = shutil.disk_usage
+    cfg.backup_free_reserve_bytes = 0
+
+    # Model the insufficient headroom until verified compression frees the raw file.
+    def disk_usage(path):
+        if previous.exists():
+            return SimpleNamespace(free=100)
+        return real(path)
+
+    monkeypatch.setattr(m.shutil, "disk_usage", disk_usage)
+    real_compress = m.compress_backup
+
+    def compress(info, **kw):
+        # Compression itself has enough space in this controlled case.
+        monkeypatch.setattr(m.shutil, "disk_usage", real)
+        try:
+            return real_compress(info, **kw)
+        finally:
+            monkeypatch.setattr(m.shutil, "disk_usage", disk_usage)
+
+    monkeypatch.setattr(m, "compress_backup", compress)
+    result = m.create_backup(cfg, dry_run=False)
+    assert result["status"] == "ok", result
+    assert not previous.exists()
+    assert m.sha256_file(previous.with_name(previous.name + ".gz"), opener=lambda p: __import__("gzip").open(p, "rb")) == meta["sha256"]
+    assert len([b for b in m.list_backups(cfg.backup_dir) if b.verified]) == 2
+
+
+def test_compression_respects_disk_reserve(cfg, monkeypatch):
+    from types import SimpleNamespace
+
+    previous = _fake_backup(cfg, NOW)
+    mp = m.manifest_path_for(previous)
+    meta = json.loads(mp.read_text())
+    meta["sha256"] = m.sha256_file(previous)
+    mp.write_text(json.dumps(meta))
+    info = m.list_backups(cfg.backup_dir)[0]
+    monkeypatch.setattr(m.shutil, "disk_usage", lambda _p: SimpleNamespace(free=1))
+    result = m.compress_backup(info, owner=cfg.owner, reserve_bytes=100)
+    assert result["status"] == "error"
+    assert previous.exists()
+    assert list(cfg.backup_dir.glob("*.gz*")) == []
+
+
+def test_aggressive_retention_preserves_two_verified_generations(cfg):
+    first = _fake_backup(cfg, NOW)
+    second = _fake_backup(cfg, NOW - timedelta(days=5), compressed=True)
+    third = _fake_backup(cfg, NOW - timedelta(days=10), compressed=True)
+    keep = m.select_retained(m.list_backups(cfg.backup_dir), now=NOW, keep_hourly=0, keep_daily=1, keep_weekly=0, pinned=set())
+    assert keep == {first, second}
+    assert third not in keep
+
+
+def test_verified_paper_ledgers_backed_up_independently(cfg):
+    for name in ("verified_paper_execution", "verified_paper_structural"):
+        with sqlite3.connect(cfg.repo / f"{name}.db") as conn:
+            conn.execute("CREATE TABLE account (name TEXT)")
+            conn.execute("INSERT INTO account VALUES (?)", (name,))
+    result = m.backup_paper_ledgers(cfg, dry_run=False)
+    assert result["status"] == "ok", result
+    for name, row in result["ledgers"].items():
+        assert row["status"] == "ok"
+        path = Path(row["path"])
+        assert path.is_file()
+        assert m.sqlite_integrity(path, immutable=True) == "ok"
+        with sqlite3.connect(path) as conn:
+            assert conn.execute("SELECT name FROM account").fetchone()[0] == name
+        assert not path.name.startswith("mystic_trading")
+        manifest = json.loads(m.manifest_path_for(path).read_text())
+        assert manifest["sha256"] == m.sha256_file(path)
+    assert {item["status"] for item in m.backup_paper_ledgers(cfg, dry_run=False)["ledgers"].values()} == {"current"}
+
+
+def test_post_reboot_verify_requires_paper_not_live(cfg, monkeypatch):
+    monkeypatch.setattr(m, "_pgrep_count", lambda _pattern: 1)
+    monkeypatch.setattr(m, "_port_listening", lambda _port: True)
+    monkeypatch.setattr(m, "_learning_running", lambda: True)
+    status = {
+        "data": {
+            "always_live": {"configured_mode": "PAPER", "execution_mode": "PAPER", "day_live": False, "scalp_live": False},
+            "account_status": "HEALTHY",
+            "kill_switch_mode": "RESUME",
+            "accounting_healthy": True,
+        }
+    }
+
+    def fake_http(url):
+        if url == cfg.status_url:
+            return 200, status
+        return 200, {"tasks": {"order_book_collector:ws_messages": {"status": "OK"}, "agg_trade_collector:ws_messages": {"status": "OK"}}}
+
+    monkeypatch.setattr(m, "http_json", fake_http)
+    assert m.post_reboot_checks(cfg) == []
+    status["data"]["always_live"]["execution_mode"] = "LIVE"
+    status["data"]["always_live"]["day_live"] = True
+    assert "execution_mode:LIVE" in m.post_reboot_checks(cfg)
+    assert "real_money_execution_not_confirmed_off" in m.post_reboot_checks(cfg)
+
+
+def test_expected_kernel_uses_latest_numeric_version():
+    assert m.expected_reboot_kernel("linux-image-6.8.0-151-generic\nlinux-image-6.8.0-155-generic\nlinux-base") == "6.8.0-155-generic"

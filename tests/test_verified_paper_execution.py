@@ -3,6 +3,7 @@ import json
 import sqlite3
 import time
 from contextlib import closing
+from datetime import datetime, timezone
 from types import SimpleNamespace
 
 import pytest
@@ -709,6 +710,10 @@ async def test_prospective_execution_chain_active_mtf_and_continuous_paper_learn
         role_cnt = db.execute("SELECT count(*) FROM market_role_trade_outcomes WHERE execution_mode='paper' AND symbol='SOLUSDT'").fetchone()[0]
     assert closed == ("ROUND_TRIP_CLOSED", "[2]", f"paper-learn:{expected_pid}:opp-sol")
     assert role_cnt == 1
+    # The synthetic historical trade was received one second after its simulated exit.
+    with closing(sqlite3.connect(runner.path)) as db:
+        db.execute("UPDATE market_role_trade_outcomes SET created_at=?", (datetime.fromtimestamp(decision + 3701, tz=timezone.utc).isoformat(),))
+        db.commit()
 
     # Next bar after exit (`decision + 3800 > decision + 3700`) immediately learns from the closed trade even without any external cron update!
     next_dec = decision + 3800

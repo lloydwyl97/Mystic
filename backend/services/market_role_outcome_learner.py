@@ -528,12 +528,17 @@ def get_active_paper_role_adjustment(
     symbol: str,
     strategy: str,
     live_context: dict[str, Any] | None = None,
+    *,
+    before_epoch: float | None = None,
 ) -> tuple[float, int]:
     """Read-only continuous paper outcome adjustment with smooth Bayesian shrinkage from n >= 1.
 
     Never writes to any database (`?mode=ro`), enforces `execution_mode='paper'`, and applies
     zero arbitrary sample-count waiting periods while bounding total impact to ±0.005 (±50 bps).
     """
+    cutoff = time.time() if before_epoch is None else float(before_epoch)
+    if not math.isfinite(cutoff):
+        return 0.0, 0
     paths = [db_paths] if isinstance(db_paths, (str, Path)) else list(db_paths or [])
     sym = _norm_symbol(symbol)
     family = _canonical_family(strategy)
@@ -565,14 +570,14 @@ def get_active_paper_role_adjustment(
             if tbl is None:
                 continue
             cols = {r[1] for r in conn.execute("PRAGMA table_info(market_role_trade_outcomes)")}
-            if "execution_mode" not in cols:
+            if not {"execution_mode", "created_at"}.issubset(cols):
                 continue
             avail_feats = [f if f in cols else "NULL" for f in feature_cols]
             mtf_col = "mtf_state" if "mtf_state" in cols else "NULL"
             tid_col = "trade_id" if "trade_id" in cols else "CAST(id AS TEXT)"
             sym_col = "symbol" if "symbol" in cols else "''"
             q_all = f"""
-                SELECT {tid_col}, {sym_col}, realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}
+                SELECT {tid_col}, {sym_col}, realized_pnl_pct, {mtf_col}, {", ".join(avail_feats)}, created_at
                 FROM market_role_trade_outcomes
                 WHERE execution_mode = 'paper'
                   AND realized_pnl_pct IS NOT NULL
@@ -583,7 +588,16 @@ def get_active_paper_role_adjustment(
             for row in conn.execute(q_all, (family, family, family)):
                 tid = str(row[0] or "")
                 row_sym = _norm_symbol(str(row[1] or ""))
-                payload = row[2:]
+                # A role row is available at materialization, not its trade's exit.
+                # Ignore unknown/naive/future clocks rather than retroactively
+                # changing a decision scored during bar catch-up.
+                try:
+                    receipt = datetime.fromisoformat(str(row[-1]))
+                    if receipt.utcoffset() is None or receipt.timestamp() >= cutoff:
+                        continue
+                except (ValueError, TypeError, OverflowError, OSError):
+                    continue
+                payload = row[2:-1]
                 dedup_key = tid or f"{p}:{len(fallback_fam_rows)}"
                 is_verified_paper = tid.startswith("paper-close:")
                 if is_verified_paper:
