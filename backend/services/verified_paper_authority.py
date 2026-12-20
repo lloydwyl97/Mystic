@@ -31,6 +31,7 @@ def _sqlite_file(path: Path) -> bool:
 def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     """Read-only view of the verified paper book. None when the ledger is absent."""
     from backend.config.trading_economics import TAKER_FEE
+    from backend.services.verified_alpha_signals import VERIFIED_MAX_CONCURRENT_PER_ENGINE
     from backend.services.verified_paper_execution import VerifiedPaper, _connect, _operator_blocks, ledger_path
 
     path = ledger_path(market_path)
@@ -38,6 +39,8 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         return None
     now = datetime.now(timezone.utc)
     with _connect(path, read_only=True) as db:
+        # One SQLite snapshot, including recent executions.
+        db.execute("BEGIN")
         account, equity = VerifiedPaper._equity(db)
         realized = float(db.execute("SELECT COALESCE(SUM(pnl),0) FROM paper_trades WHERE side='SELL' AND counts_toward_realized=1").fetchone()[0] or 0.0)
         fees = float(db.execute("SELECT COALESCE(SUM(fee),0) FROM paper_trades").fetchone()[0] or 0.0)
@@ -45,6 +48,23 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         sells = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0").fetchone()[0] or 0)
         wins = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0 AND pnl>0").fetchone()[0] or 0)
         positions = [dict(row) for row in VerifiedPaper._positions(db)]
+        today = {
+            row["engine_id"]: dict(row)
+            for row in db.execute(
+                "SELECT engine_id, COUNT(*) AS sells, COALESCE(SUM(pnl>0),0) AS wins, COALESCE(SUM(pnl),0) AS pnl "
+                "FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 "
+                "AND COALESCE(is_synthetic,0)=0 AND filled>=? GROUP BY engine_id",
+                (now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(),),
+            )
+        }
+        recent = [
+            {**dict(row), "book": "verified_paper"}
+            for row in db.execute(
+                "SELECT symbol, side, quantity, price, fee, pnl, timestamp, engine_id, setup, exit_reason "
+                "FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 "
+                "AND COALESCE(is_synthetic,0)=0 ORDER BY filled DESC, id DESC LIMIT 50"
+            )
+        ]
     principal = float(account["principal"])
     cash = float(account["cash"])
     high = float(account["high"])
@@ -69,7 +89,13 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
                 "symbol": row["symbol"],
                 "setup": row["setup"],
                 "sleeve": "DUST" if row["dust"] else str(row["engine_id"]),
+                "engine_id": str(row["engine_id"]),
+                "status": "DUST_PENDING" if row["dust"] else "ACTIVE",
                 "quantity": qty,
+                "entry_fee": float(row["remaining_entry_fee"] or 0.0),
+                "market_value": qty * mark,
+                "net_liquidatable_value": qty * mark * (1.0 - float(TAKER_FEE)),
+                "estimated_liquidation_cost": qty * mark * float(TAKER_FEE),
                 "entry_price": entry,
                 "average_price": entry,
                 "current_price": mark,
@@ -100,8 +126,20 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         "losing_sells": sells - wins,
         "active_positions": len(active),
         "dust_positions": len(dust),
-        "dust_market_value": sum(float(row["quantity"]) * float(row["mark"]) * (1.0 - float(TAKER_FEE)) for row in dust),
+        "dust_market_value": sum(row["net_liquidatable_value"] for row in rows if row["dust"]),
+        "active_position_market_value": sum(row["market_value"] for row in rows if not row["dust"]),
+        "active_position_net_liquidatable_value": sum(row["net_liquidatable_value"] for row in rows if not row["dust"]),
+        "gross_paper_equity": cash + sum(row["market_value"] for row in rows),
+        "estimated_liquidation_cost": sum(row["estimated_liquidation_cost"] for row in rows),
+        "max_positions_per_engine": VERIFIED_MAX_CONCURRENT_PER_ENGINE,
+        "day_active_positions": sum(row["engine_id"] == "DAY_V2" for row in active),
+        "scalp_active_positions": sum(row["engine_id"] == "SCALP_V2" for row in active),
         "position_rows": rows,
+        "recent_trades": recent,
+        "today_by_engine": today,
+        "today_start": now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
+        "last_updated": datetime.fromtimestamp(float(account["heartbeat"]), timezone.utc).isoformat() if account["heartbeat"] else None,
+        "read_at": now.isoformat(),
         "entry_permitted": block == "",
         "trading_paused": block != "",
         "pause_reason": block or None,
@@ -134,23 +172,22 @@ def _verified_two_engine_capital(view: dict[str, Any], market_path: str | Path) 
     from types import SimpleNamespace
 
     from backend.services.two_engine_capital import compute_snapshot
-    from backend.services.verified_paper_execution import VerifiedPaper, _connect, ledger_path
+    from backend.services.verified_paper_execution import ledger_path
 
     path = ledger_path(market_path)
-    with _connect(path, read_only=True) as db:
-        account, equity = VerifiedPaper._equity(db)
-        positions = {
-            (row["engine_id"], row["symbol"]): SimpleNamespace(
-                engine_id=row["engine_id"],
-                quantity=row["quantity"],
-                entry_price=row["entry_price"],
-                entry_fee=row["remaining_entry_fee"],
-                status="DUST_PENDING" if row["dust"] else "ACTIVE",
-            )
-            for row in VerifiedPaper._positions(db)
-            if not row["dust"]
-        }
-    snap = compute_snapshot(str(path), float(equity), float(account["cash"]), positions)
+    # Use the same account and position snapshot already read for this response.
+    positions = {
+        (row["engine_id"], row["symbol"]): SimpleNamespace(
+            engine_id=row["engine_id"],
+            quantity=row["quantity"],
+            entry_price=row["entry_price"],
+            entry_fee=row["entry_fee"],
+            status="ACTIVE",
+        )
+        for row in view["position_rows"]
+        if not row["dust"]
+    }
+    snap = compute_snapshot(str(path), float(view["total_equity"]), float(view["cash_balance"]), positions)
     out = snap.as_dict()
     out["book"] = "verified_paper"
     out["day_committed"] = snap.day.committed_total
@@ -188,6 +225,165 @@ def _paper_presentation(view: dict[str, Any]) -> dict[str, Any]:
         "net_liquidatable_equity_usd": view["total_equity"],
         "contributed_principal_usd": view["principal"],
         "paper_is_not_live_performance": True,
+    }
+
+
+def _position_summary(view: dict[str, Any]) -> dict[str, Any]:
+    active = [row for row in view["position_rows"] if not row["dust"]]
+    dust = [row for row in view["position_rows"] if row["dust"]]
+    count = view["active_positions"]
+    per_engine = view["max_positions_per_engine"]
+    maximum = 2 * per_engine
+    return {
+        "positions": active,
+        "open_positions": active,
+        "count": count,
+        "open_positions_count": count,
+        "positions_count": count,
+        "sqlite_open_positions_count": count,
+        "max_positions": maximum,
+        "combined_max_positions": maximum,
+        "day_max_positions": per_engine,
+        "scalp_max_positions": per_engine,
+        "day_open_positions_count": view["day_active_positions"],
+        "scalp_open_positions_count": view["scalp_active_positions"],
+        "slots_used": count,
+        "slots_open": max(0, maximum - count),
+        "dust_positions": dust,
+        "dust_pending_positions_current": view["dust_positions"],
+        "dust_count": view["dust_positions"],
+        "dust_market_value": view["dust_market_value"],
+        "dust_by_coin": [
+            {
+                "symbol": row["symbol"], "engine_id": row["engine_id"],
+                "quantity": row["quantity"], "executable_bid": row["current_price"],
+                "dust_market_value": row["net_liquidatable_value"],
+                "gross_market_value": row["market_value"],
+                "estimated_liquidation_cost": row["estimated_liquidation_cost"],
+                "net_liquidatable_value": row["net_liquidatable_value"],
+                "status": "DUST_PENDING",
+            }
+            for row in dust
+        ],
+        "active_position_market_value": view["active_position_market_value"],
+        "active_position_net_liquidatable_value": view["active_position_net_liquidatable_value"],
+        "source": "verified_paper",
+    }
+
+
+def _account_aliases(view: dict[str, Any]) -> dict[str, Any]:
+    cash_equity = view["cash_balance"] + view["positions_value"]
+    pnl_equity = view["principal"] + view["realized_pnl"] + view["unrealized_pnl"]
+    cash_ok = abs(view["total_equity"] - cash_equity) < 0.01
+    pnl_ok = abs(view["total_equity"] - pnl_equity) < 0.01
+    return {
+        "equity_check": cash_equity,
+        "cash_plus_positions_equity": cash_equity,
+        "performance_equity": pnl_equity,
+        "principal_based_equity": pnl_equity,
+        "accounting_equity": pnl_equity,
+        "equity_invariant_ok": cash_ok,
+        "performance_equity_consistency_ok": pnl_ok,
+        "accounting_healthy": cash_ok and pnl_ok,
+        "performance_equity_uses_live_account": False,
+        "paper_realized_pnl": view["realized_pnl"],
+        "realized_strategy_pnl": view["realized_pnl"],
+        "unrealized_strategy_pnl": view["unrealized_pnl"],
+        "gross_paper_equity": view["gross_paper_equity"],
+        "estimated_liquidation_cost": view["estimated_liquidation_cost"],
+        # Exchange inventory is preserved separately in the historical book.
+        "gross_exchange_equity": None,
+        "exchange_equity": None,
+    }
+
+
+def verified_display_context(market_path: str | Path) -> dict[str, Any] | None:
+    """Current shared PAPER account; keep today's DAY and SCALP counts separate."""
+    from backend.services.verified_paper_execution import enabled
+
+    if not enabled():
+        return None
+    view = read_verified_paper_view(market_path)
+    if view is None:
+        return None
+    principal = view["principal"]
+    equity = view["total_equity"]
+    realized = view["realized_pnl"]
+    unrealized = view["unrealized_pnl"]
+    day = view["today_by_engine"].get("DAY_V2", {})
+    scalp = view["today_by_engine"].get("SCALP_V2", {})
+    pnl_equity = principal + realized + unrealized
+    return {
+        "success": True,
+        "data": {
+            "scope": "current",
+            "authoritative_book": "verified_paper",
+            "account_execution_mode": "paper",
+            "ledger_principal": round(principal, 2),
+            "total_equity": round(equity, 2),
+            "cash_balance": round(view["cash_balance"], 2),
+            "positions_value": round(view["positions_value"], 2),
+            "account_return_usd": round(equity - principal, 2),
+            "lifetime_account_pnl_usd": round(equity - principal, 2),
+            "realized_pnl": round(realized, 2),
+            "visible_history_realized_pnl": round(realized, 2),
+            "unrealized_pnl": round(unrealized, 2),
+            "history_incomplete": abs(equity - pnl_equity) >= 0.01,
+            "performance_equity_usd": round(pnl_equity, 2),
+            "accounting_books_gap_usd": round(equity - pnl_equity, 2),
+            "last_updated": view["last_updated"],
+            "read_at": view["read_at"],
+            "today_start": view["today_start"],
+            "today_closed_sells": day.get("sells", 0),
+            "today_win_rate_pct": round(day.get("wins", 0) / day["sells"] * 100.0, 1) if day.get("sells") else 0.0,
+            "today_day_realized_pnl": round(day.get("pnl", 0.0), 2),
+            "today_scalp_closed_sells": scalp.get("sells", 0),
+            "today_scalp_win_rate_pct": round(scalp.get("wins", 0) / scalp["sells"] * 100.0, 1) if scalp.get("sells") else 0.0,
+            "today_scalp_realized_pnl": round(scalp.get("pnl", 0.0), 2),
+            "win_rate_basis": "net_pnl_after_fees",
+            "current_run_available": False,
+            "current_run_start": None,
+            "current_run_note": "No separate process-run marker in the verified paper book.",
+            "note": "Verified PAPER account includes both engines. Today's DAY and SCALP SELL results are separate; historical diagnostics retain their original book.",
+        },
+    }
+
+
+def verified_positions_payload(market_path: str | Path, exit_policy: dict[str, Any]) -> dict[str, Any] | None:
+    from backend.services.verified_paper_execution import enabled
+
+    if not enabled():
+        return None
+    view = read_verified_paper_view(market_path)
+    if view is None:
+        return None
+    summary = {**_position_summary(view), "position_exit_policy": exit_policy, "authoritative_book": "verified_paper"}
+    return {"success": True, "data": summary, **summary, "timestamp": datetime.now(timezone.utc).isoformat()}
+
+
+def verified_risk_view(view: dict[str, Any], *, max_risk_pct: float | None = None) -> dict[str, Any]:
+    """No measured paper stop-risk is unknown, not stale legacy risk or zero."""
+    risk = None if view["active_positions"] else 0.0
+    return {
+        "authoritative_book": "verified_paper",
+        "account_status": view["account_status"],
+        "trading_paused": view["trading_paused"],
+        "pause_reason": view["pause_reason"],
+        "total_equity": view["total_equity"],
+        "cash_balance": view["cash_balance"],
+        "positions_value": view["positions_value"],
+        "available_balance": view["cash_balance"],
+        "equity_invariant_ok": abs(view["total_equity"] - view["cash_balance"] - view["positions_value"]) < 0.01,
+        "overallocated": view["cash_balance"] < 0,
+        "total_open_risk_usd": risk,
+        "total_open_risk_pct": risk,
+        "max_risk_pct": max_risk_pct,
+        "risk_cap_remaining_pct": max_risk_pct if risk == 0.0 else None,
+        "position_risks": [
+            {"symbol": row["symbol"], "engine_id": row["engine_id"], "risk_usd": None, "risk_pct": None}
+            for row in view["position_rows"] if not row["dust"]
+        ],
+        "risk_measurement": "flat" if risk == 0.0 else "verified_paper_stop_risk_not_measured",
     }
 
 
@@ -231,6 +427,9 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
         "dust_market_value",
         "dust_pending_positions_current",
     )
+    position_summary = _position_summary(view)
+    aliases = _account_aliases(view)
+    legacy_keys = (*legacy_keys, *position_summary, *aliases, "total_open_risk", "open_risk_pct", "risk_measurement")
     payload["legacy_portfolio_ledger"] = {"book": "portfolio_engine_ledger", **{key: payload.get(key) for key in legacy_keys if key in payload}}
     for key in (
         "cash_balance",
@@ -260,11 +459,12 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["cash_usdt"] = view["cash_balance"]
     payload["net_liquidatable_equity"] = view["total_equity"]
     payload["pnl_presentation"] = _paper_presentation(view)
-    payload["open_positions"] = [row for row in view["position_rows"] if not row["dust"]]
-    payload["positions"] = payload["open_positions"]
-    payload["dust_positions"] = [row for row in view["position_rows"] if row["dust"]]
-    payload["dust_market_value"] = view["dust_market_value"]
-    payload["dust_pending_positions_current"] = view["dust_positions"]
+    payload.update(position_summary)
+    payload.update(aliases)
+    risk = verified_risk_view(view)
+    payload["total_open_risk"] = risk["total_open_risk_usd"]
+    payload["open_risk_pct"] = risk["total_open_risk_pct"]
+    payload["risk_measurement"] = risk["risk_measurement"]
     payload["authoritative_book"] = "verified_paper"
     payload["buys"] = view["buys"]
     payload["sells"] = view["sells"]
@@ -327,6 +527,8 @@ def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path)
     out = dict(payload)
     out["cash_balance"] = round(float(view["cash_balance"]), 4)
     out["authoritative_book"] = "verified_paper"
+    out["open_positions_count"] = view["day_active_positions"]
+    out["max_open_positions"] = view["max_positions_per_engine"]
     out["failsafe_active"] = False
     operator_stop = _operator_blocks(market_path)
     out["day_entry_enabled"] = not operator_stop
@@ -360,19 +562,12 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
         "positions": snapshot.get("positions"),
         "performance": (snapshot.get("performance") or {}).get("performance"),
         "pnl_presentation": (snapshot.get("performance") or {}).get("pnl_presentation"),
+        "trades": (snapshot.get("performance") or {}).get("trades"),
+        "consistency_ok": snapshot.get("consistency_ok"),
+        "consistency_violations": snapshot.get("consistency_violations"),
     }
     risk = dict(snapshot.get("risk") or {})
-    risk.update(
-        {
-            "account_status": view["account_status"],
-            "trading_paused": view["trading_paused"],
-            "pause_reason": view["pause_reason"],
-            "total_equity": view["total_equity"],
-            "cash_balance": view["cash_balance"],
-            "positions_value": view["positions_value"],
-            "available_balance": view["cash_balance"],
-        }
-    )
+    risk.update(verified_risk_view(view, max_risk_pct=risk.get("max_risk_pct")))
     snapshot["risk"] = risk
     operator = dict(snapshot.get("operator") or {})
     operator.update(
@@ -400,6 +595,10 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
             "authoritative_book": "verified_paper",
         }
     )
+    operator.update(_account_aliases(view))
+    for key, value in _position_summary(view).items():
+        if key not in {"positions", "open_positions", "dust_positions", "dust_by_coin", "source"}:
+            operator[key] = value
     snapshot["operator"] = operator
     performance = dict(snapshot.get("performance") or {})
     block = dict(performance.get("performance") or {})
@@ -418,18 +617,24 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
             "total_trades": view["sells"],
             "winning_trades": wins,
             "losing_trades": losses,
-            "win_rate": (wins / closed) if closed else 0.0,
+            "win_rate": (wins / closed * 100.0) if closed else 0.0,
+            "book": "verified_paper",
+            "account_execution_mode": "paper",
         }
     )
     performance["performance"] = block
     performance["pnl_presentation"] = _paper_presentation(view)
+    performance["trades"] = view["recent_trades"]
     snapshot["performance"] = performance
-    snapshot["positions"] = {
-        "positions": view["position_rows"],
-        "count": view["active_positions"],
-        "dust_count": view["dust_positions"],
-        "source": "verified_paper",
-    }
+    snapshot["positions"] = _position_summary(view)
+    aliases = _account_aliases(view)
+    violations = []
+    if not aliases["equity_invariant_ok"]:
+        violations.append("verified_paper_cash_positions_mismatch")
+    if not aliases["performance_equity_consistency_ok"]:
+        violations.append("verified_paper_principal_pnl_mismatch")
+    snapshot["consistency_violations"] = violations
+    snapshot["consistency_ok"] = not violations
     snapshot["authoritative_book"] = "verified_paper"
     snapshot["entry_recovery"] = view["entry_recovery"]
     snapshot.update(_verified_paper_mode_labels())
@@ -438,7 +643,7 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
 
 def apply_performance_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
     """Show verified-paper results. The portfolio-ledger copy stays nested and unchanged."""
-    from backend.services.verified_paper_execution import _connect, enabled, ledger_path
+    from backend.services.verified_paper_execution import enabled
 
     if not enabled():
         return payload
@@ -484,28 +689,7 @@ def apply_performance_authority(payload: dict[str, Any], market_path: str | Path
         "formula_1": "total_equity = cash_balance + fee_adjusted_positions_value",
         "formula_2": "total_equity = principal + realized_pnl + unrealized_pnl",
     }
-    path = ledger_path(market_path)
-    trades = []
-    with _connect(path, read_only=True) as db:
-        rows = db.execute(
-            "SELECT symbol, side, quantity, price, pnl, timestamp, engine_id FROM paper_trades "
-            "WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0 "
-            "ORDER BY filled DESC LIMIT 50"
-        ).fetchall()
-    for row in rows:
-        trades.append(
-            {
-                "symbol": row["symbol"],
-                "side": row["side"],
-                "quantity": row["quantity"],
-                "price": row["price"],
-                "pnl": row["pnl"],
-                "timestamp": row["timestamp"],
-                "engine_id": row["engine_id"],
-                "book": "verified_paper",
-            }
-        )
-    out["trades"] = trades
+    out["trades"] = view["recent_trades"]
     out["trades_book"] = "verified_paper"
     return out
 

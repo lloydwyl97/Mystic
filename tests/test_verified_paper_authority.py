@@ -16,6 +16,9 @@ from backend.services.verified_paper_authority import (
     read_verified_paper_view,
     reconcile_execution_chains,
     record_deployed_provenance,
+    verified_display_context,
+    verified_positions_payload,
+    verified_risk_view,
 )
 from backend.services.verified_paper_execution import SCHEMA, VerifiedPaper
 
@@ -333,3 +336,101 @@ def test_paper_aliases_presentation_and_operator_pause(tmp_path, monkeypatch):
     dash = apply_dashboard_authority({"performance": {"pnl_presentation": legacy}}, market)
     assert dash["performance"]["pnl_presentation"]["primary_result_usd"] == dash["performance"]["performance"]["realized_pnl"]
     assert dash["legacy_portfolio_ledger"]["pnl_presentation"] == legacy
+
+
+def test_verified_views_agree_with_positions_dust_and_fills(tmp_path, monkeypatch):
+    from backend.config.trading_economics import TAKER_FEE
+
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    paper = market.with_name("verified_paper_execution.db")
+    with sqlite3.connect(paper) as db:
+        db.execute("INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,0,NULL)", ("DAY_V2", "BTCUSDT", "setup", "a", 1, 0.001, 40000, 0.008, 41000, 39000))
+        db.execute("INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,0,NULL)", ("SCALP_V2", "SOLUSDT", "setup", "b", 1, 1, 60, 0.012, 61, 59))
+        db.execute("INSERT INTO paper_positions VALUES (?,?,?,?,?,?,?,?,?,?,1,NULL)", ("DAY_V2", "XRPUSDT", "setup", "c", 1, 0.5, 0.8, 0.00008, 0.8, 0.7))
+        for engine, symbol, pnl in (("DAY_V2", "BTCUSDT", 1.0), ("SCALP_V2", "SOLUSDT", -1.0)):
+            db.execute(
+                "INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,"
+                "opportunity,exit_reason,pnl,counts_toward_realized,is_synthetic,mode) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,1,0,'paper')",
+                (engine, symbol, "setup", "SELL", 1, 1, 0.001, "2026-12-20T15:00:00+00:00", 2, 3, symbol, "test", pnl),
+            )
+        db.execute("UPDATE paper_account SET cash=principal-100.42008 WHERE id=1")
+    stale = {
+        "positions_count": 99, "sqlite_open_positions_count": 99, "slots_used": 99,
+        "slots_open": 0, "max_positions": 4, "active_position_market_value": 0,
+        "dust_by_coin": [{"symbol": "OLD"}], "performance_equity": 300, "equity_check": 400,
+        "exchange_equity": {"cash_usdt": "999"}, "gross_exchange_equity": 999,
+        "paper_realized_pnl": 123, "total_open_risk": 0, "open_risk_pct": 0,
+    }
+    status = apply_status_authority(stale, market)
+    view = read_verified_paper_view(market)
+    positions = verified_positions_payload(market, {})
+    dashboard = apply_dashboard_authority(
+        {"performance": {"trades": [{"symbol": "OLD"}]}}, market
+    )
+    performance = apply_performance_authority({"trades": [{"symbol": "OLD"}]}, market)
+    for value in (status, positions["data"], dashboard["positions"]):
+        assert value["positions_count"] == value["open_positions_count"] == value["sqlite_open_positions_count"] == 2
+        assert value["max_positions"] == 8
+        assert value["slots_used"] == 2 and value["slots_open"] == 6
+        assert value["day_open_positions_count"] == value["scalp_open_positions_count"] == 1
+        assert {row["symbol"] for row in value["positions"]} == {"BTCUSDT", "SOLUSDT"}
+        assert value["dust_by_coin"][0]["symbol"] == "XRPUSDT"
+        assert value["dust_market_value"] == pytest.approx(0.4 * (1 - TAKER_FEE))
+        assert value["active_position_market_value"] == pytest.approx(102)
+    assert status["equity_check"] == pytest.approx(status["total_equity"])
+    assert status["performance_equity"] == pytest.approx(status["total_equity"], abs=1e-8)
+    assert status["performance_equity_consistency_ok"]
+    assert status["paper_realized_pnl"] == 0
+    assert status["exchange_equity"] is None
+    assert status["legacy_portfolio_ledger"]["exchange_equity"]["cash_usdt"] == "999"
+    assert status["legacy_portfolio_ledger"]["positions_count"] == 99
+    assert status["two_engine_capital"]["total_account_equity"] == status["total_equity"]
+    assert status["open_risk_pct"] is None
+    assert verified_risk_view(view)["total_open_risk_pct"] is None
+    assert dashboard["consistency_ok"]
+    assert dashboard["performance"]["performance"]["win_rate"] == performance["performance"]["win_rate"] == 50
+    assert dashboard["performance"]["trades"] == performance["trades"]
+    assert all(row["book"] == "verified_paper" for row in performance["trades"])
+    assert dashboard["legacy_portfolio_ledger"]["trades"] == [{"symbol": "OLD"}]
+    display = verified_display_context(market)["data"]
+    assert display["authoritative_book"] == "verified_paper"
+    assert display["ledger_principal"] == round(status["principal"], 2)
+    assert display["total_equity"] == round(status["total_equity"], 2)
+    assert not display["history_incomplete"]
+
+
+@pytest.mark.asyncio
+async def test_positions_endpoint_reads_verified_paper_without_legacy_reload(tmp_path, monkeypatch):
+    from backend.endpoints import portfolio_engine_endpoints
+    from backend.services import portfolio_engine
+
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    monkeypatch.setattr(portfolio_engine_endpoints, "DATABASE_PATH", market)
+
+    async def forbidden():
+        raise AssertionError("legacy reload must not replace verified PAPER positions")
+
+    monkeypatch.setattr(portfolio_engine, "ensure_portfolio_engine_readable", forbidden)
+    result = await portfolio_engine_endpoints.get_open_positions()
+    assert result["success"] and result["authoritative_book"] == "verified_paper"
+    assert result["count"] == 0 and result["max_positions"] == 8
+
+
+def test_current_display_context_uses_verified_book(tmp_path, monkeypatch):
+    from backend import database_schema
+    from backend.endpoints import performance_endpoints
+
+    _enable(monkeypatch)
+    market = _ledger(tmp_path)
+    monkeypatch.setattr(database_schema, "DATABASE_PATH", market)
+
+    def forbidden():
+        raise AssertionError("legacy ledger cannot substitute for current verified PAPER context")
+
+    monkeypatch.setattr(performance_endpoints, "_load_ledger_row", forbidden)
+    result = performance_endpoints._performance_display_context()
+    assert result["data"]["authoritative_book"] == "verified_paper"
+    assert result["data"]["cash_balance"] == 889.44
+    assert result["data"]["today_closed_sells"] == result["data"]["today_scalp_closed_sells"] == 0

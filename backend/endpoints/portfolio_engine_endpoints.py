@@ -464,8 +464,10 @@ async def get_portfolio_ledger() -> dict[str, Any]:
         if not is_portfolio_engine_initialized():
             await initialize_portfolio_engine()
 
-        # Get ledger data from database (canonical source)
-        ledger = await engine.get_ledger()
+        # Keep the historical book separate when verified PAPER is authoritative.
+        from backend.services.verified_paper_authority import apply_status_authority
+
+        ledger = apply_status_authority(await engine.get_ledger(), DATABASE_PATH)
 
         # BUG #30 FIX: Validate equity invariant
         # INVARIANT: total_equity should equal cash_balance + positions_value
@@ -483,7 +485,7 @@ async def get_portfolio_ledger() -> dict[str, Any]:
         result = {
             "success": True,
             "ledger": ledger,
-            "canonical_source": "portfolio_engine_ledger",
+            "canonical_source": ledger.get("authoritative_book") or "portfolio_engine_ledger",
             # BUG #30 FIX: Add invariant validation to response
             "invariant_check": {
                 "valid": invariant_check,
@@ -1079,7 +1081,11 @@ async def get_open_positions() -> dict[str, Any]:
     try:
         from backend.services.day_v2.live_exit_evaluator import day_v2_exit_policy
         from backend.services.portfolio_engine import ensure_portfolio_engine_readable
+        from backend.services.verified_paper_authority import verified_positions_payload
 
+        verified = verified_positions_payload(DATABASE_PATH, day_v2_exit_policy())
+        if verified is not None:
+            return verified
         engine = await ensure_portfolio_engine_readable()
 
         await _ensure_engine_positions_match_sqlite(engine, allow_mutations=False)
@@ -1367,10 +1373,21 @@ async def get_risk_metrics() -> dict[str, Any]:
     Integration writes there; API must read shared truth, not stale engine state.
     """
     try:
+        from backend.services.verified_paper_authority import read_verified_paper_view, verified_risk_view
+        from backend.services.verified_paper_execution import enabled
+
+        max_risk_pct = MAX_TOTAL_OPEN_RISK_PCT * 100
+        if enabled():
+            view = read_verified_paper_view(DATABASE_PATH)
+            if view is not None:
+                return {
+                    "success": True,
+                    "data": verified_risk_view(view, max_risk_pct=max_risk_pct),
+                    "timestamp": datetime.now(timezone.utc).isoformat(),
+                }
         engine = get_portfolio_engine()
         sqlite_ledger = await _read_operator_status_from_sqlite()
         sqlite_positions = await _read_positions_for_risk_from_sqlite()
-        max_risk_pct = MAX_TOTAL_OPEN_RISK_PCT * 100
 
         if sqlite_ledger is not None:
             equity = sqlite_ledger["total_equity"]

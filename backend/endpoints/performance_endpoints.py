@@ -228,8 +228,15 @@ def _today_day_trade_stats(acct_mode: str | None = None) -> dict[str, Any]:
     }
 
 
-def _performance_display_context() -> dict[str, Any]:
-    """Current ledger + today (UTC) DAY stats only — no all-time figures."""
+def _performance_display_context(*, historical_ledger: bool = False) -> dict[str, Any]:
+    """Current account plus today's engine-specific stats; legacy diagnostics are explicit."""
+    if not historical_ledger:
+        from backend.database_schema import DATABASE_PATH
+        from backend.services.verified_paper_authority import verified_display_context
+
+        verified = verified_display_context(DATABASE_PATH)
+        if verified is not None:
+            return verified
     ledger = _load_ledger_row()
     acct_mode = str((ledger or {}).get("account_execution_mode") or "").strip().lower() or None
     today = _today_day_trade_stats(acct_mode=acct_mode)
@@ -313,8 +320,9 @@ def _historical_diagnostic_context() -> dict[str, Any]:
 
     from backend.database_schema import DATABASE_PATH
 
-    base = _performance_display_context()
+    base = _performance_display_context(historical_ledger=True)
     data = dict(base.get("data") or {})
+    data["authoritative_book"] = "portfolio_engine_ledger"
     ledger = _load_ledger_row()
     acct_mode = str((ledger or {}).get("account_execution_mode") or "").strip().lower() or None
     conn = sqlite3.connect(DATABASE_PATH)

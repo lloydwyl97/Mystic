@@ -2233,8 +2233,11 @@ function updateRiskMetrics(data) {
     const d = data.data || data;
     if (!d) return;
     const el = document.getElementById("status-risk");
-    if (el && d.total_open_risk_pct != null) {
-        const p = Number(d.total_open_risk_pct);
+    if (el) {
+        const p = d.total_open_risk_pct == null ? NaN : Number(d.total_open_risk_pct);
+        el.title = d.risk_measurement === "verified_paper_stop_risk_not_measured"
+            ? "Verified paper stop-risk has not been measured"
+            : "";
         if (Number.isFinite(p)) {
             el.textContent = p > 0 && p < 0.1 ? "<0.1%" : p.toFixed(1) + "%";
         } else {
@@ -2990,11 +2993,14 @@ function applyPerfDisplayContext(ctx) {
     if (!ctx || typeof ctx !== "object") return;
     const banner = document.getElementById("perf-context-banner");
     if (banner) {
+        const verified = ctx.authoritative_book === "verified_paper";
         banner.textContent =
-            "DAY · Current · Principal $" + Number(ctx.ledger_principal || 0).toFixed(0) +
+            (verified ? "PAPER · DAY + SCALP account" : "DAY · Current") +
+            " · Principal $" + Number(ctx.ledger_principal || 0).toFixed(0) +
             " · Equity $" + Number(ctx.total_equity || 0).toFixed(2) +
             " · Today UTC " + (ctx.today_start ? String(ctx.today_start).slice(0, 10) : "") +
-            " · SCALP excluded";
+            (verified ? " · DAY sells " + String(ctx.today_closed_sells || 0) +
+                " · SCALP sells " + String(ctx.today_scalp_closed_sells || 0) : " · SCALP excluded");
     }
     function setMetric(id, text, title) {
         const el = document.getElementById(id);
@@ -3088,7 +3094,8 @@ function updateCurrentAccountSourceLabel(ctx) {
     else if (state === "Stale") el.classList.add("source-stale");
     else if (state === "Failed") el.classList.add("source-failed");
     const ts = (ctx && ctx.last_updated) || (ENDPOINT_FRESHNESS.perfDisplayContext && ENDPOINT_FRESHNESS.perfDisplayContext.payloadTs) || null;
-    el.textContent = "Source: current ledger (display-context) · Freshness: " + state + (ts ? " · " + ts : "");
+    const source = ctx && ctx.authoritative_book === "verified_paper" ? "verified PAPER ledger" : "current ledger (display-context)";
+    el.textContent = "Source: " + source + " · Freshness: " + state + (ts ? " · " + ts : "");
 }
 
 function applyHistoricalDiagnosticContext(ctx) {
