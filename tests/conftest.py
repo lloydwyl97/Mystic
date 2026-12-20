@@ -21,6 +21,13 @@ _ISOLATED = Path(os.environ.get("MYSTIC_TEST_DB") or "/tmp/mystic_pytest_isolate
 if _ISOLATED in _FORBIDDEN:
     _ISOLATED = Path("/tmp/mystic_pytest_isolated.db").resolve()
 
+# A spawned worker imports conftest again. It must never unlink the parent's
+# isolated database or race its schema migration. Explicit fixture DB paths
+# passed to worker functions remain shared, so reservation contention is real.
+_owner_pid = os.environ.setdefault("MYSTIC_TEST_DB_OWNER_PID", str(os.getpid()))
+if _owner_pid != str(os.getpid()):
+    _ISOLATED = _ISOLATED.with_name(f"{_ISOLATED.stem}-worker-{os.getpid()}{_ISOLATED.suffix}")
+
 os.environ["DATABASE_PATH"] = str(_ISOLATED)
 os.environ["DATABASE_URL"] = f"sqlite:///{_ISOLATED}"
 os.environ["MYSTIC_DB_PATH"] = str(_ISOLATED)
