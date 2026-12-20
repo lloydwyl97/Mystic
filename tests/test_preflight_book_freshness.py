@@ -187,7 +187,18 @@ async def test_live_service_order_book_carries_identity_and_timing(monkeypatch):
             return {"bids": BIDS, "asks": ASKS, "nonce": 777, "timestamp": None}
 
     monkeypatch.setattr(lmd.ccxt, "binanceus", lambda *_a, **_k: _Client())
+    # This test exercises timestamp/identity propagation, not the shared Redis
+    # quota. Use an explicit successful fake charge; refusal is covered by
+    # test_order_book_is_not_fetched_when_weight_is_refused.
+    charged = []
+    def grant(path, weight, priority):
+        charged.append((path, weight, priority))
+        return True
+    monkeypatch.setattr("backend.utils.binance_weight_limiter.try_consume_sync", grant)
+    monkeypatch.setattr("backend.utils.binance_weight_limiter.observe_headers_sync", lambda *_a, **_k: None)
+    monkeypatch.setattr(lmd, "_PUBLIC_BOOK_CLIENT", None)
     ob = await service.get_order_book("SOL/USDT", limit=5)
+    assert [path for path, _, _ in charged] == ["/api/v3/exchangeInfo", "/api/v3/depth"]
     assert ob["last_update_id"] == 777
     assert ob["request_sent_ts"] is not None and ob["received_ts"] >= ob["request_sent_ts"]
     assert ob["received_ts"] - ob["request_sent_ts"] >= 0.04
