@@ -174,6 +174,59 @@ def record_bar_hold_observation(
         return False
 
 
+def sealed_forecast_digest(
+    conn: sqlite3.Connection, opportunity: str, engine_id: str, symbol: str, predicted_net: float | None,
+) -> str | None:
+    """Attribute a forecast only to its exact sealed and filled decision.
+
+    A chain digest alone is not sufficient: the original priority record and
+    entry context must agree on the forecast, identity and pre-fill clocks.
+    Older incomplete evidence remains unknown.
+    """
+    if predicted_net is None or not math.isfinite(predicted_net):
+        return None
+    try:
+        row = conn.execute(
+            """
+            SELECT c.model_digest, c.prediction_id, c.sealed_forecast_at,
+                   c.decision_at, c.entry_context_json, t.filled,
+                   p.recorded_at, p.forecasts_json
+            FROM paper_execution_chain c
+            JOIN paper_trades t ON t.id=c.entry_fill_id
+              AND t.opportunity=c.opportunity AND t.engine_id=c.engine_id
+              AND t.symbol=c.symbol AND t.side='BUY'
+              AND COALESCE(t.is_synthetic,0)=0 AND t.mode='paper'
+            JOIN paper_entry_priority p ON p.engine_id=c.engine_id AND p.decision_at=c.decision_at
+            WHERE c.opportunity=? AND c.engine_id=? AND c.symbol=?
+              AND c.chain_status='ROUND_TRIP_CLOSED'
+            """,
+            (opportunity, engine_id, symbol),
+        ).fetchone()
+        if row is None:
+            return None
+        digest, prediction_id, sealed, decision, raw_ctx, filled, recorded, raw_pr = row
+        if not isinstance(digest, str) or not digest or not prediction_id:
+            return None
+        times = tuple(float(x) for x in (sealed, decision, recorded, filled))
+        if not all(math.isfinite(x) for x in times):
+            return None
+        if not times[0] <= times[1] <= times[2] <= times[3]:
+            return None
+        context = json.loads(raw_ctx)
+        priority = json.loads(raw_pr).get(opportunity)
+        if not isinstance(context, dict) or not isinstance(priority, dict):
+            return None
+        for meta in (context, priority):
+            if meta.get("model_digest") != digest or meta.get("prediction_id") != prediction_id:
+                return None
+            net = float(meta.get("expected_net"))
+            if not math.isfinite(net) or not math.isclose(net, predicted_net, rel_tol=0, abs_tol=1e-12):
+                return None
+        return digest
+    except (sqlite3.Error, TypeError, ValueError, AttributeError):
+        return None
+
+
 def record_confirmed_forecast_error(
     conn: sqlite3.Connection,
     *,
@@ -194,13 +247,14 @@ def record_confirmed_forecast_error(
     ensure_counterfactual_tables(conn)
     pred_val = float(predicted_net) if (predicted_net is not None and math.isfinite(float(predicted_net))) else None
     ferr = (float(realized_net) - pred_val) if pred_val is not None else None
+    digest = sealed_forecast_digest(conn, opportunity, engine_id, symbol, pred_val)
     conn.execute(
         """
         INSERT OR REPLACE INTO paper_forecast_error_log (
             opportunity, engine_id, symbol, setup, regime_label, exit_reason,
             predicted_net, realized_net, forecast_error, mfe_pct, mae_pct,
-            hold_seconds, closed_at, outcome_source, forecast_lineage
-        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_BROKER_CONFIRMED',?)
+            hold_seconds, closed_at, outcome_source, forecast_lineage, model_digest
+        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'PAPER_BROKER_CONFIRMED',?,?)
         """,
         (
             str(opportunity),
@@ -217,6 +271,7 @@ def record_confirmed_forecast_error(
             max(0.0, float(hold_seconds)),
             float(closed_at),
             "paired_decision_time" if pred_val is not None else "missing_forecast",
+            digest,
         ),
     )
 
@@ -280,39 +335,43 @@ def backfill_authoritative_forecasts(conn: sqlite3.Connection) -> int:
         for opp, filled in conn.execute("SELECT opportunity, min(filled) FROM paper_trades WHERE side='BUY' GROUP BY opportunity"):
             fills[str(opp)] = float(filled) if filled is not None else None
     updated = 0
-    rows = conn.execute("SELECT opportunity, realized_net, predicted_net, forecast_lineage FROM paper_forecast_error_log").fetchall()
-    for opp, realized, current, lineage in rows:
+    rows = conn.execute("SELECT opportunity, realized_net, predicted_net, forecast_lineage, engine_id, symbol, model_digest FROM paper_forecast_error_log").fetchall()
+    for opp, realized, current, lineage, engine_id, symbol, current_digest in rows:
         if realized is None:
             continue
         chosen = _forecast_available_before_fill(known.get(str(opp), []), decisions.get(str(opp)), fills.get(str(opp)))
         if chosen is None:
-            if current is None and lineage == "missing_forecast":
+            if current is None and lineage == "missing_forecast" and current_digest is None:
                 continue
             conn.execute(
                 """
                 UPDATE paper_forecast_error_log
-                SET predicted_net=NULL, forecast_error=NULL, forecast_lineage='missing_forecast'
+                SET predicted_net=NULL, forecast_error=NULL, forecast_lineage='missing_forecast', model_digest=NULL
                 WHERE opportunity=?
                 """,
                 (str(opp),),
             )
             updated += 1
             continue
+        digest = sealed_forecast_digest(conn, str(opp), str(engine_id), str(symbol), chosen)
         if current is not None and abs(float(current) - chosen) <= 1e-12:
-            if lineage != "paired_decision_time":
+            # Preserve a previously recorded identity if not independently
+            # recoverable; only add a missing or exactly proven identity.
+            recovered = digest if digest is not None else current_digest
+            if lineage != "paired_decision_time" or recovered != current_digest:
                 conn.execute(
-                    "UPDATE paper_forecast_error_log SET forecast_lineage='paired_decision_time' WHERE opportunity=?",
-                    (str(opp),),
+                    "UPDATE paper_forecast_error_log SET forecast_lineage='paired_decision_time', model_digest=? WHERE opportunity=?",
+                    (recovered, str(opp)),
                 )
                 updated += 1
             continue
         conn.execute(
             """
             UPDATE paper_forecast_error_log
-            SET predicted_net=?, forecast_error=?, forecast_lineage='paired_decision_time'
+            SET predicted_net=?, forecast_error=?, forecast_lineage='paired_decision_time', model_digest=?
             WHERE opportunity=?
             """,
-            (chosen, float(realized) - chosen, str(opp)),
+            (chosen, float(realized) - chosen, digest, str(opp)),
         )
         updated += 1
     return updated
