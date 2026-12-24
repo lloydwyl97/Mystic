@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 PROSPECTIVE_SINCE = "2026-12-24T00:04:05+00:00"
 REPORT_INTERVAL_SEC = 6 * 60 * 60
 EVALUATOR_TIMEOUT_SEC = 180
-REPORT_VERSION = 1
+REPORT_VERSION = 2
 
 
 def _iso(now: float) -> str:
@@ -102,6 +102,16 @@ def run_due(paper_db: Path, market_db: Path, report_path: Path, now: float) -> d
         engine: {head: {"eligible": value["eligible"], "scored": value["scored"], "calibrated_bps": value["metrics"]["calibrated"]["net_opportunity_bps"]} for head, value in row.items()}
         for engine, row in report["prospective_per_engine"].items()
     }
+    followthrough = report.get("early_sell_followthrough", {})
+    if followthrough.get("promotion_supported") is not False or followthrough.get("authority_changed") is not False or set(followthrough.get("per_engine", {})) != {"DAY_V2", "SCALP_V2"}:
+        raise ValueError("incomplete or unauthorized exit followthrough report")
+    exit_summary = {
+        engine: {
+            cohort: {k: data[cohort][k] for k in ("observed", "complete_sampled_paths", "terminal_only", "mean_incremental_net_bps")}
+            for cohort in ("development", "prospective")
+        }
+        for engine, data in followthrough["per_engine"].items()
+    }
     report["schedule"] = {"version": REPORT_VERSION, "completed_as_of_epoch": now, "receipt": receipt, "interval_sec": REPORT_INTERVAL_SEC}
     _atomic_write(report_path, report)
-    return {"status": "completed", "as_of": report["as_of"], "prospective": heads, "promotion_supported": False}
+    return {"status": "completed", "as_of": report["as_of"], "prospective": heads, "early_sell_followthrough": exit_summary, "promotion_supported": False}

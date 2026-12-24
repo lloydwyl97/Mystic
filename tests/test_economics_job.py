@@ -19,6 +19,8 @@ def _paper(path):
             CREATE TABLE market_role_trade_outcomes(created_at REAL);
             CREATE TABLE paper_counterfactual_outcomes(available_at REAL, price_basis TEXT, execution_revision INTEGER);
             CREATE TABLE paper_account(id INTEGER, principal REAL);
+            CREATE TABLE paper_trades(id INTEGER, opportunity TEXT,side TEXT,engine_id TEXT,symbol TEXT,quantity REAL,price REAL,fee REAL,filled REAL,exit_reason TEXT,
+              mode TEXT,is_synthetic INTEGER,counts_toward_realized INTEGER);
             INSERT INTO paper_account VALUES(1, 957.98);
         """)
     return path
@@ -31,6 +33,8 @@ def _report(now):
         "prospective_since": job.PROSPECTIVE_SINCE,
         "authority_changed": False,
         "promotion_supported": False,
+        "early_sell_followthrough": {"promotion_supported": False, "authority_changed": False, "per_engine": {
+            engine: {cohort: {"observed": 0, "complete_sampled_paths": 0, "terminal_only": 0, "mean_incremental_net_bps": None} for cohort in ("development", "prospective")} for engine in econ.ENGINES}},
         "prospective_per_engine": {engine: dict.fromkeys(("BUY_actual", "BUY_unfilled", "HOLD"), head) for engine in econ.ENGINES},
     }
 

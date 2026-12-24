@@ -35,6 +35,9 @@ ENTRY_FEATURES = (
 # Fixed before reading outcomes. This is a research checkpoint, never an exit rule.
 CHECKPOINT = {"DAY_V2": 300.0, "SCALP_V2": 120.0}
 HORIZON = {"DAY_V2": 3600, "SCALP_V2": 1800}
+FOLLOWTHROUGH_SINCE = "2026-12-24T15:07:30+00:00"
+FOLLOWTHROUGH_MAX_GAP = 45.0  # sampling coverage, not an execution limit
+FOLLOWTHROUGH_END_GRACE = 30.0  # first observed terminal book, within existing horizon
 MAX_AGE = 5.0  # existing default cap; historical quote was already freshness-qualified
 MIN_PRIOR = 24  # research identification only, never an entry gate
 RIDGE = 10.0
@@ -376,6 +379,191 @@ def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float)
     return rows, {k: dict(v) for k, v in rejects.items()}
 
 
+def _exit_followthrough(paper, market, base, counts, as_of):
+    """Conditional post-learned-SELL quote mark; never a fill or complete policy."""
+    engine, symbol, opp = base["engine"], base["symbol"], base["id"]
+    legs = paper.execute(
+        "SELECT side,engine_id,symbol,quantity,price,fee,filled,exit_reason,mode,is_synthetic,counts_toward_realized FROM paper_trades WHERE opportunity=? ORDER BY filled,id",
+        (opp,),
+    ).fetchall()
+    # No partial recovery or protective exit substitution.
+    reason = engine + "_LEARNED_CONTINUATION"
+    if not legs or legs[-1]["side"] != "SELL" or legs[-1]["exit_reason"] != reason:
+        counts["not_learned_sell"] += 1
+        return None
+    if (
+        len(legs) != 2
+        or legs[0]["side"] != "BUY"
+        or any(x["engine_id"] != engine or x["symbol"] != symbol or x["mode"] != "paper" or x["is_synthetic"] or not x["counts_toward_realized"] for x in legs)
+    ):
+        counts["not_single_verified_round_trip"] += 1
+        return None
+    buy, sell = legs
+    qty, price, fee, bought, sold = (_num(x) for x in (buy["quantity"], buy["price"], buy["fee"], buy["filled"], sell["filled"]))
+    sell_qty = _num(sell["quantity"])
+    if (
+        None in (qty, price, fee, bought, sold, sell_qty)
+        or qty <= 0 or price <= 0 or fee < 0
+        or not math.isclose(qty, sell_qty, rel_tol=1e-8, abs_tol=1e-10)
+        or not math.isclose(bought, base["entry"], abs_tol=1e-5, rel_tol=0)
+        or not math.isclose(sold, base["exit"], abs_tol=1e-5, rel_tol=0)
+    ):
+        counts["invalid_actual_fill"] += 1
+        return None
+    decision = paper.execute(
+        "SELECT * FROM paper_position_decisions WHERE opportunity=? AND action='sell' AND reason=? AND evaluated_at<=? ORDER BY evaluated_at DESC,bucket DESC LIMIT 1",
+        (opp, reason, sold),
+    ).fetchone()
+    if decision is None:
+        counts["missing_sell_decision"] += 1
+        return None
+    stamp = _num(decision["evaluated_at"])
+    if stamp is None or not bought <= stamp <= sold or sold-stamp > 30:
+        counts["sell_decision_clock_mismatch"] += 1
+        return None
+    target = stamp + CHECKPOINT[engine]
+    deadline = min(bought + HORIZON[engine], target + FOLLOWTHROUGH_END_GRACE)
+    if target > deadline:
+        counts["outside_existing_horizon"] += 1
+        return None
+    if deadline >= as_of or base["available"] >= as_of:
+        counts["not_mature"] += 1
+        return None
+    # Independent market-wide book sampler only, no later position-selected
+    # observations or structural comparator fill. First terminal quote, not best.
+    quotes = market.execute(
+        """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json
+           FROM decision_book_tape WHERE symbol=? AND book_source='paper_executable_quote'
+             AND engine='' AND selected_action='quote' AND ts_utc>=? AND ts_utc<=?
+           ORDER BY ts_utc,id""",
+        (symbol, _iso(stamp), _iso(deadline)),
+    )
+    proceeds = base["proceeds"]
+    if not math.isfinite(proceeds) or proceeds <= 0:
+        counts["invalid_actual_proceeds"] += 1
+        return None
+    rate = fee / (qty * price)
+    previous, terminal, minimum, maximum, n = stamp, None, proceeds, proceeds, 0
+    try:
+        features = json.loads(decision["features_json"])
+    except (TypeError, ValueError):
+        features = {}
+    anchor = _num(features.get("anchor")) if isinstance(features, dict) else None
+    anchor = anchor if anchor is not None and anchor > 0 else None
+    anchor_crossed = False
+    path_flags = set()
+    for q in quotes:
+        clock, age = _clock(q["ts_utc"]), _num(q["book_age_sec"])
+        bid, ask = _num(q["best_bid"]), _num(q["best_ask"])
+        if clock is None or not previous <= clock <= deadline:
+            counts["invalid_quote_clock"] += 1
+            return None
+        is_terminal = clock >= target
+        if clock - previous > FOLLOWTHROUGH_MAX_GAP:
+            path_flags.add("sampling_gap")
+        previous = clock
+        if (
+            age is None or not 0 <= age <= MAX_AGE
+            or bid is None or ask is None or not 0 < bid <= ask
+            or q["extras_json"] != f"paper_executable_quote||quote|{_iso(clock)}"
+        ):
+            if is_terminal:
+                counts["terminal_invalid_quote"] += 1
+                return None
+            path_flags.add("invalid_intermediate_quote")
+            continue
+        gross = _depth_value(q["levels_json"], qty)
+        try:
+            top = _num(json.loads(q["levels_json"])["bids"][0][0])
+        except (ValueError, TypeError, IndexError, KeyError):
+            top = None
+        if gross is None or top is None or not math.isclose(top, bid, rel_tol=1e-8, abs_tol=1e-12) or gross > bid * qty * (1 + 1e-8):
+            if is_terminal:
+                counts["terminal_insufficient_or_invalid_full_depth"] += 1
+                return None
+            path_flags.add("intermediate_depth")
+            continue
+        value = gross * (1 - rate)
+        if not math.isfinite(value) or value <= 0:
+            if is_terminal:
+                counts["invalid_terminal_liquidation"] += 1
+                return None
+            path_flags.add("invalid_intermediate_liquidation")
+            continue
+        n += 1
+        minimum = min(minimum, value)
+        maximum = max(maximum, value)
+        anchor_crossed |= anchor is not None and bid < anchor
+        if is_terminal:
+            terminal = value
+            break
+    if terminal is None:
+        counts["missing_terminal_quote"] += 1
+        return None
+    counts["usable_terminal"] += 1
+    counts["complete_sampled_path" if not path_flags else "terminal_only"] += 1
+    for flag in path_flags:
+        counts["terminal_only_" + flag] += 1
+    return {
+        "decision": stamp, "symbol": symbol, "incremental_net_bps": 10000 * (terminal - proceeds) / proceeds,
+        "incremental_net_usd": terminal - proceeds, "observed_min_bps": 10000 * (minimum - proceeds) / proceeds,
+        "observed_max_bps": 10000 * (maximum - proceeds) / proceeds, "sample_count": n,
+        "anchor_observable": anchor is not None, "observed_bid_below_anchor": anchor_crossed, "path_complete": not path_flags,
+    }
+
+
+def _followthrough_stats(rows):
+    def summarize(group):
+        n = len(group)
+        return {
+            "observed": n,
+            "complete_sampled_paths": sum(r["path_complete"] for r in group),
+            "terminal_only": sum(not r["path_complete"] for r in group),
+            "mean_incremental_net_bps": float(np.mean([r["incremental_net_bps"] for r in group])) if n else None,
+            "mean_sampled_downside_bps": float(np.mean([r["observed_min_bps"] for r in group])) if n else None,
+            "positive": sum(r["incremental_net_bps"] > 0 for r in group),
+            "negative": sum(r["incremental_net_bps"] < 0 for r in group),
+            "observed_bid_below_anchor": sum(r["observed_bid_below_anchor"] for r in group),
+            "anchor_observable": sum(r["anchor_observable"] for r in group),
+        }
+    return {
+        **summarize(rows),
+        "complete_sampled_path_subset": summarize([r for r in rows if r["path_complete"]]),
+        "per_coin": {symbol: summarize([r for r in rows if r["symbol"] == symbol]) for symbol in SYMBOLS},
+        "per_utc_day": {day: summarize([r for r in rows if _day(r["decision"]) == day]) for day in sorted({_day(r["decision"]) for r in rows})},
+    }
+
+
+def evaluate_exit_followthrough(paper, market, cohorts, as_of):
+    cutoff = _clock(FOLLOWTHROUGH_SINCE)
+    result = {}
+    for engine, heads in cohorts.items():
+        counts = Counter()
+        rows = []
+        for base in heads["BUY_actual"]:
+            row = _exit_followthrough(paper, market, base, counts, as_of)
+            if row is not None:
+                rows.append(row)
+        result[engine] = {
+            "coverage": dict(counts),
+            "development": _followthrough_stats([r for r in rows if r["decision"] < cutoff]),
+            "prospective": _followthrough_stats([r for r in rows if r["decision"] >= cutoff]),
+        }
+    return {
+        "prospective_since": FOLLOWTHROUGH_SINCE,
+        "qualification": (
+            "conditional learned-sell followthrough quote marks, not fills or complete policy; "
+            "sampled path cannot establish protective or structural exit eligibility; no hypothetical trade credited"
+        ),
+        "benchmark": "actual net sale proceeds versus full-size first sampled bid-depth mark after fixed checkpoint, fee counted once; no trade authority",
+        "coverage_qualification": "terminal-only marks never validate an executable path; sampled downside and anchor breaches cannot establish absence of protective exits",
+        "checkpoint_seconds": CHECKPOINT,
+        "existing_horizon_seconds": HORIZON,
+        "per_engine": result,
+        "promotion_supported": False,
+        "authority_changed": False,
+    }
+
 def sequential_observed_cohort(rows: list[dict], prediction: str, principal: float) -> dict:
     """Fixed observed notional and realized liquidation; not a complete policy.
     Missing opportunities and alternative fills cannot be inferred.
@@ -425,6 +613,7 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
         paper.execute("BEGIN")
         principal = float(paper.execute("SELECT principal FROM paper_account WHERE id=1").fetchone()[0])
         cohorts, rejects = collect(paper, market, as_of)
+        followthrough = evaluate_exit_followthrough(paper, market, cohorts, as_of)
     report, scored_actual, prospective = {}, [], {}
     for engine, heads in cohorts.items():
         report[engine] = {}
@@ -449,6 +638,7 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
         "prospective_since": _iso(prospective_since) if prospective_since is not None else None,
         "prospective_qualification": "frozen evaluator; fresh decisions only; fixed UTC-day start training cutoff; matured observed cohorts, not full-policy prospective P&L",
         "prospective_per_engine": prospective if prospective_since is not None else None,
+        "early_sell_followthrough": followthrough,
         "rejects": rejects,
         "per_engine": report,
         "observed_entry_cohort_account": {k: sequential_observed_cohort(scored_actual, k, principal) for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")},
