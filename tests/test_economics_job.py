@@ -119,3 +119,21 @@ def test_forward_training_clock_stable_and_only_post_freeze_scored(tmp_path, mon
     assert report["per_engine"]["DAY_V2"]["BUY_actual"]["scored"] == 2
     assert report["promotion_supported"] is False
     assert report["authority_changed"] is False
+
+
+def test_learning_scheduler_does_not_depend_on_event_loop():
+    # The existing trainer has synchronous model fits on its asyncio loop.
+    # Verify the entry point is a distinct daemon thread, not a task on that loop.
+    import ast
+    from pathlib import Path
+
+    tree = ast.parse((Path(__file__).resolve().parents[1] / "start_ai_learning.py").read_text())
+    loop = next(node for node in tree.body if getattr(node, "name", None) == "_verified_action_economics_loop")
+    assert isinstance(loop, ast.FunctionDef)
+    assert not any(isinstance(n, ast.Await) for n in ast.walk(loop))
+    startup = next(node for node in tree.body if getattr(node, "name", None) == "main")
+    thread = next(n for n in ast.walk(startup) if isinstance(n, ast.Call) and any(
+        kw.arg == "target" and isinstance(kw.value, ast.Name) and kw.value.id == loop.name for kw in n.keywords
+    ))
+    assert isinstance(thread.func, ast.Attribute) and thread.func.attr == "Thread"
+    assert any(kw.arg == "daemon" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in thread.keywords)
