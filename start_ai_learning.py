@@ -226,6 +226,29 @@ async def _autonomous_strategy_research_loop() -> None:
         await asyncio.sleep(_MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC)
 
 
+
+async def _verified_action_economics_loop() -> None:
+    """Automate causal economic research without delaying any active paper learning."""
+    from pathlib import Path
+
+    await asyncio.sleep(20)
+    while True:
+        try:
+            from backend.database_schema import DATABASE_PATH
+            from backend.services.autonomous_research.economics_job import run_due
+
+            market_db = Path(DATABASE_PATH).resolve()
+            paper_db = market_db.with_name("verified_paper_execution.db")
+            report_path = market_db.parent / "logs" / "research" / "verified_action_economics_latest.json"
+            if paper_db.is_file():
+                result = await asyncio.to_thread(run_due, paper_db, market_db, report_path, time.time())
+                if result["status"] == "completed":
+                    logger.info("VERIFIED_ACTION_ECONOMICS %s", result)
+        except Exception as exc:
+            # Failed research does not stop training, trading, or its next scheduled retry.
+            logger.warning("VERIFIED_ACTION_ECONOMICS_RETRY %s", type(exc).__name__)
+        await asyncio.sleep(_MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC)
+
 async def main() -> None:
     from backend.utils.process_singleton import AI_LEARNING_PIDFILE, ProcessAlreadyRunning, acquire_process_singleton
 
@@ -252,6 +275,7 @@ async def main() -> None:
         asyncio.ensure_future(_market_role_outcome_sync_loop())
         threading.Thread(target=_verified_paper_counterfactual_loop, name="paper-counterfactual", daemon=True).start()
         asyncio.ensure_future(_autonomous_strategy_research_loop())
+        asyncio.ensure_future(_verified_action_economics_loop())
         while True:
             await asyncio.sleep(60)
     except KeyboardInterrupt:

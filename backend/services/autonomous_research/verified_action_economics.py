@@ -109,14 +109,14 @@ def _stats(rows: list[dict], prediction: str) -> dict:
     }
 
 
-def walk_forward(rows: list[dict]) -> tuple[dict, list[dict]]:
+def walk_forward(rows: list[dict], *, fixed_day_start: bool = False) -> tuple[dict, list[dict]]:
     scored: list[dict] = []
     max_prior = 0
     # Purge overlapping training intervals within each symbol; no repeated
     # position labels. All training labels must have actually become available.
     for day in sorted({_day(r["decision"]) for r in rows}):
         test = [r for r in rows if _day(r["decision"]) == day]
-        first = min(r["decision"] for r in test)
+        first = datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp() if fixed_day_start else min(r["decision"] for r in test)
         eligible = sorted((r for r in rows if r["available"] < first and _day(r["decision"]) < day), key=lambda r: (r["decision"], r["id"]))
         free_at: dict[str, float] = {}
         train: list[dict] = []
@@ -131,6 +131,10 @@ def walk_forward(rows: list[dict]) -> tuple[dict, list[dict]]:
         mean = float(np.mean([r["target"] for r in train]))
         for r, pred in zip(test, _fit(train, test), strict=True):
             scored.append(dict(r, calibrated=pred, past_mean=mean, always=1.0, cash=0.0))
+    return summarize_scored(rows, scored, max_prior), scored
+
+
+def summarize_scored(rows: list[dict], scored: list[dict], max_prior: int) -> dict:
     keys = ("incumbent", "base", "calibrated", "past_mean", "always", "cash")
     report = {
         "eligible": len(rows),
@@ -148,7 +152,7 @@ def walk_forward(rows: list[dict]) -> tuple[dict, list[dict]]:
     report["calibrated_minus_incumbent_daily_mean_bps"] = float(np.mean(deltas) * 10000) if deltas else None
     report["calibrated_minus_incumbent_daily_lower_bps"] = float((np.mean(deltas) - 3 * np.std(deltas, ddof=1) / np.sqrt(len(deltas))) * 10000) if len(deltas) >= 2 else None
     report["per_coin"] = {sym: {k: _stats([r for r in scored if r["symbol"] == sym], k) for k in keys} for sym in SYMBOLS}
-    return report, scored
+    return report
 
 
 def _depth_value(raw: str, qty: float) -> float | None:
@@ -416,24 +420,35 @@ def sequential_observed_cohort(rows: list[dict], prediction: str, principal: flo
     }
 
 
-def evaluate(paper_path: Path, market_path: Path, as_of: float) -> dict:
+def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_since: float | None = None) -> dict:
     with closing(_open(paper_path)) as paper, closing(_open(market_path)) as market:
         paper.execute("BEGIN")
         principal = float(paper.execute("SELECT principal FROM paper_account WHERE id=1").fetchone()[0])
         cohorts, rejects = collect(paper, market, as_of)
-    report, scored_actual = {}, []
+    report, scored_actual, prospective = {}, [], {}
     for engine, heads in cohorts.items():
         report[engine] = {}
+        prospective[engine] = {}
         for head, rows in heads.items():
             report[engine][head], scored = walk_forward(rows)
             if head == "BUY_actual":
                 scored_actual.extend(scored)
+            if prospective_since is not None:
+                # Fixed midnight training cutoff cannot drift when delayed outcomes
+                # arrive or the first eligible observation changes.
+                full, fixed = walk_forward(rows, fixed_day_start=True)
+                fresh = [r for r in rows if r["decision"] >= prospective_since]
+                fresh_scored = [r for r in fixed if r["decision"] >= prospective_since]
+                prospective[engine][head] = summarize_scored(fresh, fresh_scored, full["max_prior_nonoverlap"])
     return {
         "as_of": _iso(as_of),
         "qualification": "development_only_matched_selected_observations_not_full_policy",
         "promotion_supported": False,
         "authority_changed": False,
         "benchmark_qualification": "incumbent and base are diagnostic forecast-sign actions; always is the observed selected cohort action, not full incumbent; cash/immediate sale is zero",
+        "prospective_since": _iso(prospective_since) if prospective_since is not None else None,
+        "prospective_qualification": "frozen evaluator; fresh decisions only; fixed UTC-day start training cutoff; matured observed cohorts, not full-policy prospective P&L",
+        "prospective_per_engine": prospective if prospective_since is not None else None,
         "rejects": rejects,
         "per_engine": report,
         "observed_entry_cohort_account": {k: sequential_observed_cohort(scored_actual, k, principal) for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")},
@@ -447,11 +462,15 @@ def main() -> None:
     parser.add_argument("--paper-db", required=True, type=Path)
     parser.add_argument("--market-db", required=True, type=Path)
     parser.add_argument("--as-of", required=True)
+    parser.add_argument("--prospective-since")
     args = parser.parse_args()
     at = _clock(args.as_of)
     if at is None:
         parser.error("as-of requires an explicit time zone")
-    print(json.dumps(evaluate(args.paper_db, args.market_db, at), indent=2, allow_nan=False))
+    since = _clock(args.prospective_since) if args.prospective_since else None
+    if args.prospective_since and (since is None or since > at):
+        parser.error("prospective-since requires an explicit time zone and cannot exceed as-of")
+    print(json.dumps(evaluate(args.paper_db, args.market_db, at, since), indent=2, allow_nan=False))
 
 
 if __name__ == "__main__":
