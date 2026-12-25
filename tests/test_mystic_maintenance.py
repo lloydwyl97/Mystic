@@ -32,6 +32,8 @@ def cfg(tmp_path, monkeypatch):
     c.deploy_locks = (tmp_path / "run" / "deploy.lock", tmp / "mystic_maintenance.lock")
     c.reboot_flag = tmp_path / "reboot-required"
     c.owner = "nobody-such-user"
+    # Historical generation-policy tests deliberately cover the opt-out.
+    c.single_verified_backup = False
     return c
 
 
@@ -819,3 +821,77 @@ def test_post_reboot_verify_requires_paper_not_live(cfg, monkeypatch):
 
 def test_expected_kernel_uses_latest_numeric_version():
     assert m.expected_reboot_kernel("linux-image-6.8.0-151-generic\nlinux-image-6.8.0-155-generic\nlinux-base") == "6.8.0-155-generic"
+
+
+def test_single_verified_replacement_preserves_previous_until_success(cfg):
+    cfg.single_verified_backup = True
+    previous = _fake_backup(cfg, NOW - timedelta(days=1))
+    incomplete = _fake_backup(cfg, NOW, verified=False)
+    m.apply_backup_retention(cfg, mode="critical", dry_run=False, opened=set(), now=NOW)
+    assert previous.exists() and incomplete.exists()
+    # A malformed or inconsistent manifest cannot retire the last good copy.
+    m.manifest_path_for(incomplete).write_text(json.dumps({"integrity": "ok", "sha256": "f" * 64, "bytes": 999}))
+    m.apply_backup_retention(cfg, mode="critical", dry_run=False, opened=set(), now=NOW)
+    assert previous.exists() and incomplete.exists()
+    replacement = _fake_backup(cfg, NOW + timedelta(seconds=1))
+    m.apply_backup_retention(cfg, mode="normal", dry_run=False, opened=set(), now=NOW + timedelta(seconds=1))
+    assert replacement.exists() and incomplete.exists()
+    assert not previous.exists()
+    assert not m.manifest_path_for(previous).exists()
+
+
+def test_single_backup_keeps_pinned_and_open_recovery_points(cfg):
+    cfg.single_verified_backup = True
+    newest = _fake_backup(cfg, NOW)
+    older = _fake_backup(cfg, NOW - timedelta(days=1))
+    pinned = _fake_backup(cfg, NOW - timedelta(days=2))
+    opened = _fake_backup(cfg, NOW - timedelta(days=3))
+    (cfg.backup_dir / m.PIN_FILE).write_text(pinned.name + "\n")
+    m.apply_backup_retention(cfg, mode="critical", dry_run=False, opened={os.path.realpath(opened)}, now=NOW)
+    assert newest.exists() and pinned.exists() and opened.exists()
+    assert not older.exists()
+
+
+def test_single_rolling_ledger_backups_keep_one_per_independent_account(cfg, monkeypatch):
+    cfg.single_verified_backup = True
+    cfg.backup_interval_hours = 0
+    monkeypatch.setattr(m, "utc_now", lambda: NOW)
+    for name in ("verified_paper_execution", "verified_paper_structural"):
+        with sqlite3.connect(cfg.repo / f"{name}.db") as conn:
+            conn.execute("CREATE TABLE account (name TEXT)")
+            conn.execute("INSERT INTO account VALUES (?)", (name,))
+    first = m.backup_paper_ledgers(cfg, dry_run=False)
+    assert first["status"] == "ok"
+    monkeypatch.setattr(m, "utc_now", lambda: NOW + timedelta(seconds=60))
+    second = m.backup_paper_ledgers(cfg, dry_run=False)
+    assert second["status"] == "ok"
+    for name, row in second["ledgers"].items():
+        latest = Path(row["path"])
+        assert latest.is_file() and m.sqlite_integrity(latest, immutable=True) == "ok"
+        assert not Path(first["ledgers"][name]["path"]).exists()
+        assert list(latest.parent.glob("*.db")) == [latest]
+
+
+def test_single_backup_default_is_enabled():
+    assert m.MaintConfig.__dataclass_fields__["single_verified_backup"].default is True
+
+
+def test_single_backup_resumes_completed_stage_even_with_free_space(cfg, monkeypatch):
+    from types import SimpleNamespace
+    cfg.single_verified_backup = True
+    _live_db(cfg)
+    (cfg.repo / "scripts" / "mystic_compressed_physical_backup.py").write_text("# helper fixture")
+    (cfg.backup_dir.parent / ".rolling-physical-fixture").mkdir()
+    monkeypatch.setattr(m.os, "geteuid", lambda: 0)
+    monkeypatch.setattr(m.shutil, "which", lambda name: f"/usr/bin/{name}")
+    calls = []
+    def fake_run(cmd, **kwargs):
+        calls.append(cmd)
+        return SimpleNamespace(stdout='{"status":"ok"}', stderr="", returncode=0)
+    monkeypatch.setattr(m.subprocess, "run", fake_run)
+    assert m.backup_due(cfg)
+    assert m._run_owner_task(cfg, "backup-create")["status"] == "ok"
+    assert calls[0][:4] == ["unshare", "--mount", "--propagation", "private"]
+    assert "mystic_compressed_physical_backup.py" in calls[0][5]
+    assert m._run_owner_task(cfg, "backup-create", "--dry-run")["status"] == "ok"
+    assert calls[1][0] != "unshare"

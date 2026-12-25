@@ -70,8 +70,10 @@ class MaintConfig:
     owner: str = os.getenv("MAINT_OWNER", "mystic")
     status_url: str = os.getenv("MAINT_STATUS_URL", "http://127.0.0.1:8000/api/portfolio-engine/status")
     task_health_url: str = os.getenv("MAINT_TASK_HEALTH_URL", "http://127.0.0.1:8000/api/system/task-health")
-    # Backups: one per day is what a 4 GB DB on a 50 GB disk supports. The newest verified
-    # backup stays uncompressed for fast recovery; older retained ones are gzipped.
+    # Owner-selected rolling replacement: keep one verified generation per
+    # database. The next one must be verified before retiring its predecessor.
+    single_verified_backup: bool = os.getenv("MAINT_SINGLE_VERIFIED_BACKUP", "true").strip().lower() in {"1", "true", "yes"}
+    # The older generation policy remains available when explicitly configured.
     backup_interval_hours: float = _env_float("MAINT_BACKUP_INTERVAL_HOURS", 24)
     keep_hourly: int = _env_int("MAINT_BACKUP_KEEP_HOURLY", 24)
     keep_daily: int = _env_int("MAINT_BACKUP_KEEP_DAILY", 3)
@@ -399,6 +401,22 @@ class BackupInfo:
         return self.manifest.get("integrity") == "ok" and bool(self.manifest.get("sha256"))
 
     @property
+    def verified_file(self) -> bool:
+        """A published manifest must agree with the current regular archive."""
+        expected = self.manifest.get("gz_bytes" if self.compressed else "bytes")
+        try:
+            return (
+                self.verified
+                and re.fullmatch(r"[0-9a-fA-F]{64}", str(self.manifest.get("sha256") or "")) is not None
+                and not self.path.is_symlink()
+                and isinstance(expected, int)
+                and expected > 0
+                and self.path.stat().st_size == expected
+            )
+        except OSError:
+            return False
+
+    @property
     def manifest_path(self) -> Path:
         return manifest_path_for(self.path)
 
@@ -460,6 +478,7 @@ def select_retained(
     keep_weekly: int,
     pinned: set[str],
     unverified_max_age: timedelta | None = None,
+    single_verified_backup: bool = False,
 ) -> set[Path]:
     """Generation policy. Returns the set of backup paths to keep.
 
@@ -469,6 +488,15 @@ def select_retained(
     forever. Then the newest per hour for ``keep_hourly`` hours, the newest per day for
     ``keep_daily`` distinct days and the newest per ISO week for ``keep_weekly`` weeks.
     """
+    if single_verified_backup:
+        # A manifest must match the present archive before it can replace
+        # anything. Unverified or unmanaged copies never authorize removal.
+        verified = [b for b in backups if b.verified_file]
+        newest = max(verified, key=lambda b: (b.ts, b.compressed), default=None)
+        if newest is None:
+            return {b.path for b in backups}
+        return {b.path for b in backups if b.path == newest.path or b.path.name in pinned or not b.verified_file}
+
     keep: set[Path] = set()
     # Always preserve two distinct verified generations when they exist,
     # including in aggressive mode; a compressed copy is a restore point.
@@ -534,8 +562,8 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
     need = int(db_bytes * 1.05) + cfg.backup_free_reserve_bytes
     free = shutil.disk_usage(disk_path).free
     if free < need and not dry_run:
-        # Drop redundant old copies before refusing. This does not remove the newest
-        # verified backup or the last remaining verified fallback.
+        # Retire superseded copies under the owner-selected policy. Never
+        # remove the last verified snapshot before its replacement exists.
         apply_backup_retention(cfg, mode="normal", dry_run=False, opened=open_paths())
         free = shutil.disk_usage(cfg.backup_dir).free
         # A large live database can outgrow the space available for a second
@@ -690,7 +718,7 @@ def backup_paper_ledgers(cfg: MaintConfig, *, dry_run: bool) -> dict[str, Any]:
                     continue
             return out
 
-        previous = newest_verified(catalog())
+        previous = newest_verified(b for b in catalog() if not cfg.single_verified_backup or b.verified_file)
         if previous and now - previous.ts < timedelta(hours=cfg.backup_interval_hours):
             reports[name] = {"status": "current", "path": str(previous.path), "verified_utc": previous.manifest.get("verified_utc")}
             continue
@@ -708,7 +736,7 @@ def backup_paper_ledgers(cfg: MaintConfig, *, dry_run: bool) -> dict[str, Any]:
         if result.get("status") != "ok":
             continue
         backups = catalog()
-        keep = select_retained(backups, now=now, keep_hourly=cfg.keep_hourly, keep_daily=cfg.keep_daily, keep_weekly=cfg.keep_weekly, pinned=pinned_names(folder))
+        keep = select_retained(backups, now=now, keep_hourly=cfg.keep_hourly, keep_daily=cfg.keep_daily, keep_weekly=cfg.keep_weekly, pinned=pinned_names(folder), single_verified_backup=cfg.single_verified_backup)
         opened = open_paths()
         for b in backups:
             if b.path not in keep and b.verified and not _is_open(b.path, opened):
@@ -1003,6 +1031,7 @@ def apply_backup_retention(
         keep_weekly=weeks,
         pinned=pinned,
         unverified_max_age=unverified_max_age,
+        single_verified_backup=cfg.single_verified_backup,
     )
     newest = newest_verified(backups)
     actions: list[dict[str, Any]] = []
@@ -1022,7 +1051,7 @@ def apply_backup_retention(
                 b.manifest_path.unlink(missing_ok=True)
         reclaimed += size
     for b in backups:
-        if b.path not in keep or b.compressed or not b.verified or (newest and b.path == newest.path):
+        if b.path not in keep or b.compressed or not b.verified or (newest and b.path == newest.path) or cfg.single_verified_backup:
             continue
         if _is_open(b.path, opened):
             continue
@@ -1036,7 +1065,7 @@ def apply_backup_retention(
         else:
             errors.append(f"compress {b.path.name}: {res.get('error')}")
             logger.warning("BACKUP_ROTATION_FAILED compress %s: %s", b.path.name, res.get("error"))
-    for path in redundant_archive_copies(cfg, backups, now=moment, max_age=unverified_max_age):
+    for path in ([] if cfg.single_verified_backup else redundant_archive_copies(cfg, backups, now=moment, max_age=unverified_max_age)):
         if _is_open(path, opened) or path.name in pinned:
             _action(actions, "skip_open_backup", path, dry_run=dry_run)
             continue
@@ -1068,7 +1097,9 @@ def apply_backup_retention(
 
 
 def backup_due(cfg: MaintConfig, *, now: datetime | None = None) -> bool:
-    newest = newest_verified(list_backups(cfg.backup_dir))
+    if cfg.single_verified_backup and any(cfg.backup_dir.parent.glob(".rolling-physical-*")):
+        return True
+    newest = newest_verified(b for b in list_backups(cfg.backup_dir) if not cfg.single_verified_backup or b.verified_file)
     if newest is None:
         return True
     return (now or utc_now()) - newest.ts >= timedelta(hours=cfg.backup_interval_hours)
@@ -1834,6 +1865,28 @@ def maintenance_status_summary(cfg: MaintConfig | None = None) -> dict[str, Any]
 def _run_owner_task(cfg: MaintConfig, task: str, *args: str) -> dict[str, Any]:
     """Run a DB task as the app owner so no root-owned -wal/-shm/backup files appear."""
     script = cfg.repo / "scripts" / "mystic_maintenance.py"
+    # Only the existing privileged maintenance orchestrator can mount a
+    # private compressed staging image. The SQLite workers remain the app
+    # owner; no production database is mounted or formatted.
+    if task == "backup-create" and "--dry-run" not in args and cfg.single_verified_backup and os.geteuid() == 0 and cfg.live_db.is_file():
+        needed = int((cfg.live_db.stat().st_size + _size(Path(f"{cfg.live_db}-wal"))) * 1.05) + cfg.backup_free_reserve_bytes
+        disk_path = cfg.backup_dir
+        while not disk_path.exists() and disk_path != disk_path.parent:
+            disk_path = disk_path.parent
+        helper = cfg.repo / "scripts" / "mystic_compressed_physical_backup.py"
+        resume_stage = any(cfg.backup_dir.parent.glob(".rolling-physical-*"))
+        use_staging = resume_stage or cfg.live_db.stat().st_size >= GIB or shutil.disk_usage(disk_path).free < needed
+        tools_ready = helper.is_file() and all(shutil.which(tool) for tool in ("unshare", "mkfs.btrfs", "mount", "umount", "losetup", "runuser", "nice", "ionice", "timeout"))
+        if resume_stage and not tools_ready:
+            return {"status": "error", "error": "existing physical stage requires its compressed backup tools"}
+        if use_staging and tools_ready:
+            cmd = ["unshare", "--mount", "--propagation", "private", sys.executable, str(helper), "--source", str(cfg.live_db),
+                   "--directory", str(cfg.backup_dir), "--owner", cfg.owner, "--reserve", str(max(cfg.backup_free_reserve_bytes, 3 * GIB))]
+            res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(cfg.repo), check=False)
+            try:
+                return json.loads(res.stdout.strip().splitlines()[-1])
+            except (IndexError, ValueError):
+                return {"status": "error", "error": f"compressed backup rc={res.returncode} {res.stderr.strip()[-300:]}"}
     cmd = [sys.executable, str(script), task, *args]
     if os.geteuid() == 0 and cfg.owner != "root":
         cmd = ["runuser", "-u", cfg.owner, "--", "nice", "-n", "19", "ionice", "-c3", *cmd]
