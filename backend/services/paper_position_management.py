@@ -495,8 +495,10 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         if setup not in {EARLY_TREND, STRUCTURED_PULLBACK}:
             continue
         if setup == STRUCTURED_PULLBACK:
-            # Immediate paper market orders require a completed reclaim off a prior 15m low,
-            # never a falling-knife new low or a red mid-pullback drift.
+            # Immediate paper market orders require a completed reclaim that is still
+            # near the prior 15m low. A bounce that has already left that zone is a chase.
+            if str(found.get("reason") or "") != "ATR_PULLBACK":
+                continue
             reclaim_req = float(found.get("reclaim_bps_req") or 0.0)
             pullback_req = float(found.get("pullback_bps_req") or 0.0)
             dist_low_15 = float(found.get("dist_low_15_bps") or 0.0)
@@ -504,7 +506,7 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
             prior_15 = bars[-15:-1] if len(bars) >= 15 else bars[:-1]
             prior_low_held = bool(prior_15) and float(bars[-1]["low"]) >= min(float(b["low"]) for b in prior_15)
             bar_reclaimed = len(bars) >= 2 and prior_low_held and float(bars[-1]["close"]) > float(bars[-1]["open"]) and float(bars[-1]["close"]) > float(bars[-2]["close"])
-            reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 3.5, pullback_req * 0.95)
+            reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
             if not (bar_reclaimed and ret_5 > 0.0 and reclaim_zone):
                 continue
         price = float(found.get("price") or bars[-1]["close"])

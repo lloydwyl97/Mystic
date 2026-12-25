@@ -510,21 +510,51 @@ def test_discovery_day_signals_rejects_pending_reclaim_and_falling_knife(tmp_pat
     knife_bar = start + 92 * 60
     assert discovery_day_signals(str(market), knife_bar, now_ts=knife_bar + 61) == []
 
-    # Now add 3 green reclaim bars off the 15m low -> signal qualifies with 15m-bucketed ID
+    # A bounce that has already left the 15m low is a chase, not a reclaim entry.
     with sqlite3.connect(market) as conn:
-        reclaim_rows = []
+        chase_rows = []
+        chase_px = px
         for k in range(3):
             t = start + (93 + k) * 60
-            o = px
-            px = px + 0.06
+            o = chase_px
+            chase_px = chase_px + 0.06
             iso = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
-            reclaim_rows.append((iso, "ETH-USDT", "1m", o - 0.01, px + 0.03, o - 0.02, px, 12.0))
-        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", reclaim_rows)
-    reclaim_bar = start + 95 * 60
-    emitted = discovery_day_signals(str(market), reclaim_bar, now_ts=reclaim_bar + 61)
+            chase_rows.append((iso, "ETH-USDT", "1m", o - 0.01, chase_px + 0.03, o - 0.02, chase_px, 12.0))
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", chase_rows)
+    chase_bar = start + 95 * 60
+    assert discovery_day_signals(str(market), chase_bar, now_ts=chase_bar + 61) == []
+
+    # A completed reclaim that is still near the 15m low qualifies.
+    market2 = tmp_path / "market_reclaim.db"
+    with sqlite3.connect(market2) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        px = 100.0
+        rows = []
+        for i in range(80):
+            t = start + i * 60
+            o = px
+            px = px + 0.04
+            iso = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "ETH-USDT", "1m", o, px + 0.05, o - 0.05, px, 10.0))
+        for j in range(13):
+            t = start + (80 + j) * 60
+            o = px
+            px = px - 0.09
+            iso = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "ETH-USDT", "1m", o + 0.02, o + 0.04, px - 0.02, px, 11.0))
+        for k in range(6):
+            t = start + (93 + k) * 60
+            o = px
+            px = px + 0.012
+            iso = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "ETH-USDT", "1m", o - 0.005, px + 0.01, min(o, px) - 0.005, px, 12.0))
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
+    reclaim_bar = start + 98 * 60
+    emitted = discovery_day_signals(str(market2), reclaim_bar, now_ts=reclaim_bar + 61)
     assert len(emitted) == 1
     assert emitted[0].symbol == "ETHUSDT"
     assert emitted[0].setup == "STRUCTURED_PULLBACK_RECLAIM"
+    assert "ATR_PULLBACK_PENDING_RECLAIM" not in str(emitted[0].detail)
     # Same 15m bucket produces deterministic opportunity_id even if anchor ticks slightly
-    same_bucket = discovery_day_signals(str(market), reclaim_bar + 60, now_ts=reclaim_bar + 121)
+    same_bucket = discovery_day_signals(str(market2), reclaim_bar + 60, now_ts=reclaim_bar + 121)
     assert same_bucket[0].opportunity_id == emitted[0].opportunity_id
