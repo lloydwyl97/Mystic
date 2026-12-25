@@ -255,6 +255,7 @@ def sample_once(path, redis, last_ids, *, clock=time.time):
 def run_quote_capture():
     """Existing single learning worker, independent of synchronous training."""
     import redis
+
     from backend.database_schema import DATABASE_PATH
 
     path = Path(DATABASE_PATH).resolve()

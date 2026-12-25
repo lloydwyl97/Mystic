@@ -87,7 +87,7 @@ def test_bounded_sample_writes_four_exact_rows_and_restart_id(tmp_path):
     assert cap.sample_once(db, LocalRedis(), last, clock=lambda: 100.0) == {
         "missing_or_repeated_update_id": 4
     }
-    assert cap.load_recent_ids(db, 101.0) == last == {s: 7 for s in cap.SYMBOLS}
+    assert cap.load_recent_ids(db, 101.0) == last == dict.fromkeys(cap.SYMBOLS, 7)
     with sqlite3.connect(db) as conn:
         assert (
             conn.execute(
