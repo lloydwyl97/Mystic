@@ -526,9 +526,13 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
     if not db.is_file():
         return {"status": "error", "error": f"live db missing: {db}"}
     db_bytes = db.stat().st_size + _size(Path(f"{db}-wal"))
-    cfg.backup_dir.mkdir(parents=True, exist_ok=True)
+    if not dry_run:
+        cfg.backup_dir.mkdir(parents=True, exist_ok=True)
+    disk_path = cfg.backup_dir
+    while not disk_path.exists() and disk_path != disk_path.parent:
+        disk_path = disk_path.parent
     need = int(db_bytes * 1.05) + cfg.backup_free_reserve_bytes
-    free = shutil.disk_usage(cfg.backup_dir).free
+    free = shutil.disk_usage(disk_path).free
     if free < need and not dry_run:
         # Drop redundant old copies before refusing. This does not remove the newest
         # verified backup or the last remaining verified fallback.
@@ -546,7 +550,31 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
                 free = shutil.disk_usage(cfg.backup_dir).free
     if free < need:
         logger.warning("BACKUP_SKIPPED_INSUFFICIENT_SPACE free_bytes=%s need_bytes=%s", free, need)
-        return {"status": "skipped", "reason": "insufficient_free_space", "free_bytes": free, "need_bytes": need}
+        # A logical archive is a supplemental recovery artifact, not a verified
+        # physical backup or permission to reboot. Never consume space that
+        # would push this running host into aggressive storage maintenance.
+        from backend.services.maintenance_logical_snapshot import scheduled_fallback
+
+        usage = shutil.disk_usage(disk_path)
+        reserve = max(
+            cfg.backup_free_reserve_bytes,
+            int(usage.total * (1.0 - cfg.aggressive_pct / 100.0)) + 128 * 1024**2,
+        )
+        source_usage = shutil.disk_usage(db.parent)
+        source_reserve = max(
+            cfg.backup_free_reserve_bytes,
+            int(source_usage.total * (1.0 - cfg.aggressive_pct / 100.0)) + 128 * 1024**2,
+        )
+        try:
+            supplemental = scheduled_fallback(
+                db, cfg.backups_root / "logical", now=utc_now(),
+                cadence_hours=cfg.backup_interval_hours, reserve=reserve,
+                source_reserve=source_reserve, dry_run=dry_run,
+            )
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            supplemental = {"status": "supplemental_failed", "error": str(exc)[:250]}
+        return {"status": "skipped", "reason": "insufficient_free_space", "free_bytes": free,
+                "need_bytes": need, "supplemental_logical_backup": supplemental}
     ts = utc_now().replace(microsecond=0)
     final = cfg.backup_dir / backup_name(ts)
     if dry_run:

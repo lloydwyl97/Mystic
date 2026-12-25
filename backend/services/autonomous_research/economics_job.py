@@ -20,7 +20,7 @@ logger = logging.getLogger(__name__)
 PROSPECTIVE_SINCE = "2026-12-24T00:04:05+00:00"
 REPORT_INTERVAL_SEC = 6 * 60 * 60
 EVALUATOR_TIMEOUT_SEC = 180
-REPORT_VERSION = 2
+REPORT_VERSION = 3
 
 
 def _iso(now: float) -> str:
@@ -96,7 +96,7 @@ def run_due(paper_db: Path, market_db: Path, report_path: Path, now: float) -> d
         or set(report.get("prospective_per_engine", {})) != {"DAY_V2", "SCALP_V2"}
     ):
         raise ValueError("economic report failed scope/provenance validation")
-    if any(set(row) != {"BUY_actual", "BUY_unfilled", "HOLD"} for row in report["prospective_per_engine"].values()):
+    if any(set(row) != {"BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD"} for row in report["prospective_per_engine"].values()):
         raise ValueError("incomplete economic report heads")
     heads = {
         engine: {head: {"eligible": value["eligible"], "scored": value["scored"], "calibrated_bps": value["metrics"]["calibrated"]["net_opportunity_bps"]} for head, value in row.items()}

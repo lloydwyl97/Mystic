@@ -731,7 +731,8 @@ def observed_quote_bid_depth(
             return None
         if qty is not None and not math.isfinite(qty):
             qty = None
-        return {"bid": bid, "ts": stamp, "bid_qty": qty if qty is not None else float("nan"), "bid_levels": _bids, "ask_levels": _asks}
+        age = None if len(row) < 5 or row[4] is None else _num(row[4])
+        return {"bid": bid, "ts": stamp, "bid_qty": qty if qty is not None else float("nan"), "bid_levels": _bids, "ask_levels": _asks, "book_age_sec": age}
     except (sqlite3.Error, TypeError, ValueError, OSError, OverflowError):
         return None
 
@@ -804,6 +805,7 @@ def observed_decision_ask(
             "ask": ask,
             "bid": bid,
             "ts": stamp,
+            "book_age_sec": age,
             "spread": float(spread),
             "ask_qty": qty,
             "bid_levels": bids,

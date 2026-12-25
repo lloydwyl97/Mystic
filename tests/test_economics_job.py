@@ -35,7 +35,7 @@ def _report(now):
         "promotion_supported": False,
         "early_sell_followthrough": {"promotion_supported": False, "authority_changed": False, "per_engine": {
             engine: {cohort: {"observed": 0, "complete_sampled_paths": 0, "terminal_only": 0, "mean_incremental_net_bps": None} for cohort in ("development", "prospective")} for engine in econ.ENGINES}},
-        "prospective_per_engine": {engine: dict.fromkeys(("BUY_actual", "BUY_unfilled", "HOLD"), head) for engine in econ.ENGINES},
+        "prospective_per_engine": {engine: dict.fromkeys(("BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD"), head) for engine in econ.ENGINES},
     }
 
 
@@ -115,11 +115,12 @@ def test_forward_training_clock_stable_and_only_post_freeze_scored(tmp_path, mon
     before_prediction = next(r["calibrated"] for r in fixed if r["id"] == "36")
     _, later_only = econ.walk_forward([*prior, fresh], fixed_day_start=True)
     assert later_only[-1]["calibrated"] == pytest.approx(before_prediction)
-    cohorts = {engine: {h: rows if h == "BUY_actual" and engine == "DAY_V2" else [] for h in ("BUY_actual", "BUY_unfilled", "HOLD")} for engine in econ.ENGINES}
+    cohorts = {engine: {h: rows if h == "BUY_actual" and engine == "DAY_V2" else [] for h in ("BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD")} for engine in econ.ENGINES}
     monkeypatch.setattr(econ, "collect", lambda *_: (cohorts, {}))
     report = econ.evaluate(paper, paper, START+200, START+50)
     forward = report["prospective_per_engine"]["DAY_V2"]["BUY_actual"]
     assert forward["eligible"] == forward["scored"] == 1
+    assert report["prospective_observed_entry_cohort_account"]["always"]["entries"] == 1
     assert report["per_engine"]["DAY_V2"]["BUY_actual"]["scored"] == 2
     assert report["promotion_supported"] is False
     assert report["authority_changed"] is False
@@ -141,3 +142,4 @@ def test_learning_scheduler_does_not_depend_on_event_loop():
     ))
     assert isinstance(thread.func, ast.Attribute) and thread.func.attr == "Thread"
     assert any(kw.arg == "daemon" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in thread.keywords)
+

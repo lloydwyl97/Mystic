@@ -420,15 +420,20 @@ def _entry_ref_price(market_db_path: str, symbol: str, decision_ts: float) -> fl
 
 
 def _clean_levels(levels, *, buy: bool) -> list[tuple[float, float]]:
+    # Never sort or coalesce malformed/duplicate levels into apparent depth.
     rows: list[tuple[float, float]] = []
-    for level in list(levels or [])[:5]:
+    if not isinstance(levels, (list, tuple)):
+        return []
+    for level in levels[:5]:
         try:
             price, qty = float(level[0]), float(level[1])
-        except (TypeError, ValueError, IndexError):
-            continue
-        if price > 0 and qty > 0 and math.isfinite(price) and math.isfinite(qty):
-            rows.append((price, qty))
-    rows.sort(key=lambda item: item[0] if buy else -item[0])
+        except (TypeError, ValueError, IndexError, KeyError, OverflowError):
+            return []
+        if not (price > 0 and qty > 0 and math.isfinite(price) and math.isfinite(qty)):
+            return []
+        if rows and (price <= rows[-1][0] if buy else price >= rows[-1][0]):
+            return []
+        rows.append((price, qty))
     return rows
 
 
@@ -489,6 +494,7 @@ def _hypothetical_outcome(
     decision_ts: float,
     horizon_sec: int,
     before: float,
+    timing: dict | None = None,
 ) -> tuple[float, float, str] | None:
     """Hypothetical long return.
 
@@ -519,6 +525,17 @@ def _hypothetical_outcome(
             if walked is not None and exit_px is not None and walked[0] + 1e-8 >= entry and exit_px <= float(depth["bid"]) + 1e-8:
                 net = _quote_net(walked[0], exit_px, quantity=walked[1], entry_fee=entry_fee)
                 if net is not None:
+                    if timing is not None:
+                        timing.update({
+                            "entry_reference_at": float(decision_ts),
+                            "entry_quote_at": quote.get("ts"),
+                            "entry_book_age_sec": quote.get("book_age_sec"),
+                            "exit_quote_at": float(depth["ts"]),
+                            "exit_book_age_sec": depth.get("book_age_sec"),
+                            "entry_avg_ask": walked[0], "quantity": walked[1],
+                            "exit_avg_bid": exit_px, "entry_fee": entry_fee,
+                            "fee_rate": float(TAKER_FEE),
+                        })
                     return float(net), float(depth["ts"]), SIZE_EXECUTABLE_BASIS
             touch = _quote_net(entry, float(depth["bid"]), quantity=quantity, entry_fee=entry_fee)
             if touch is not None:
@@ -570,6 +587,59 @@ def entry_quote_time(signal_ts: float, evaluated_at: float | None, *, fresh_sec:
     if evaluated > signal + float(fresh_sec):
         return evaluated
     return signal
+
+
+def _receipt_entry_time(signal: float, observed, priority=None) -> float:
+    """New resolutions use the latest original observation/forecast receipt.
+
+    The historical entry_quote_time helper remains unchanged for archived
+    version reconstruction; no preexisting label is rewritten here.
+    """
+    clocks = [signal]
+    for raw in (observed, priority):
+        try:
+            clock = float(raw)
+        except (TypeError, ValueError, OverflowError):
+            continue
+        if math.isfinite(clock) and clock > 0:
+            clocks.append(clock)
+    return max(clocks)
+
+
+def _priority_receipt(conn, opportunity, engine, signal):
+    try:
+        row = conn.execute(
+            "SELECT recorded_at,forecasts_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?",
+            (engine, signal),
+        ).fetchone()
+        if row is None:
+            return None
+        forecasts = json.loads(row[1])
+        clock = float(row[0])
+        meta = forecasts.get(opportunity) if isinstance(forecasts, dict) else None
+        return clock if isinstance(meta, dict) and math.isfinite(clock) and clock >= signal else None
+    except (sqlite3.Error, ValueError, TypeError, OverflowError):
+        return None
+
+
+def _new_receipt_provenance(net, basis, label, available, timing, observed, priority):
+    def valid(raw):
+        try:
+            c = float(raw)
+            return c if math.isfinite(c) and c > 0 else None
+        except (TypeError, ValueError, OverflowError):
+            return None
+    timing = {k: (v if isinstance(v, (int, float)) and math.isfinite(v) else None) for k, v in timing.items()}
+    return json.dumps([
+        {"version": EXECUTION_REVISION, "role": "current", "net_return": net,
+         "price_basis": basis, "label_at": label, "available_at": available,
+         "quote_clock": {"version": 1, "observed_at": valid(observed),
+                         "priority_recorded_at": valid(priority), **timing}},
+        # New rows already use the evaluation receipt. Historical late-clock
+        # correction must not replace this forecast-aware observation clock.
+        {"version": EXECUTION_REVISION, "role": "evaluation_clock",
+         "observed_at": valid(observed), "priority_recorded_at": valid(priority)},
+    ], allow_nan=False)
 
 
 def resolve_verified_paper_counterfactuals(
@@ -693,16 +763,19 @@ def resolve_verified_paper_counterfactuals(
                     evaluated = drow["observed_at"]
                 except (IndexError, KeyError):
                     evaluated = None
-                dec_ts = entry_quote_time(signal_ts, None if evaluated is None else float(evaluated))
-                if signal_ts <= 0 or (dec_ts + h_sec + 60.0) > moment:
+                priority = _priority_receipt(pconn, str(drow["opportunity"]), eng, signal_ts)
+                dec_ts = _receipt_entry_time(signal_ts, evaluated, priority)
+                if not math.isfinite(signal_ts) or signal_ts <= 0 or (dec_ts + h_sec + 60.0) > moment:
                     continue
                 sym = str(drow["symbol"] or "")
+                timing = {"entry_reference_at": dec_ts}
                 marked = _hypothetical_outcome(
                     market_db_path,
                     symbol=sym,
                     decision_ts=dec_ts,
                     horizon_sec=h_sec,
                     before=moment,
+                    timing=timing,
                 )
                 if marked is None:
                     continue
@@ -722,6 +795,8 @@ def resolve_verified_paper_counterfactuals(
                         float(label_ts),
                         float(moment),
                         EXECUTION_REVISION,
+                        _new_receipt_provenance(float(cf_net), basis_tag, float(label_ts), float(moment), timing, evaluated, priority),
+                        float(cf_net), basis_tag, float(label_ts),
                     )
                 )
             if to_insert:
@@ -731,8 +806,9 @@ def resolve_verified_paper_counterfactuals(
                         INSERT OR IGNORE INTO paper_counterfactual_outcomes (
                             opportunity, engine_id, symbol, setup, decision_result,
                             decision_at, horizon_sec, resolved_at, counterfactual_net_return,
-                            price_basis, label_at, available_at, execution_revision, outcome_source
-                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
+                            price_basis, label_at, available_at, execution_revision, learning_provenance_json,
+                            original_net_return, original_price_basis, original_resolved_at, outcome_source
+                        ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,'COUNTERFACTUAL_SIMULATED')
                         """,
                         to_insert,
                     )
@@ -760,34 +836,39 @@ def resolve_verified_paper_counterfactuals(
             (moment, max(1, int(max_batch) // 2), moment, max(1, int(max_batch) // 2)),
         ).fetchall()
         _release_read(pconn)
-        hold_updates: list[tuple[float, float, str, str]] = []
+        hold_updates: list[tuple[Any, ...]] = []
         for hrow in pending_holds:
             signal_ts = float(hrow["bar_open_ts"]) + 60.0
             try:
                 evaluated = hrow["evaluated_at"]
             except (IndexError, KeyError):
                 evaluated = None
-            entry_ts = entry_quote_time(signal_ts, None if evaluated is None else float(evaluated))
+            entry_ts = _receipt_entry_time(signal_ts, evaluated)
             if entry_ts + int(hrow["horizon_sec"]) + 60.0 > moment:
                 continue
+            timing = {"entry_reference_at": entry_ts}
             marked = _hypothetical_outcome(
                 market_db_path,
                 symbol=str(hrow["symbol"]),
                 decision_ts=entry_ts,
                 horizon_sec=int(hrow["horizon_sec"]),
                 before=moment,
+                timing=timing,
             )
             if marked is None:
                 continue
             cf_net, label_ts, basis_tag = marked
-            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), float(moment), EXECUTION_REVISION, str(hrow["hold_id"])))
+            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), float(moment), EXECUTION_REVISION,
+                                 _new_receipt_provenance(float(cf_net), basis_tag, float(label_ts), float(moment), timing, evaluated, None),
+                                 float(cf_net), basis_tag, float(label_ts), str(hrow["hold_id"])))
         if hold_updates:
             with pconn:
                 pconn.executemany(
                     """
                     UPDATE paper_hold_observations
-                    SET resolved_at=?, counterfactual_net_return=?, price_basis=?, label_at=?, available_at=?, execution_revision=?
-                    WHERE hold_id=?
+                    SET resolved_at=?, counterfactual_net_return=?, price_basis=?, label_at=?, available_at=?, execution_revision=?, learning_provenance_json=?,
+                        original_net_return=?, original_price_basis=?, original_resolved_at=?
+                    WHERE hold_id=? AND resolved_at IS NULL
                     """,
                     hold_updates,
                 )

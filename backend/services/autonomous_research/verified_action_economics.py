@@ -189,11 +189,11 @@ def _depth_value(raw: str, qty: float) -> float | None:
 
 def _closed_legs(conn: sqlite3.Connection, r: sqlite3.Row):
     legs = conn.execute(
-        "SELECT id,side,quantity,price,fee,filled,pnl,mode,is_synthetic,counts_toward_realized FROM paper_trades WHERE opportunity=? ORDER BY filled,id", (r["opportunity"],)
+        "SELECT id,side,engine_id,symbol,quantity,price,fee,filled,pnl,mode,is_synthetic,counts_toward_realized FROM paper_trades WHERE opportunity=? ORDER BY filled,id", (r["opportunity"],)
     ).fetchall()
     if len(legs) < 2 or legs[0]["side"] != "BUY" or any(x["side"] != "SELL" for x in legs[1:]):
         return None
-    if any(x["mode"] != "paper" or x["is_synthetic"] or not x["counts_toward_realized"] for x in legs):
+    if any(x["engine_id"] != r["engine_id"] or x["symbol"] != r["symbol"] or x["mode"] != "paper" or x["is_synthetic"] or not x["counts_toward_realized"] for x in legs):
         return None
     values = [[_num(x[k]) for k in ("quantity", "price", "fee", "filled")] for x in legs]
     if any(any(v is None for v in row) or row[0] <= 0 or row[1] <= 0 or row[2] < 0 for row in values):
@@ -277,8 +277,52 @@ def _continuation(conn, market, r, base, legs, counts):
     )
 
 
+def _receipt_qualified_unfilled(r, clocks, target) -> bool:
+    """Require original clock/depth receipts for a new simulated label.
+
+    Older labels remain descriptive; never manufacture a missing receipt.
+    """
+    try:
+        history = json.loads(r["learning_provenance_json"])
+        if not isinstance(history, list):
+            return False
+        current = next((v for v in reversed(history) if isinstance(v, dict) and v.get("role") == "current"), None)
+        if current is None or current.get("price_basis") != "size_executable_quote":
+            return False
+        signal, recorded, observed, label, available = clocks
+        if (_num(current.get("label_at")) != label or _num(current.get("available_at")) != available
+                or _num(current.get("net_return")) != target):
+            return False
+        q = current.get("quote_clock")
+        if not isinstance(q, dict) or q.get("version") != 1:
+            return False
+        if _num(q.get("observed_at")) != observed or _num(q.get("priority_recorded_at")) != recorded:
+            return False
+        ref, entry, age, exit_, exit_age, ask, qty, bid, fee, rate = (
+            _num(q.get(k)) for k in ("entry_reference_at", "entry_quote_at", "entry_book_age_sec",
+                                    "exit_quote_at", "exit_book_age_sec", "entry_avg_ask",
+                                    "quantity", "exit_avg_bid", "entry_fee", "fee_rate")
+        )
+        if None in (ref, entry, age, exit_, exit_age, ask, qty, bid, fee, rate):
+            return False
+        horizon = r["horizon_sec"]
+        if (ref != max(signal, recorded, observed) or not 0 <= ref - entry <= 30
+                or not 0 <= age + ref - entry <= 30 or age < 0
+                or not 0 <= exit_age <= 30 or exit_ != label
+                or not ref + horizon <= label <= ref + horizon + 90
+                or not min(ask, qty, bid) > 0 or not 0 <= rate < 1 or fee < 0):
+            return False
+        cost = ask * qty + fee
+        if not math.isfinite(cost) or cost <= 0:
+            return False
+        return (math.isclose(fee, ask * qty * rate, rel_tol=1e-7, abs_tol=1e-8)
+                and math.isclose((bid * qty * (1 - rate) - cost) / cost, target, rel_tol=1e-7, abs_tol=1e-9))
+    except (ValueError, TypeError, KeyError, IndexError, OverflowError):
+        return False
+
+
 def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float) -> tuple[dict, dict]:
-    rows = {engine: {h: [] for h in ("BUY_actual", "BUY_unfilled", "HOLD")} for engine in ENGINES}
+    rows = {engine: {h: [] for h in ("BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD")} for engine in ENGINES}
     rejects = {engine: Counter() for engine in ENGINES}
     actual = paper.execute(
         """SELECT f.*,c.decision_at,c.sealed_forecast_at,p.recorded_at,p.forecasts_json,
@@ -338,7 +382,11 @@ def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float)
         """SELECT o.*,p.recorded_at,p.forecasts_json,d.observed_at FROM paper_counterfactual_outcomes o
            JOIN paper_entry_priority p ON p.engine_id=o.engine_id AND p.decision_at=o.decision_at
            JOIN paper_decisions d ON d.opportunity=o.opportunity AND d.engine_id=o.engine_id
-           WHERE o.price_basis='size_executable_quote' AND o.execution_revision>=2 AND o.available_at<?""",
+             AND d.symbol=o.symbol AND d.decision_at=o.decision_at AND d.result=o.decision_result
+           WHERE d.result!='PAPER_FILLED'
+             AND NOT EXISTS (SELECT 1 FROM paper_trades t WHERE t.opportunity=o.opportunity
+                 AND t.side='BUY' AND t.mode='paper' AND t.is_synthetic=0)
+             AND o.price_basis='size_executable_quote' AND o.execution_revision>=2 AND o.available_at<?""",
         (as_of,),
     ).fetchall()
     for r in unfilled:
@@ -365,20 +413,24 @@ def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float)
             target, pred = _num(r["counterfactual_net_return"]), _num(meta["expected_net"])
             if target is None or pred is None:
                 continue
-            rows[eng]["BUY_unfilled"].append(
-                {
-                    "id": r["opportunity"],
-                    "symbol": sym,
-                    "engine": eng,
-                    "decision": max(clocks[1], clocks[2]),
-                    "label": clocks[3],
-                    "available": clocks[4],
-                    "target": target,
-                    "incumbent": pred,
-                    "base": feat[0],
-                    "features": feat,
-                }
-            )
+            row = {
+                "id": r["opportunity"],
+                "symbol": sym,
+                "engine": eng,
+                "decision": max(clocks[1], clocks[2]),
+                "label": clocks[3],
+                "available": clocks[4],
+                "target": target,
+                "incumbent": pred,
+                "base": feat[0],
+                "features": feat,
+            }
+            if _receipt_qualified_unfilled(r, clocks, target):
+                rows[eng]["BUY_unfilled_receipt_qualified"].append(row)
+            else:
+                # Retain legacy observations for diagnosis, not proof.
+                rows[eng]["BUY_unfilled"].append(row)
+                rejects[eng]["legacy_unfilled_without_exact_receipt"] += 1
         except (ValueError, TypeError, KeyError):
             rejects[eng]["unfilled_unverified_forecast_or_clock"] += 1
     return rows, {k: dict(v) for k, v in rejects.items()}
@@ -650,7 +702,7 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
         principal = float(paper.execute("SELECT principal FROM paper_account WHERE id=1").fetchone()[0])
         cohorts, rejects = collect(paper, market, as_of)
         followthrough = evaluate_exit_followthrough(paper, market, cohorts, as_of)
-    report, scored_actual, prospective = {}, [], {}
+    report, scored_actual, scored_fresh_actual, prospective = {}, [], [], {}
     for engine, heads in cohorts.items():
         report[engine] = {}
         prospective[engine] = {}
@@ -665,6 +717,8 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
                 fresh = [r for r in rows if r["decision"] >= prospective_since]
                 fresh_scored = [r for r in fixed if r["decision"] >= prospective_since]
                 prospective[engine][head] = summarize_scored(fresh, fresh_scored, full["max_prior_nonoverlap"])
+                if head == "BUY_actual":
+                    scored_fresh_actual.extend(fresh_scored)
     return {
         "as_of": _iso(as_of),
         "qualification": "development_only_matched_selected_observations_not_full_policy",
@@ -678,8 +732,12 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
         "rejects": rejects,
         "per_engine": report,
         "observed_entry_cohort_account": {k: sequential_observed_cohort(scored_actual, k, principal) for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")},
+        "prospective_observed_entry_cohort_account": {
+            k: sequential_observed_cohort(scored_fresh_actual, k, principal)
+            for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")
+        } if scored_fresh_actual else None,
         "continuation_qualification": "first fixed hold checkpoint, hypothetical full displayed bid liquidation vs actual subsequent sale; no passive or guaranteed fill",
-        "unfilled_qualification": "observed size-executable modeled paths, including capacity-ineligible candidates, not actual eligible orders",
+        "unfilled_qualification": "BUY_unfilled is legacy descriptive-only; BUY_unfilled_receipt_qualified requires original forecast/evaluation and full displayed-price receipts; neither represents actual eligible orders or guaranteed fills",
     }
 
 
