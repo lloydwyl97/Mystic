@@ -577,7 +577,8 @@ async def test_order_book_collector_publishes_the_newest_snapshot_after_a_backlo
     monkeypatch.setattr(obc.websockets, "connect", _fake_ws_connect(_frames))
     processed: list[tuple[str, int]] = []
 
-    async def _process(message):
+    async def _process(message, *, source_received_at):
+        assert 0 < source_received_at <= obc.time.time()
         payload = json.loads(message)
         processed.append((payload["stream"], payload["data"]["lastUpdateId"]))
         await asyncio.sleep(0.01)
@@ -610,7 +611,8 @@ async def test_order_book_collector_keeps_draining_the_socket_while_processing_i
     processed: list[int] = []
     pulled_when_processing: list[int] = []
 
-    async def _slow_process(message):
+    async def _slow_process(message, *, source_received_at):
+        assert 0 < source_received_at <= obc.time.time()
         pulled_when_processing.append(len(received_at))
         processed.append(json.loads(message)["data"]["lastUpdateId"])
         await asyncio.sleep(0.05)
@@ -661,10 +663,13 @@ def test_publish_ws_depth_reuses_one_redis_client(monkeypatch):
     monkeypatch.setattr(market_reader.redis, "from_url", _from_url)
     monkeypatch.setattr(market_reader, "_WS_DEPTH_REDIS", None)
     for uid in range(1, 41):
-        market_reader.publish_ws_depth("SOLUSDT", [[121.8, 1.0]], [[121.9, 1.0]], last_update_id=uid)
+        received = market_reader.time.time() - 0.1
+        market_reader.publish_ws_depth("SOLUSDT", [[121.8, 1.0]], [[121.9, 1.0]], last_update_id=uid, source_received_at=received)
 
     assert len(created) == 1
-    assert json.loads(mem.store["scalp:ws_depth:SOLUSDT"])["last_update_id"] == 40
+    latest = json.loads(mem.store["scalp:ws_depth:SOLUSDT"])
+    assert latest["last_update_id"] == 40
+    assert latest["source_received_at"] == received <= latest["fetched_at"]
 
 
 # ------------------------------------------- provable fill identity backfill

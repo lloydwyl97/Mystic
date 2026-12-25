@@ -123,14 +123,14 @@ def test_independent_websocket_fills_quote_gap_not_fabricated_fills(engine):
     )
     for i, offset in enumerate(range(15, int(econ.CHECKPOINT[engine]) + 1, 15), 1):
         at = stamp + offset
-        row, _ = cap.parse_sample(
-            json.dumps(
-                payload(at, i, bid=101.0 if offset == econ.CHECKPOINT[engine] else 99.5)
-            ),
+        bid = 101.0 if offset == econ.CHECKPOINT[engine] else 99.5
+        row, status = cap.parse_sample(
+            json.dumps(payload(at, i, bid=bid, ask=bid + 0.01)),
             "BTCUSDT",
             at,
             0,
         )
+        assert status == "valid"
         market.execute(
             "INSERT INTO verified_ws_quote_tape VALUES(?,?,?,?,?,?,?,?,?,?,?)",
             (
