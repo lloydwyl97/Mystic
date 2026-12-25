@@ -85,12 +85,12 @@ def test_day_verified_lead_lag_triggers_and_ranks_by_lag(tmp_path: Path) -> None
     conn = _init_ohlcv_db(db)
     base_ts = 1_760_000_000
     n = 70
-    # BTC jumps +0.90% in the final 15 minutes
-    btc = [100.0] * 55 + [100.0 + 0.90 * ((i + 1) / 15.0) for i in range(15)]
-    # ETH flat (+0.00% -> lag +90 bps), SOL rises +0.30% (lag +60 bps), XRP rises +0.80% (lag +10 bps < 30 bps)
-    eth = [2000.0] * n
-    sol = [100.0] * 55 + [100.0 + 0.30 * ((i + 1) / 15.0) for i in range(15)]
-    xrp = [2.0] * 55 + [2.0 * (1.0 + 0.0080 * ((i + 1) / 15.0)) for i in range(15)]
+    # Shared pre-impulse path so beta is identified, then BTC leads.
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 + 0.90 * ((i + 1) / 15.0) for i in range(15)]
+    eth = [2000.0 * (1.0 + wobble[i]) for i in range(55)] + [2000.0 * (1.0 + 0.0025 * ((i + 1) / 15.0)) for i in range(15)]
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 + 0.40 * ((i + 1) / 15.0) for i in range(15)]
+    xrp = [2.0 * (1.0 + wobble[i]) for i in range(55)] + [2.0 * (1.0 + 0.0080 * ((i + 1) / 15.0)) for i in range(15)]
 
     _insert_bars(conn, "BTC-USDT", base_ts, btc)
     _insert_bars(conn, "ETH-USDT", base_ts, eth)
@@ -104,6 +104,37 @@ def test_day_verified_lead_lag_triggers_and_ranks_by_lag(tmp_path: Path) -> None
     assert [s.symbol for s in sigs] == ["ETHUSDT", "SOLUSDT"]
     assert all(s.setup == DAY_VERIFIED_LEAD_LAG_SETUP for s in sigs)
     assert sigs[0].score > sigs[1].score
+
+
+def test_day_lead_lag_rejects_flat_weak_or_reversing_alts(tmp_path: Path) -> None:
+    db = tmp_path / "reject.db"
+    conn = _init_ohlcv_db(db)
+    base_ts = 1_760_000_000
+    n = 70
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 + 0.90 * ((i + 1) / 15.0) for i in range(15)]
+    eth_flat = [2000.0 * (1.0 + wobble[i]) for i in range(55)] + [2000.0] * 15
+    sol_weak = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 * (1.0 - 0.0040 * ((i + 1) / 15.0)) for i in range(15)]
+    xrp_follow = [2.0 * (1.0 + wobble[i]) for i in range(55)] + [2.0 * (1.0 + 0.0085 * ((i + 1) / 15.0)) for i in range(15)]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, eth_flat)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol_weak)
+    _insert_bars(conn, "XRP-USDT", base_ts, xrp_follow)
+    conn.close()
+    as_of = base_ts + n * 60 + 5
+    assert evaluate_day_verified_signals(str(db), now_ts=as_of) == []
+
+    db2 = tmp_path / "reverse.db"
+    conn2 = _init_ohlcv_db(db2)
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc_rev = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 + 0.90 * ((i + 1) / 10.0) for i in range(10)] + [100.86, 100.82, 100.78, 100.74, 100.70]
+    eth_resp = [2000.0 * (1.0 + wobble[i]) for i in range(55)] + [2000.0 * (1.0 + 0.0025 * ((i + 1) / 15.0)) for i in range(15)]
+    _insert_bars(conn2, "BTC-USDT", base_ts, btc_rev)
+    _insert_bars(conn2, "ETH-USDT", base_ts, eth_resp)
+    _insert_bars(conn2, "SOL-USDT", base_ts, [100.0 * (1.0 + wobble[i]) for i in range(n)])
+    _insert_bars(conn2, "XRP-USDT", base_ts, [2.0 * (1.0 + wobble[i]) for i in range(n)])
+    conn2.close()
+    assert evaluate_day_verified_signals(str(db2), now_ts=as_of) == []
 
 
 def test_verified_causality_and_halt_guards(tmp_path: Path) -> None:
@@ -139,14 +170,15 @@ def test_scalp_verified_capitulation_and_lead_lag(tmp_path: Path) -> None:
     conn = _init_ohlcv_db(db)
     base_ts = 1_760_000_000
     n = 70
-    # BTC flat then +0.70% in last 5m
-    btc = [100.0] * 65 + [100.0 + 0.70 * ((i + 1) / 5.0) for i in range(5)]
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    # BTC tracks the shared path, then +0.70% in last 5m
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.70 * ((i + 1) / 5.0) for i in range(5)]
     # ETH drops -3.5% over 60m -> CAPITULATION_FLUSH_REBOUND
     eth = [2000.0] * 10 + [2000.0 * (1.0 - 0.035 * ((i + 1) / 60.0)) for i in range(60)]
-    # SOL flat -> triggers BTC_LEAD_LAG_SCALP (+70 bps lag >= 25 bps)
-    sol = [100.0] * n
+    # SOL starts responding but still lags BTC (+70 bps vs +20 bps)
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.20 * ((i + 1) / 5.0) for i in range(5)]
     # XRP moves +0.60% with BTC -> lag 10 bps < 25 bps -> no trigger
-    xrp = [2.0] * 65 + [2.0 * (1.0 + 0.0060 * ((i + 1) / 5.0)) for i in range(5)]
+    xrp = [2.0 * (1.0 + wobble[i]) for i in range(65)] + [2.0 * (1.0 + 0.0060 * ((i + 1) / 5.0)) for i in range(5)]
 
     _insert_bars(conn, "BTC-USDT", base_ts, btc)
     _insert_bars(conn, "ETH-USDT", base_ts, eth)

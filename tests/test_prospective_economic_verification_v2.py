@@ -467,8 +467,9 @@ def test_prospective_consecutive_bars_do_not_double_claim_live_trade_and_read_ex
         for k in range(-100, 70):
             ep = t_0801 + k * 60
             ts_iso = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+            wobble = 0.0004 * ((k % 5) - 2)
             if k < -16:
-                btc_px, eth_px, sol_px, xrp_px = 60000.0, 1650.0, 73.0, 0.9400
+                btc_px, eth_px, sol_px, xrp_px = 60000.0 * (1.0 + wobble), 1650.0 * (1.0 + wobble), 73.0 * (1.0 + wobble), 0.9400 * (1.0 + wobble)
             elif k <= 0:
                 frac = (k + 16) / 16.0
                 btc_px = 60000.0 * (1.0 + 0.0085 * frac)
@@ -589,9 +590,10 @@ async def test_repeated_isolated_day_v2_and_scalp_v2_full_cycles_and_dust_lifecy
         for idx in range(75):
             t = base_ts + idx * 60
             iso = datetime.fromtimestamp(t, tz=timezone.utc).isoformat()
-            btc_px = 60000.0 if idx < 60 else 60000.0 * (1.0 + 0.0085 * ((idx - 59) / 15.0))
-            eth_px = 2000.0
-            xrp_px = 0.9500
+            wobble = 0.0004 * ((idx % 5) - 2)
+            btc_px = 60000.0 * (1.0 + wobble) if idx < 60 else 60000.0 * (1.0 + 0.0085 * ((idx - 59) / 15.0))
+            eth_px = 2000.0 * (1.0 + wobble) if idx < 60 else 2000.0 * (1.0 + 0.0020 * ((idx - 59) / 15.0))
+            xrp_px = 0.9500 * (1.0 + wobble) if idx < 60 else 0.9500 * (1.0 + 0.0015 * ((idx - 59) / 15.0))
             # SOL crashes -3.6% over 60m then bounces +30 bps on the final bar with 2x volume!
             if idx < 15:
                 sol_px, sol_vol = 100.0, 10.0

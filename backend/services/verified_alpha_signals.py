@@ -4,12 +4,9 @@ Both engines share strict closed-1m-bar causality, exchange-halt protection,
 and active-volume verification so stale Binance.US altcoin prints cannot create
 phantom signals.
 
-Validated across 113 days of aligned 1m OHLCV bars (Aug-Nov 2026, covering
-+20.3% bull, +8.1% bull, -3.9% chop, and -24.5% bear regimes) with a full
-1-minute execution delay and conservative round-trip costs:
-  - DAY_V2  BTC_LEAD_LAG_CATCHUP:       4/4 folds & 4/4 months green, 60m hold, 2.5% cat stop
-  - SCALP_V2 CAPITULATION_FLUSH_REBOUND
-           + BTC_LEAD_LAG_SCALP:        4/4 folds & 4/4 months green, 30m hold, 3.0% cat stop
+Lead-lag entries require a BTC impulse, a beta-adjusted remaining lag, an
+altcoin that has started to respond, and remaining catch-up above the honest
+round-trip cost. Same-window underperformance alone is not treated as a lag.
 """
 
 from __future__ import annotations
@@ -22,6 +19,7 @@ import sqlite3
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from itertools import pairwise
 from typing import Any
 
 logger = logging.getLogger(__name__)
@@ -57,10 +55,16 @@ SCALP_VERIFIED_BASELINE_COST_PCT = 0.00066
 # Verified entry thresholds
 DAY_BTC_15M_MIN_RET = 0.0060
 DAY_ALT_15M_MIN_LAG = 0.0030
+DAY_LEAD_LAG_RESPONSE_MIN = 5
 
 SCALP_CRASH_60M_MAX_RET = -0.0300
 SCALP_BTC_5M_MIN_RET = 0.0050
 SCALP_ALT_5M_MIN_LAG = 0.0025
+SCALP_LEAD_LAG_RESPONSE_MIN = 2
+LEAD_LAG_BETA_WINDOW = 60
+LEAD_LAG_BETA_MIN_PAIRS = 20
+LEAD_LAG_BETA_CAP = 3.0
+LEAD_LAG_BETA_MIN_BTC_STDEV = 0.00005
 
 # Market hygiene & cooldown parameters
 ALT_UNIVERSE: tuple[str, ...] = ("ETHUSDT", "SOLUSDT", "XRPUSDT")
@@ -205,6 +209,98 @@ def _btc_market_healthy(btc_bars: list[tuple[float, float, float, float, float, 
         return False
     active_30m = sum(1 for b in btc_bars[-30:] if b[5] > 0.0)
     return active_30m >= MIN_BTC_ACTIVE_BARS_30M
+
+
+def _rolling_btc_beta(
+    btc_bars: list[tuple[float, float, float, float, float, float]],
+    alt_bars: list[tuple[float, float, float, float, float, float]],
+    *,
+    window: int = LEAD_LAG_BETA_WINDOW,
+    exclude_recent_min: int = 0,
+) -> float | None:
+    """Causal beta of alt 1m returns on BTC 1m returns.
+
+    The current impulse window is excluded so the lag episode itself cannot
+    collapse the sensitivity estimate.
+    """
+    btc_map = {round(bar[0]): float(bar[4]) for bar in btc_bars}
+    alt_map = {round(bar[0]): float(bar[4]) for bar in alt_bars}
+    stamps = sorted(set(btc_map) & set(alt_map))
+    if exclude_recent_min > 0 and stamps:
+        cutoff = stamps[-1] - int(exclude_recent_min) * 60
+        stamps = [stamp for stamp in stamps if stamp <= cutoff]
+    if len(stamps) < LEAD_LAG_BETA_MIN_PAIRS + 1:
+        return None
+    stamps = stamps[-(int(window) + 1) :]
+    btc_rets: list[float] = []
+    alt_rets: list[float] = []
+    for prev, cur in pairwise(stamps):
+        if cur - prev > 120:
+            continue
+        btc_prev, btc_cur = btc_map[prev], btc_map[cur]
+        alt_prev, alt_cur = alt_map[prev], alt_map[cur]
+        if btc_prev <= 0.0 or alt_prev <= 0.0:
+            continue
+        btc_rets.append(btc_cur / btc_prev - 1.0)
+        alt_rets.append(alt_cur / alt_prev - 1.0)
+    if len(btc_rets) < LEAD_LAG_BETA_MIN_PAIRS:
+        return None
+    btc_mean = sum(btc_rets) / len(btc_rets)
+    alt_mean = sum(alt_rets) / len(alt_rets)
+    variance = sum((ret - btc_mean) ** 2 for ret in btc_rets)
+    if variance <= 1e-16:
+        return None
+    stdev = math.sqrt(variance / len(btc_rets))
+    if stdev < LEAD_LAG_BETA_MIN_BTC_STDEV:
+        return None
+    covariance = sum((btc - btc_mean) * (alt - alt_mean) for btc, alt in zip(btc_rets, alt_rets, strict=True))
+    return covariance / variance
+
+
+def _lead_lag_catchup(
+    btc_bars: list[tuple[float, float, float, float, float, float]],
+    alt_bars: list[tuple[float, float, float, float, float, float]],
+    *,
+    symbol: str,
+    lookback_min: int,
+    response_min: int,
+    min_btc_ret: float,
+    min_lag: float,
+) -> dict[str, float] | None:
+    """Return a delayed-response catch-up snapshot, or None when the lag is not executable."""
+    from backend.config.execution_cost_model import honest_all_in_rt_pct
+
+    btc_ret = _aligned_return(btc_bars, lookback_min)
+    alt_ret = _aligned_return(alt_bars, lookback_min)
+    if btc_ret is None or alt_ret is None or btc_ret < min_btc_ret:
+        return None
+    # Independent weakness: the alt fell while BTC rose.
+    if alt_ret < 0.0:
+        return None
+    btc_recent = _aligned_return(btc_bars, response_min)
+    alt_recent = _aligned_return(alt_bars, response_min)
+    # BTC must still be leading, and the alt must already have started to respond.
+    if btc_recent is None or alt_recent is None or btc_recent < 0.0 or alt_recent <= 0.0:
+        return None
+    beta = _rolling_btc_beta(btc_bars, alt_bars, exclude_recent_min=lookback_min)
+    if beta is None:
+        beta = 1.0
+    if beta <= 0.0:
+        return None
+    beta = min(float(beta), LEAD_LAG_BETA_CAP)
+    lag = beta * btc_ret - alt_ret
+    cost = float(honest_all_in_rt_pct(symbol))
+    if lag < min_lag or lag <= cost:
+        return None
+    return {
+        "btc_ret": float(btc_ret),
+        "alt_ret": float(alt_ret),
+        "btc_recent": float(btc_recent),
+        "alt_recent": float(alt_recent),
+        "beta": float(beta),
+        "lag": float(lag),
+        "cost": float(cost),
+    }
 
 
 def _aligned_return(bars: list[tuple[float, float, float, float, float, float]], lookback_min: int) -> float | None:
@@ -362,7 +458,7 @@ def next_verified_bar(last_done: int, latest: int, *, max_gap: int = 180) -> int
 def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Evaluate verified DAY_V2 BTC lead-lag catch-up signals on closed 1m bars."""
     moment = float(now_ts if now_ts is not None else time.time())
-    btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=75, as_of=moment)
+    btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=80, as_of=moment)
     if not _btc_market_healthy(btc_bars, moment):
         return []
     btc_ret15 = _aligned_return(btc_bars, 15)
@@ -372,7 +468,7 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
     btc_open_ts = round(btc_bars[-1][0])
     signals: list[VerifiedAlphaSignal] = []
     for sym in ALT_UNIVERSE:
-        alt_bars = _load_closed_1m_bars(db_path, sym, limit=75, as_of=moment)
+        alt_bars = _load_closed_1m_bars(db_path, sym, limit=80, as_of=moment)
         if len(alt_bars) < 20:
             continue
         latest = alt_bars[-1]
@@ -383,11 +479,16 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
         # Active print required on signal bar to prevent stale-quote mirage
         if latest[5] <= 0.0:
             continue
-        alt_ret15 = _aligned_return(alt_bars, 15)
-        if alt_ret15 is None:
-            continue
-        lag15 = btc_ret15 - alt_ret15
-        if lag15 < DAY_ALT_15M_MIN_LAG:
+        snap = _lead_lag_catchup(
+            btc_bars,
+            alt_bars,
+            symbol=sym,
+            lookback_min=15,
+            response_min=DAY_LEAD_LAG_RESPONSE_MIN,
+            min_btc_ret=DAY_BTC_15M_MIN_RET,
+            min_lag=DAY_ALT_15M_MIN_LAG,
+        )
+        if snap is None:
             continue
         bar_open = round(latest[0])
         frozen_feats = _compute_frozen_spec_features(btc_bars, alt_bars, bar_open)
@@ -396,12 +497,16 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
                 engine_id="DAY_V2",
                 symbol=sym,
                 setup=DAY_VERIFIED_LEAD_LAG_SETUP,
-                score=float(lag15),
+                score=float(snap["lag"]),
                 bar_open_ts=bar_open,
                 bar_close_ts=bar_open + 60,
                 close_price=float(latest[4]),
                 atr_15m=_estimate_atr_15m(alt_bars),
-                detail=f"btc15m={btc_ret15 * 1e4:+.1f}bp alt15m={alt_ret15 * 1e4:+.1f}bp lag={lag15 * 1e4:+.1f}bp",
+                detail=(
+                    f"btc15m={snap['btc_ret'] * 1e4:+.1f}bp alt15m={snap['alt_ret'] * 1e4:+.1f}bp "
+                    f"lag={snap['lag'] * 1e4:+.1f}bp beta={snap['beta']:.2f} "
+                    f"resp5m={snap['alt_recent'] * 1e4:+.1f}bp cost={snap['cost'] * 1e4:.1f}bp"
+                ),
                 opportunity_id=_make_opportunity_id("DAY_V2", sym, DAY_VERIFIED_LEAD_LAG_SETUP, bar_open),
                 frozen_features=frozen_feats,
             )
@@ -413,15 +518,14 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
 def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Evaluate verified SCALP_V2 capitulation-flush and BTC 5m lead-lag signals."""
     moment = float(now_ts if now_ts is not None else time.time())
-    btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=75, as_of=moment)
+    btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=80, as_of=moment)
     if not _btc_market_healthy(btc_bars, moment):
         return []
-    btc_ret5 = _aligned_return(btc_bars, 5)
     btc_open_ts = round(btc_bars[-1][0])
 
     signals: list[VerifiedAlphaSignal] = []
     for sym in ALT_UNIVERSE:
-        alt_bars = _load_closed_1m_bars(db_path, sym, limit=75, as_of=moment)
+        alt_bars = _load_closed_1m_bars(db_path, sym, limit=80, as_of=moment)
         if len(alt_bars) < 20:
             continue
         latest = alt_bars[-1]
@@ -457,26 +561,35 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
             )
 
         # Signal 2: BTC 5m impulse lead-lag catch-up
-        if btc_ret5 is not None and btc_ret5 >= SCALP_BTC_5M_MIN_RET:
-            alt_ret5 = _aligned_return(alt_bars, 5)
-            if alt_ret5 is not None:
-                lag5 = btc_ret5 - alt_ret5
-                if lag5 >= SCALP_ALT_5M_MIN_LAG:
-                    cand_list.append(
-                        VerifiedAlphaSignal(
-                            engine_id="SCALP_V2",
-                            symbol=sym,
-                            setup=SCALP_VERIFIED_LEAD_LAG_SETUP,
-                            score=float(lag5),
-                            bar_open_ts=bar_open,
-                            bar_close_ts=bar_open + 60,
-                            close_price=float(latest[4]),
-                            atr_15m=atr_val,
-                            detail=f"btc5m={btc_ret5 * 1e4:+.1f}bp alt5m={alt_ret5 * 1e4:+.1f}bp lag={lag5 * 1e4:+.1f}bp",
-                            opportunity_id=_make_opportunity_id("SCALP_V2", sym, SCALP_VERIFIED_LEAD_LAG_SETUP, bar_open),
-                            frozen_features=frozen_feats,
-                        )
-                    )
+        snap = _lead_lag_catchup(
+            btc_bars,
+            alt_bars,
+            symbol=sym,
+            lookback_min=5,
+            response_min=SCALP_LEAD_LAG_RESPONSE_MIN,
+            min_btc_ret=SCALP_BTC_5M_MIN_RET,
+            min_lag=SCALP_ALT_5M_MIN_LAG,
+        )
+        if snap is not None:
+            cand_list.append(
+                VerifiedAlphaSignal(
+                    engine_id="SCALP_V2",
+                    symbol=sym,
+                    setup=SCALP_VERIFIED_LEAD_LAG_SETUP,
+                    score=float(snap["lag"]),
+                    bar_open_ts=bar_open,
+                    bar_close_ts=bar_open + 60,
+                    close_price=float(latest[4]),
+                    atr_15m=atr_val,
+                    detail=(
+                        f"btc5m={snap['btc_ret'] * 1e4:+.1f}bp alt5m={snap['alt_ret'] * 1e4:+.1f}bp "
+                        f"lag={snap['lag'] * 1e4:+.1f}bp beta={snap['beta']:.2f} "
+                        f"resp2m={snap['alt_recent'] * 1e4:+.1f}bp cost={snap['cost'] * 1e4:.1f}bp"
+                    ),
+                    opportunity_id=_make_opportunity_id("SCALP_V2", sym, SCALP_VERIFIED_LEAD_LAG_SETUP, bar_open),
+                    frozen_features=frozen_feats,
+                )
+            )
 
         if cand_list:
             cand_list.sort(key=lambda s: s.score, reverse=True)
@@ -622,6 +735,7 @@ __all__ = [
     "DAY_BTC_15M_MIN_RET",
     "DAY_LEAD_LAG_CATASTROPHIC_PCT",
     "DAY_LEAD_LAG_MAX_HOLD_MIN",
+    "DAY_LEAD_LAG_RESPONSE_MIN",
     "DAY_VERIFIED_LEAD_LAG_SETUP",
     "DAY_VERIFIED_SETUPS",
     "SCALP_ALT_5M_MIN_LAG",

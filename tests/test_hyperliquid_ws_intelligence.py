@@ -448,12 +448,15 @@ def test_prospective_subsecond_ts_fix_ws_flow_before_decision_and_defect_regress
         for k in range(-95, 0):
             ep = decision_ts + k * 60
             ts_micro = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
-            btc_px = 60000.0 if k < -15 else 60000.0 * (1.0 + 0.0075 * ((k + 16) / 16.0))
-            xrp_px = 0.9450 if k < -15 else 0.9450 * (1.0 + 0.0020 * ((k + 16) / 16.0))
+            wobble = 0.0004 * ((k % 5) - 2)
+            btc_px = 60000.0 * (1.0 + wobble) if k < -15 else 60000.0 * (1.0 + 0.0075 * ((k + 16) / 16.0))
+            xrp_px = 0.9450 * (1.0 + wobble) if k < -15 else 0.9450 * (1.0 + 0.0020 * ((k + 16) / 16.0))
+            eth_px = 1650.0 * (1.0 + wobble)
+            sol_px = 73.0 * (1.0 + wobble)
             conn.execute("INSERT INTO feature_ohlcv VALUES ('BTC-USDT','1m',?,?,?,?,15.0,?)", (btc_px - 5, btc_px + 5, btc_px - 10, btc_px, ts_micro))
             conn.execute("INSERT INTO feature_ohlcv VALUES ('XRP-USDT','1m',?,?,?,?,2000.0,?)", (xrp_px, xrp_px + 0.001, xrp_px - 0.001, xrp_px, ts_micro))
-            conn.execute("INSERT INTO feature_ohlcv VALUES ('ETH-USDT','1m',1650,1651,1649,1650,10,?)", (ts_micro,))
-            conn.execute("INSERT INTO feature_ohlcv VALUES ('SOL-USDT','1m',73,73.1,72.9,73,10,?)", (ts_micro,))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('ETH-USDT','1m',?,?,?,?,10,?)", (eth_px, eth_px + 1, eth_px - 1, eth_px, ts_micro))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('SOL-USDT','1m',?,?,?,?,10,?)", (sol_px, sol_px + 0.1, sol_px - 0.1, sol_px, ts_micro))
         conn.commit()
 
     res = run_collection_cycle(
@@ -554,14 +557,17 @@ def test_historical_as_of_signal_eval_not_starved_by_subsequent_bars(tmp_path: P
             ep = decision_ts + k * 60
             ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
             if k < 0:
-                btc_px = 60000.0 if k < -15 else 60000.0 * (1.0 + 0.0075 * ((k + 16) / 16.0))
-                xrp_px = 0.9450 if k < -15 else 0.9450 * (1.0 + 0.0020 * ((k + 16) / 16.0))
+                wobble = 0.0004 * ((k % 5) - 2)
+                btc_px = 60000.0 * (1.0 + wobble) if k < -15 else 60000.0 * (1.0 + 0.0075 * ((k + 16) / 16.0))
+                xrp_px = 0.9450 * (1.0 + wobble) if k < -15 else 0.9450 * (1.0 + 0.0020 * ((k + 16) / 16.0))
             else:
                 btc_px, xrp_px = 60480.0, 0.9470
+            eth_px = 1650.0 * (1.0 + 0.0004 * ((k % 5) - 2))
+            sol_px = 73.0 * (1.0 + 0.0004 * ((k % 5) - 2))
             conn.execute("INSERT INTO feature_ohlcv VALUES ('BTC-USDT','1m',?,?,?,?,15.0,?)", (btc_px - 5, btc_px + 5, btc_px - 10, btc_px, ts_str))
             conn.execute("INSERT INTO feature_ohlcv VALUES ('XRP-USDT','1m',?,?,?,?,2000.0,?)", (xrp_px, xrp_px + 0.001, xrp_px - 0.001, xrp_px, ts_str))
-            conn.execute("INSERT INTO feature_ohlcv VALUES ('ETH-USDT','1m',1650,1651,1649,1650,10,?)", (ts_str,))
-            conn.execute("INSERT INTO feature_ohlcv VALUES ('SOL-USDT','1m',73,73.1,72.9,73,10,?)", (ts_str,))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('ETH-USDT','1m',?,?,?,?,10,?)", (eth_px, eth_px + 1, eth_px - 1, eth_px, ts_str))
+            conn.execute("INSERT INTO feature_ohlcv VALUES ('SOL-USDT','1m',?,?,?,?,10,?)", (sol_px, sol_px + 0.1, sol_px - 0.1, sol_px, ts_str))
         conn.commit()
 
     sigs = evaluate_day_verified_signals(str(trading_db), now_ts=float(decision_ts))

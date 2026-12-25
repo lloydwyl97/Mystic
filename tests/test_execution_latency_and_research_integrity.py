@@ -740,11 +740,13 @@ async def test_three_isolated_engine_cycles_day_and_scalp_signal_buy_hold_sell_a
                 for m in range(75):
                     ep = c_t0 + m * 60
                     ts_iso = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
-                    spike = m == 74
-                    b_px = 60_000.0 * (1.0090 if spike else 1.0)
-                    e_px = 1_700.0 * (1.0010 if spike else 1.0)  # DAY_V2 lead-lag (+80 bps lag)
-                    s_px = 75.0 * (0.9640 if spike else 1.0)  # SCALP_V2 60m capitulation (-3.6%)
-                    x_px = 0.96 * (1.0090 if spike else 1.0)
+                    wobble = 0.0004 * ((m % 5) - 2)
+                    impulse = m >= 60
+                    frac = ((m - 59) / 15.0) if impulse else 0.0
+                    b_px = 60_000.0 * (1.0 + (0.0090 * frac if impulse else wobble))
+                    e_px = 1_700.0 * (1.0 + (0.0010 * frac if impulse else wobble))  # DAY_V2 lead-lag
+                    s_px = 75.0 * ((0.9640) if m >= 15 else 1.0 + wobble)  # SCALP_V2 60m capitulation
+                    x_px = 0.96 * (1.0 + (0.0090 * frac if impulse else wobble))
                     for sym, px in (("BTC-USDT", b_px), ("ETH-USDT", e_px), ("SOL-USDT", s_px), ("XRP-USDT", x_px)):
                         conn.execute(
                             "INSERT INTO feature_ohlcv VALUES (?, '1m', ?, ?, ?, ?, 35.0, ?)",

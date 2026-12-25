@@ -862,11 +862,13 @@ def test_repeated_isolated_day_and_scalp_signal_buy_hold_sell_learn_cycles(tmp_p
             for m in range(70):
                 ep = cycle_start + m * 60
                 ts_str = datetime.fromtimestamp(ep, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
-                spike = m == 69
-                b_px = 60000.0 * (1.0085 if spike else 1.0)
-                e_px = 1680.0 * (1.0010 if spike else 1.0)  # DAY + SCALP lag candidate
-                s_px = 73.0 * (0.9620 if spike else 1.0)  # SCALP capitulation candidate (-3.8% 60m flush)
-                x_px = 0.95 * (1.0085 if spike else 1.0)
+                wobble = 0.0004 * ((m % 5) - 2)
+                impulse = m >= 55
+                frac = ((m - 54) / 15.0) if impulse else 0.0
+                b_px = 60000.0 * (1.0 + (0.0085 * frac if impulse else wobble))
+                e_px = 1680.0 * (1.0 + (0.0010 * frac if impulse else wobble))  # DAY + SCALP lag candidate
+                s_px = 73.0 * (0.9620 if m >= 10 else 1.0 + wobble)  # SCALP capitulation candidate
+                x_px = 0.95 * (1.0 + (0.0085 * frac if impulse else wobble))
                 for sym, px in (("BTC-USDT", b_px), ("ETH-USDT", e_px), ("SOL-USDT", s_px), ("XRP-USDT", x_px)):
                     conn.execute("INSERT INTO feature_ohlcv VALUES (?, '1m', ?, ?, ?, ?, 30.0, ?)", (sym, px, px * 1.002, px * 0.998, px, ts_str))
             conn.commit()
