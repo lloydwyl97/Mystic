@@ -488,7 +488,7 @@ def test_adopted_backup_follows_retention_unless_pinned(mcfg):
     m.verify_unverified_backups(mcfg, dry_run=False, opened=set())
     for d in range(0, 20):
         p = _sqlite_backup(mcfg, NOW - timedelta(days=d))
-        m.manifest_path_for(p).write_text(json.dumps({"integrity": "ok", "sha256": m.sha256_file(p), "reason": "scheduled"}))
+        m.manifest_path_for(p).write_text(json.dumps({"integrity": "ok", "sha256": m.sha256_file(p), "bytes": p.stat().st_size, "reason": "scheduled"}))
     res = m.apply_backup_retention(mcfg, mode="aggressive", dry_run=True, opened=set(), now=NOW, compress=lambda _info: {"status": "ok"})
     deleted = {Path(a["path"]).name for a in res.get("actions", []) if a.get("action") == "delete_backup"}
     assert adopted.name in deleted
@@ -511,9 +511,12 @@ def test_run_maintenance_verifies_backups_every_run(mcfg):
 
 def test_backup_schedule_due_24h_after_newest_verified(mcfg):
     p = _sqlite_backup(mcfg, datetime(2026, 10, 2, 23, 3, 48, tzinfo=timezone.utc))
-    m.manifest_path_for(p).write_text(json.dumps({"integrity": "ok", "sha256": "f" * 64}))
+    m.manifest_path_for(p).write_text(json.dumps({"integrity": "ok", "sha256": m.sha256_file(p), "bytes": p.stat().st_size}))
     assert not m.backup_due(mcfg, now=datetime(2026, 10, 3, 22, 17, tzinfo=timezone.utc))
     assert m.backup_due(mcfg, now=datetime(2026, 10, 3, 23, 17, tzinfo=timezone.utc))
+    # An inconsistent receipt must not delay the next verified backup.
+    m.manifest_path_for(p).write_text(json.dumps({"integrity": "ok", "sha256": m.sha256_file(p), "bytes": p.stat().st_size + 1}))
+    assert m.backup_due(mcfg, now=datetime(2026, 10, 3, 22, 17, tzinfo=timezone.utc))
 
 
 def test_cron_runs_maintenance_hourly():
