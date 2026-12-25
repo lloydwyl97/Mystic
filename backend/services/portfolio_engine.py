@@ -5804,7 +5804,9 @@ class PortfolioEngine:
             self._unrealized_pnl,
             self._total_equity,
         )
-        await self._refresh_paper_redis_marks(resolved_prices)
+        # A read-only API/bootstrap call must not republish Redis positions.
+        if allow_network_mtm:
+            await self._refresh_paper_redis_marks(resolved_prices)
 
     async def _reconcile_derived_state_from_canonical(self) -> None:
         """
@@ -19011,7 +19013,7 @@ class PortfolioEngine:
         """Calculate total open risk across all positions in USD.
         DUST_INVARIANT: Exclude DUST_PENDING - dust must not block buys via risk cap."""
         total_risk = 0.0
-        for position in self.open_positions.values():
+        for position in self.open_positions.copy().values():
             if getattr(position, "status", "ACTIVE") == "DUST_PENDING":
                 continue
             total_risk += position.risk_usd
@@ -25204,7 +25206,7 @@ class PortfolioEngine:
             "memory_kill_mode": memory_mode,
         }
 
-    def get_trading_capability_status(self) -> dict[str, Any]:
+    def get_trading_capability_status(self, *, read_only: bool = False) -> dict[str, Any]:
         """Honest capability flags. Process-alive is not the same as entries enabled."""
         ks = self.get_kill_switch_status()
         ctrl = self._effective_entry_control()
@@ -25214,7 +25216,7 @@ class PortfolioEngine:
         with contextlib.suppress(Exception):
             from backend.services.circuit_breaker_service import trading_circuit_breaker
 
-            if fs.get("usable") and nle is not None:
+            if not read_only and fs.get("usable") and nle is not None:
                 trading_circuit_breaker.check_account_failsafe(float(nle), principal)
         failsafe = bool(fs.get("tripped"))
         failsafe_reason = ""
@@ -25476,7 +25478,7 @@ class PortfolioEngine:
                 return float(px)
         return 0.0
 
-    def get_portfolio_status(self) -> dict[str, Any]:
+    def get_portfolio_status(self, *, read_only: bool = False) -> dict[str, Any]:
         """
         Get full portfolio status for observability.
 
@@ -25493,9 +25495,10 @@ class PortfolioEngine:
         ``performance_equity_consistency_ok`` tracks principal-based vs account view
         as an auxiliary diagnostic only.
         """
+        positions = self.open_positions.copy()
         positions_list = []
         dust_list = []
-        for symbol, pos in self.open_positions.items():
+        for symbol, pos in positions.items():
             if getattr(pos, "status", "ACTIVE") == "DUST_PENDING":
                 dust_list.append(self.build_open_position_api_row(symbol, pos))
                 continue
@@ -25511,7 +25514,7 @@ class PortfolioEngine:
                 pass
         if live_dust_value <= 0:
             live_dust_value = sum(
-                float(getattr(p, "quantity", 0) or 0) * float(getattr(p, "entry_price", 0) or 0) for p in self.open_positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"
+                float(getattr(p, "quantity", 0) or 0) * float(getattr(p, "entry_price", 0) or 0) for p in positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"
             )
 
         # Account equity: cash + MTM positions (matches engine._total_equity / persisted ledger row)
@@ -25526,7 +25529,7 @@ class PortfolioEngine:
 
         from backend.config.live_test_mode import get_live_test_api_fields
 
-        capability = self.get_trading_capability_status()
+        capability = self.get_trading_capability_status(read_only=read_only)
         forward_accounting: dict[str, Any] = {}
         try:
             from backend.services.allweather_paper_accounting import compute_pnl_breakdown
@@ -25568,7 +25571,7 @@ class PortfolioEngine:
 
         active_marks = []
         dust_marks = []
-        for symbol, pos in self.open_positions.items():
+        for symbol, pos in positions.items():
             mark = float(self._position_mark_prices.get(symbol) or getattr(pos, "entry_price", 0) or 0)
             exact = str(getattr(pos, "quantity_exact", "") or "")
             qty = exact if exact else float(getattr(pos, "quantity", 0) or 0)
@@ -25591,10 +25594,11 @@ class PortfolioEngine:
             forward_baseline_dust_net=baseline_dust.get("net_liquidatable"),
             baseline_dust_known=bool(baseline_dust.get("known")),
         )
-        try:
-            persist_current_dust_snapshot(str(self.db_path), exchange_equity.get("dust_by_coin") or [])
-        except Exception:
-            pass
+        if not read_only:
+            try:
+                persist_current_dust_snapshot(str(self.db_path), exchange_equity.get("dust_by_coin") or [])
+            except Exception:
+                pass
 
         return {
             # DAY mode (normal repaired strategy — no inventory recovery freeze)
@@ -25699,7 +25703,7 @@ class PortfolioEngine:
                 else "UNKNOWN: baseline dust cannot be reconstructed; cash-only change is not total-account P&L"
             ),
             "dust_positions": dust_list,
-            "live_dust_quantity": sum(float(getattr(p, "quantity", 0) or 0) for p in self.open_positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"),
+            "live_dust_quantity": sum(float(getattr(p, "quantity", 0) or 0) for p in positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"),
             "live_dust_value": live_dust_value,
             "forward_paper_accounting": forward_accounting,
             "realized_pnl_forward": forward_accounting.get("realized_pnl_forward_usd", 0.0),
@@ -25815,8 +25819,8 @@ class PortfolioEngine:
             "equity_diff": abs(total_equity - equity_check_canonical),
             "equity_alt_ok": equity_alt_ok,
             # METADATA
-            "open_positions_count": sum(1 for p in self.open_positions.values() if getattr(p, "status", "ACTIVE") != "DUST_PENDING"),
-            "dust_pending_count": sum(1 for p in self.open_positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"),
+            "open_positions_count": sum(1 for p in positions.values() if getattr(p, "status", "ACTIVE") != "DUST_PENDING"),
+            "dust_pending_count": sum(1 for p in positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"),
             "timestamp": datetime.now(timezone.utc).isoformat(),
             "available_to_buy": buy_cash.get("available_to_buy", self.cash_balance),
             "pending_buy_quote": buy_cash.get("pending_buy_quote", 0.0),
@@ -26712,70 +26716,39 @@ class PortfolioEngine:
         logger.info(f"POSITION_RECOVERED: {normalized_symbol} qty={quantity:.6f} entry=${entry_price:.4f}")
 
     async def _refresh_paper_redis_marks(self, prices: dict[str, float] | None = None) -> None:
-        """Paper mode: mirror live marks + repair metadata to Redis after MTM recompute."""
+        """Refresh marks on the canonical legacy cache, not engine-keyed lots."""
         if self.test_mode or self._live_execution_enabled or not self.open_positions:
             return
         try:
-            from datetime import datetime, timezone
+            from backend.services.paper_trading_service import get_paper_trading_service
 
-            from backend.services.paper_trading_service import PaperPosition, get_paper_trading_service
-
-            resolved = dict(prices or {})
-            if not resolved:
-                resolved = self._resolve_mtm_prices(None) or {}
+            resolved = dict(prices or self._resolve_mtm_prices(None) or {})
             if not resolved:
                 return
-
             paper = self._paper_service or get_paper_trading_service()
             self._paper_service = paper
             await paper._ensure_redis()
-            now = datetime.now(timezone.utc)
-
-            for raw_sym, eng_pos in self.open_positions.items():
-                sym = normalize_symbol(str(raw_sym))
-                qty_f = float(eng_pos.quantity or 0)
-                entry_f = float(eng_pos.entry_price or 0)
-                if qty_f <= 0 or entry_f <= 0:
-                    continue
-                mark = float(resolved.get(sym) or resolved.get(raw_sym) or 0)
-                if mark <= 0:
-                    mark = entry_f
-                unreal = (mark - entry_f) * qty_f
-                repair_cnt = int(getattr(eng_pos, "repair_add_count", 0) or 0)
-                repair_ts = float(getattr(eng_pos, "last_repair_add_ts", 0) or 0)
-                strategy_id = str(getattr(eng_pos, "entry_strategy_id", "") or "day")
-                sleeve = str(getattr(eng_pos, "sleeve", "ACTIVE") or "ACTIVE")
-
-                ppos = paper.positions.get(sym)
-                if ppos:
-                    ppos.quantity = qty_f
-                    ppos.average_price = entry_f
-                    ppos.current_price = mark
-                    ppos.unrealized_pnl = unreal
-                    ppos.last_updated = now
-                    ppos.sleeve = sleeve
-                else:
-                    try:
-                        entry_dt = datetime.fromtimestamp(float(eng_pos.entry_time), tz=timezone.utc)
-                    except (TypeError, ValueError, OSError):
-                        entry_dt = now
-                    ppos = PaperPosition(
-                        symbol=sym,
-                        quantity=qty_f,
-                        average_price=entry_f,
-                        current_price=mark,
-                        unrealized_pnl=unreal,
-                        realized_pnl=0.0,
-                        created_at=entry_dt,
-                        last_updated=now,
-                        sleeve=sleeve,
-                    )
-                    paper.positions[sym] = ppos
-
-                ppos.repair_add_count = repair_cnt
-                ppos.last_repair_add_ts = repair_ts
-                ppos.entry_strategy_id = strategy_id
-                await paper._persist_position_to_redis(sym, ppos)
+            if not paper.redis_client:
+                return
+            normalized = {}
+            for raw, value in resolved.items():
+                coin = normalize_symbol(str(raw).split("::", 1)[-1])
+                if coin and float(value or 0) > 0:
+                    normalized[coin] = float(value)
+            lock = getattr(self, "_paper_projection_lock", None)
+            if lock is None:
+                self._paper_projection_lock = lock = asyncio.Lock()
+            async with lock:
+                for symbol, pos in list(paper.positions.items()):
+                    if "::" in symbol:
+                        continue
+                    mark = normalized.get(symbol)
+                    if mark is None or abs(float(pos.current_price) - mark) <= 1e-9:
+                        continue
+                    pos.current_price = mark
+                    pos.unrealized_pnl = (mark - pos.average_price) * pos.quantity
+                    pos.last_updated = datetime.now(timezone.utc)
+                    await paper._persist_position_to_redis(symbol, pos, only_if_changed=True)
         except Exception as exc:
             logger.debug("PAPER_REDIS_MARK_REFRESH failed: %s", exc)
 
@@ -26835,126 +26808,102 @@ class PortfolioEngine:
             logger.debug("closed-lot tombstone write skipped", exc_info=True)
 
     async def _sync_paper_redis_from_sqlite_authoritative(self) -> None:
-        """
-        Paper mode self-heal: SQLite ``portfolio_engine_positions`` and ``portfolio_engine_ledger``
-        are authoritative. Refresh PaperTradingService memory + Redis from SQLite so closed symbols,
-        cash, and realized PnL cannot linger after engine-direct writes (repair, idempotent sell reject).
+        """Converge the legacy symbol projection from all canonical SQLite lots.
+
+        The old paper cache is not the verified execution account. Preserve
+        every independent DAY/SCALP lot in SQLite and sum quantity and cost for
+        the compatibility service instead of repeatedly overwriting one coin.
         """
         if self.test_mode or self._live_execution_enabled:
             return
         try:
-            from datetime import datetime, timezone
-
+            from backend.services.paper_position_projection import project_paper_lots
             from backend.services.paper_trading_service import PaperPosition, get_paper_trading_service
 
             paper = self._paper_service or get_paper_trading_service()
             self._paper_service = paper
             await paper._ensure_redis()
+            if not paper.redis_client:
+                return
 
-            def _load_authoritative() -> tuple[list[tuple], tuple[float, float] | None]:
-                with connect_rw(self.db_path) as conn:
+            def _load_authoritative():
+                with connect_ro(self.db_path) as conn:
+                    conn.execute("BEGIN")
+                    cols = {row[1] for row in conn.execute("PRAGMA table_info(portfolio_engine_positions)")}
+                    fee = "COALESCE(entry_fee, 0)" if "entry_fee" in cols else "0"
                     rows = conn.execute(
-                        """
+                        f"""
                         SELECT symbol, quantity, entry_price, entry_time,
                                COALESCE(repair_add_count, 0), COALESCE(last_repair_add_ts, 0),
                                COALESCE(entry_strategy_id, 'day'), COALESCE(sleeve, 'ACTIVE'),
-                               COALESCE(trade_id, '')
+                               COALESCE(trade_id, ''), {fee}
                         FROM portfolio_engine_positions
                         WHERE quantity > 0
-                        ORDER BY symbol
+                        ORDER BY symbol, entry_time, trade_id
                         """
                     ).fetchall()
                     ledger = conn.execute("SELECT cash_balance, realized_pnl FROM portfolio_engine_ledger WHERE id = 1").fetchone()
-                return rows, ledger
+                    return project_paper_lots(rows), ledger
 
-            rows, ledger_row = await asyncio.to_thread(_load_authoritative)
-            open_symbols: set[str] = set()
-            changes: list[str] = []
-            now = datetime.now(timezone.utc)
-            resolved = self._resolve_mtm_prices(None) or {}
-
-            for raw_sym, qty, entry, entry_time, repair_cnt, repair_ts, strategy_id, sleeve, trade_id in rows:
-                sym = normalize_symbol(str(raw_sym))
-                open_symbols.add(sym)
-                qty_f = float(qty or 0)
-                entry_f = float(entry or 0)
-                if qty_f <= 0:
-                    continue
-                lot_id = str(trade_id or "")
-                if lot_id and paper.redis_client:
-                    tombstone = await paper.redis_client.get(self._closed_lot_tombstone_key(lot_id))
-                    if tombstone:
-                        # SQLite still has the lot: it is open. Drop the stale tombstone.
-                        await paper.redis_client.delete(self._closed_lot_tombstone_key(lot_id))
-                existing = paper.positions.get(sym)
-                mark = self._resolve_heal_mark(sym, entry_f, existing)
-                if mark <= 0:
-                    mark = float(resolved.get(sym) or 0)
-                if mark <= 0:
-                    mark = entry_f
-                unreal = (mark - entry_f) * qty_f
-                try:
-                    entry_dt = datetime.fromtimestamp(float(entry_time), tz=timezone.utc)
-                except (TypeError, ValueError, OSError):
-                    entry_dt = now
-                if existing:
-                    drift = (
-                        abs(float(existing.quantity) - qty_f) > 1e-9
-                        or abs(float(existing.average_price) - entry_f) > 1e-6
-                        or abs(float(existing.current_price) - mark) > 1e-6
-                        or int(getattr(existing, "repair_add_count", -1)) != int(repair_cnt or 0)
+            lock = getattr(self, "_paper_projection_lock", None)
+            if lock is None:
+                self._paper_projection_lock = lock = asyncio.Lock()
+            async with lock:
+                positions, ledger_row = await asyncio.to_thread(_load_authoritative)
+                changes = []
+                now = datetime.now(timezone.utc)
+                active_raw = await paper.redis_client.smembers("paper:positions:active")
+                active_symbols = {x.decode() if isinstance(x, bytes) else str(x) for x in (active_raw or [])}
+                for symbol, row in positions.items():
+                    for lot_id in row.trade_ids:
+                        tombstone_key = self._closed_lot_tombstone_key(lot_id)
+                        if await paper.redis_client.get(tombstone_key):
+                            await paper.redis_client.delete(tombstone_key)
+                    existing = paper.positions.get(symbol)
+                    mark = self._resolve_heal_mark(symbol, row.average_price, existing)
+                    try:
+                        entry_dt = datetime.fromtimestamp(row.entry_time, tz=timezone.utc)
+                    except (TypeError, ValueError, OSError, OverflowError):
+                        entry_dt = getattr(existing, "created_at", now)
+                    pos = existing or PaperPosition(
+                        symbol=symbol, quantity=row.quantity, average_price=row.average_price,
+                        current_price=mark, unrealized_pnl=0.0, realized_pnl=0.0,
+                        created_at=entry_dt, last_updated=now,
                     )
-                    existing.quantity = qty_f
-                    existing.average_price = entry_f
-                    existing.current_price = mark
-                    existing.unrealized_pnl = unreal
-                    existing.last_updated = now
-                    existing.sleeve = str(sleeve or "ACTIVE")
-                    existing.repair_add_count = int(repair_cnt or 0)
-                    existing.last_repair_add_ts = float(repair_ts or 0)
-                    existing.entry_strategy_id = str(strategy_id or "day")
-                    paper_pos = existing
-                else:
-                    drift = True
-                    paper_pos = PaperPosition(
-                        symbol=sym,
-                        quantity=qty_f,
-                        average_price=entry_f,
-                        current_price=mark,
-                        unrealized_pnl=unreal,
-                        realized_pnl=0.0,
-                        created_at=entry_dt,
-                        last_updated=now,
-                        sleeve=str(sleeve or "ACTIVE"),
-                    )
-                    paper_pos.repair_add_count = int(repair_cnt or 0)
-                    paper_pos.last_repair_add_ts = float(repair_ts or 0)
-                    paper_pos.entry_strategy_id = str(strategy_id or "day")
-                    paper.positions[sym] = paper_pos
-                await paper._persist_position_to_redis(sym, paper_pos)
-                if drift:
-                    changes.append(f"sync {sym} qty={qty_f:.8f} mark={mark:.4f}")
+                    pos.symbol = symbol
+                    pos.quantity = row.quantity
+                    pos.average_price = row.average_price
+                    pos.current_price = mark
+                    pos.unrealized_pnl = (mark - row.average_price) * row.quantity
+                    pos.created_at = entry_dt
+                    pos.last_updated = now
+                    pos.sleeve = row.sleeve
+                    pos.repair_add_count = row.repair_add_count
+                    pos.last_repair_add_ts = row.last_repair_add_ts
+                    pos.entry_strategy_id = row.entry_strategy_id
+                    pos.entry_commission = row.entry_fee
+                    paper.positions[symbol] = pos
+                    if await paper._persist_position_to_redis(symbol, pos, only_if_changed=True):
+                        changes.append(f"sync {symbol} qty={row.quantity:.8f} mark={mark:.4f}")
 
-            active_raw = await paper.redis_client.smembers("paper:positions:active") if paper.redis_client else set()
-            active_symbols = {(s.decode() if isinstance(s, (bytes, bytearray)) else str(s)) for s in (active_raw or [])}
-            for stale_sym in sorted(active_symbols - open_symbols):
-                paper.positions.pop(stale_sym, None)
-                await paper._delete_position_from_redis(stale_sym)
-                changes.append(f"removed stale {stale_sym}")
+                for stale_symbol in sorted((active_symbols | set(paper.positions)) - positions.keys()):
+                    paper.positions.pop(stale_symbol, None)
+                    if stale_symbol in active_symbols:
+                        await paper._delete_position_from_redis(stale_symbol)
+                        changes.append(f"removed stale {stale_symbol}")
 
-            if ledger_row:
-                cash_f = float(ledger_row[0] or 0)
-                realized_f = float(ledger_row[1] or 0)
-                if abs(float(paper.current_balance) - cash_f) > 0.01:
-                    paper.current_balance = cash_f
-                    await paper._persist_cash_balance_to_redis()
-                    changes.append(f"cash={cash_f:.2f}")
-                if abs(float(paper.realized_pnl_total) - realized_f) > 0.01:
-                    paper.realized_pnl_total = realized_f
-                    await paper._persist_realized_pnl_total_to_redis()
-                    changes.append(f"realized={realized_f:.2f}")
+                if ledger_row:
+                    cash_f, realized_f = float(ledger_row[0]), float(ledger_row[1])
+                    if abs(float(paper.current_balance) - cash_f) > 0.01:
+                        paper.current_balance = cash_f
+                        await paper._persist_cash_balance_to_redis()
+                        changes.append(f"cash={cash_f:.2f}")
+                    if abs(float(paper.realized_pnl_total) - realized_f) > 0.01:
+                        paper.realized_pnl_total = realized_f
+                        await paper._persist_realized_pnl_total_to_redis()
+                        changes.append(f"realized={realized_f:.2f}")
 
-            if paper.redis_client and not self._live_execution_enabled:
+                # Keep the existing paper-only stale-live-key hygiene.
                 cleared_live = 0
                 async for raw_key in paper.redis_client.scan_iter(match="live_position:*"):
                     await paper.redis_client.delete(raw_key)
@@ -26962,55 +26911,26 @@ class PortfolioEngine:
                 if cleared_live:
                     await paper.redis_client.set("live_position_count", "0")
                     changes.append(f"cleared {cleared_live} live_position keys")
-
-            if changes:
-                logger.info("PAPER_REDIS_HEAL: %s", "; ".join(changes))
+                if changes:
+                    logger.info("PAPER_REDIS_HEAL: %s", "; ".join(changes))
         except Exception as e:
             logger.warning("PAPER_REDIS_HEAL failed: %s", e, exc_info=True)
 
     async def _heal_paper_redis_qty_to_engine(self, symbol: str) -> bool:
-        """
-        Paper mode only: align PaperTradingService (Redis) quantity to engine when they drift.
-        FIFO reconcile updates SQLite ``paper_trades`` and engine positions but can leave Redis
-        stale; invariants then see QUANTITY_MISMATCH and pause buys.
-        """
+        """Repair the legacy cache from the same canonical SQLite projection."""
         if self.test_mode or self._live_execution_enabled:
             return False
         try:
-            from datetime import datetime, timezone
-
             from backend.services.paper_trading_service import get_paper_trading_service
 
-            eng = self.open_positions.get(symbol)
-            if not eng or float(eng.quantity or 0) <= 0:
-                return False
-            ps = self._paper_service or get_paper_trading_service()
-            await ps._ensure_redis()
-            if not ps.positions:
-                await ps._load_positions_from_redis()
-            ppos = ps.positions.get(symbol)
-            if not ppos:
-                return False
-            target = float(eng.quantity)
-            if abs(float(ppos.quantity) - target) <= 1e-12:
-                return False
-            old = float(ppos.quantity)
-            ppos.quantity = target
-            ppos.average_price = float(eng.entry_price or ppos.average_price)
-            ppos.repair_add_count = int(getattr(eng, "repair_add_count", 0) or 0)
-            ppos.last_repair_add_ts = float(getattr(eng, "last_repair_add_ts", 0) or 0)
-            ppos.entry_strategy_id = str(getattr(eng, "entry_strategy_id", "") or "day")
-            ppos.last_updated = datetime.now(timezone.utc)
-            await ps._persist_position_to_redis(symbol, ppos)
-            logger.warning(
-                "HEAL_PAPER_QTY_MISMATCH: %s paper_redis_qty=%.8f -> engine_qty=%.8f",
-                symbol,
-                old,
-                target,
-            )
-            return True
-        except Exception as e:
-            logger.warning("HEAL_PAPER_QTY_MISMATCH failed %s: %s", symbol, e)
+            coin = split_position_key(symbol)[1]
+            paper = self._paper_service or get_paper_trading_service()
+            old = getattr(paper.positions.get(coin), "quantity", None)
+            await self._sync_paper_redis_from_sqlite_authoritative()
+            new = getattr(paper.positions.get(coin), "quantity", None)
+            return new is not None and (old is None or abs(float(new) - float(old)) > 1e-12)
+        except Exception as exc:
+            logger.warning("HEAL_PAPER_QTY_MISMATCH failed %s: %s", symbol, exc)
             return False
 
     async def _get_canonical_positions(self) -> dict[str, float]:
@@ -27027,7 +26947,11 @@ class PortfolioEngine:
             try:
                 with connect_rw(self.db_path) as conn:
                     rows = conn.execute("SELECT symbol, quantity FROM portfolio_engine_positions WHERE quantity > 0").fetchall()
-                return {str(sym): float(qty) for sym, qty in rows if float(qty) > 0}
+                quantities: dict[str, float] = {}
+                for symbol, quantity in rows:
+                    coin = split_position_key(str(symbol))[1]
+                    quantities[coin] = quantities.get(coin, 0.0) + float(quantity)
+                return quantities
             except Exception as e:
                 logger.debug("canonical positions sqlite load failed: %s", e)
                 return {}

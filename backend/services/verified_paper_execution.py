@@ -11,6 +11,7 @@ import os
 import sqlite3
 import time
 from contextlib import closing
+from contextvars import ContextVar
 from datetime import datetime, timezone
 from decimal import ROUND_FLOOR, Decimal
 from pathlib import Path
@@ -63,6 +64,9 @@ CREATE TABLE IF NOT EXISTS paper_trades(
     timestamp TEXT, submitted REAL, filled REAL, opportunity TEXT, exit_reason TEXT, pnl REAL,
     counts_toward_realized INTEGER DEFAULT 1, is_synthetic INTEGER DEFAULT 0, mode TEXT DEFAULT 'paper'
 );
+CREATE INDEX IF NOT EXISTS idx_verified_paper_trades_opportunity_side ON paper_trades(opportunity,side);
+CREATE INDEX IF NOT EXISTS idx_verified_paper_trades_engine_id ON paper_trades(engine_id,id);
+CREATE INDEX IF NOT EXISTS idx_verified_paper_trades_side_filled ON paper_trades(side,filled);
 CREATE TABLE IF NOT EXISTS paper_decisions(
     opportunity TEXT PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT, decision_at REAL, observed_at REAL, result TEXT
 );
@@ -116,6 +120,8 @@ def ledger_path(market_path) -> Path:
 def _connect(path, *, read_only=False):
     conn = sqlite3.connect(f"{path.as_uri()}?mode=ro" if read_only else path, uri=read_only, timeout=5)
     conn.row_factory = sqlite3.Row
+    if not read_only:
+        conn.execute("PRAGMA synchronous=FULL")
     return closing(conn)
 
 
@@ -123,7 +129,9 @@ def _write_once(path, fn, timeout):
     conn = sqlite3.connect(path, timeout=timeout)
     conn.row_factory = sqlite3.Row
     try:
+        conn.execute("PRAGMA synchronous=FULL")
         with conn:
+            conn.execute("BEGIN IMMEDIATE")
             return fn(conn)
     finally:
         conn.close()
@@ -138,7 +146,17 @@ async def _paper_transaction(path, fn, *, timeout=0.2, attempts=3):
     delay = 0.02
     for attempt in range(attempts):
         try:
-            return await asyncio.to_thread(_write_once, path, fn, timeout)
+            # A cancelled coroutine must not release its account lock while a
+            # worker still owns an in-flight ledger transaction.
+            writer = asyncio.create_task(asyncio.to_thread(_write_once, path, fn, timeout))
+            try:
+                return await asyncio.shield(writer)
+            except asyncio.CancelledError:
+                try:
+                    await writer
+                except Exception:
+                    logger.warning("PAPER_TRANSACTION_CANCELLED_WRITE_FAILED", exc_info=True)
+                raise
         except sqlite3.OperationalError as exc:
             if "locked" not in str(exc).lower() or attempt == attempts - 1:
                 raise
@@ -1072,14 +1090,30 @@ class VerifiedPaper:
         self.latency = _prior_venue_latency(self.market) if latency is None else latency
         self.learning = Path(os.getenv("MYSTIC_PAPER_LEARNING_DB", _DEFAULT_LEARNING_DB))
         self.filters = PaperExecutionAdapter()
+        # One mutation lock per account, not per whole decision bar. Entries
+        # prepare/rank outside it; exit passes can acquire it between candidates.
         self.lock = asyncio.Lock()
+        self.entry_lock = asyncio.Lock()
+        self.exit_lock = asyncio.Lock()
+        self.comparison_init_lock = asyncio.Lock()
+        self.background_quote_capture = False
+        self._receipt_queue: asyncio.Queue | None = None
+        self._receipt_worker: asyncio.Task | None = None
         self.used = {}
         self.last_exit_check = {}
         self.comparison = None
         self.compare = compare
         self.structural = _baseline_path is not None
-        self._shared_inputs = None
+        self._shared_input_context = ContextVar("verified_paper_shared_inputs", default=None)
+        self._arrival_receipts = ContextVar("verified_paper_arrival_receipts", default=None)
         with _connect(self.path) as db, db:
+            # These files previously used rollback journals. Dashboard and
+            # comparison reads could block a protective write at commit.
+            # Preserve FULL synchronous durability; WAL permits concurrent readers.
+            journal = db.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+            if str(journal).lower() != "wal":
+                raise sqlite3.OperationalError(f"verified paper ledger WAL unavailable: {journal}")
+            db.execute("PRAGMA synchronous=FULL")
             db.executescript(SCHEMA)
             from backend.services.paper_position_management import ensure_position_tables
 
@@ -1092,6 +1126,14 @@ class VerifiedPaper:
 
             reconcile_execution_chains(db)
 
+    @property
+    def _shared_inputs(self):
+        return self._shared_input_context.get()
+
+    @_shared_inputs.setter
+    def _shared_inputs(self, value):
+        self._shared_input_context.set(value)
+
     async def _market_input(self, fn, *args, **kwargs):
         if self._shared_inputs is not None:
             return await self._shared_inputs.get(fn, *args, **kwargs)
@@ -1102,12 +1144,22 @@ class VerifiedPaper:
 
     async def _comparison_runner(self):
         if self.compare and self.comparison is None:
-            try:
-                from backend.services.paper_policy_comparison import PaperPolicyComparison
+            async with self.comparison_init_lock:
+                if self.comparison is None:
+                    try:
+                        from backend.services.paper_policy_comparison import PaperPolicyComparison
 
-                self.comparison = await asyncio.to_thread(PaperPolicyComparison, self)
-            except Exception:
-                logger.exception("PAPER_COMPARISON_INIT_FAILED")
+                        # Seed/restore from a coherent account, once. Never
+                        # initialize two comparison ledgers concurrently.
+                        async with self.lock:
+                            seed = asyncio.create_task(asyncio.to_thread(PaperPolicyComparison, self))
+                            try:
+                                self.comparison = await asyncio.shield(seed)
+                            except asyncio.CancelledError:
+                                self.comparison = await seed
+                                raise
+                    except Exception:
+                        logger.exception("PAPER_COMPARISON_INIT_FAILED")
         return self.comparison
 
     @staticmethod
@@ -1222,26 +1274,25 @@ class VerifiedPaper:
         # comparison-arm fill or a fill before the primary ledger commits.
         # The confirmed-fill backfill reads only the primary paper ledger.
         if not self.structural:
-            try:
-                from backend.services.decision_book_tape import record_paper_executable
+            receipt = dict(
+                symbol=symbol, ts=observed_at,
+                bid=float(book.bids[0][0]), ask=float(book.asks[0][0]),
+                role="quote", source="paper_executable_quote",
+                bid_qty=_book_liquidity(book.bids), ask_qty=_book_liquidity(book.asks),
+                bid_levels=book.bids, ask_levels=book.asks,
+                book_age_sec=(float(freshness["book_age_ms"]) / 1000.0 if freshness.get("book_age_ms") is not None else None),
+            )
+            pending = self._arrival_receipts.get()
+            if pending is not None:
+                pending.append(receipt)
+            else:
+                try:
+                    from backend.services.decision_book_tape import record_paper_executable
 
-                record_paper_executable(
-                    str(self.market),
-                    symbol=symbol,
-                    ts=observed_at,
-                    bid=float(book.bids[0][0]),
-                    ask=float(book.asks[0][0]),
-                    role="quote",
-                    source="paper_executable_quote",
-                    bid_qty=_book_liquidity(book.bids),
-                    ask_qty=_book_liquidity(book.asks),
-                    bid_levels=book.bids,
-                    ask_levels=book.asks,
-                    book_age_sec=(float(freshness["book_age_ms"]) / 1000.0 if freshness.get("book_age_ms") is not None else None),
-                )
-            except Exception:
-                logger.debug("EXECUTABLE_ARRIVAL_RECORD_FAILED", exc_info=True)
-        return (qty, price, qty * price * TAKER_FEE, submitted, time.time()), ""
+                    await asyncio.to_thread(record_paper_executable, str(self.market), **receipt)
+                except Exception:
+                    logger.debug("EXECUTABLE_ARRIVAL_RECORD_FAILED", exc_info=True)
+        return (qty, price, qty * price * TAKER_FEE, submitted, observed_at), ""
 
     @staticmethod
     def _trade(db, engine, symbol, setup, side, opportunity, fill, *, reason=None, pnl=None) -> int:
@@ -1255,10 +1306,12 @@ class VerifiedPaper:
         )
         return int(cur.lastrowid or 0)
 
-    async def _record_universe_quotes(self) -> int:
-        """Store a fresh observed book for every tradable coin, even while flat."""
+    async def _record_universe_quotes(self, *, captured: set[str] | None = None, capture_minute: int | None = None) -> int:
+        """Store fresh books; retry only missing symbols in a scheduler minute."""
         stored = 0
         for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
+            if captured is not None and symbol in captured:
+                continue
             try:
                 book = await asyncio.wait_for(self._shared_book(symbol, priority="exit"), timeout=4)
             except Exception:
@@ -1273,7 +1326,8 @@ class VerifiedPaper:
                 freshness = assess_book_freshness(symbol, book, now=observed_at)
                 if freshness["freshness_result"] != FRESHNESS_FRESH:
                     continue
-                if record_paper_executable(
+                if await asyncio.to_thread(
+                    record_paper_executable,
                     str(self.market),
                     symbol=symbol,
                     ts=observed_at,
@@ -1288,13 +1342,15 @@ class VerifiedPaper:
                     book_age_sec=freshness["book_age_ms"] / 1000.0,
                 ):
                     stored += 1
+                    if captured is not None and (capture_minute is None or int(observed_at // 60) == capture_minute):
+                        captured.add(symbol)
             except Exception:
                 logger.debug("EXECUTABLE_QUOTE_RECORD_FAILED symbol=%s", symbol, exc_info=True)
-        return stored
+        return stored if captured is None else len(captured)
 
     async def entries(self, bar, resolve_ask, cfg, *, evaluated_at: float | None = None):
-        async with self.lock:
-            if not enabled() or not self._bar_due(bar):
+        async with self.entry_lock:
+            if not enabled() or not await asyncio.to_thread(self._bar_due, bar):
                 return True
             from backend.services.verified_alpha_signals import synchronized_bar_ready
 
@@ -1328,7 +1384,9 @@ class VerifiedPaper:
             from backend.services.paper_position_management import discovery_day_signals, structure_day_signals
 
             present = {getattr(sig, "opportunity_id", None) for sig in candidates[DAY]}
-            for extra in (*structure_day_signals(str(self.market), int(bar), now_ts=as_of), *discovery_day_signals(str(self.market), int(bar), now_ts=as_of)):
+            structure = await asyncio.to_thread(structure_day_signals, str(self.market), int(bar), now_ts=as_of)
+            discovery = await asyncio.to_thread(discovery_day_signals, str(self.market), int(bar), now_ts=as_of)
+            for extra in (*structure, *discovery):
                 if extra.opportunity_id not in present:
                     candidates[DAY].append(extra)
                     present.add(extra.opportunity_id)
@@ -1350,7 +1408,7 @@ class VerifiedPaper:
         return blocked, candidates
 
     def _bar_due(self, bar):
-        with _connect(self.path) as db:
+        with _connect(self.path, read_only=True) as db:
             acct = db.execute("SELECT started,last_bar FROM paper_account").fetchone()
         return (acct["last_bar"] is None or bar > acct["last_bar"]) and bar + 60 > acct["started"]
 
@@ -1364,25 +1422,34 @@ class VerifiedPaper:
         return [s for s in signals if not hasattr(s, "opportunity_id") or s.opportunity_id not in decided]
 
     async def _entries(self, bar, resolve_ask, cfg, *, inputs=None, evaluated_at: float | None = None):
-        if not enabled() or not self._bar_due(bar):
+        if not enabled() or not await asyncio.to_thread(self._bar_due, bar):
             return
-        if not self.structural:
+        if not self.structural and not self.background_quote_capture:
             await self._record_universe_quotes()
         blocked, candidates = await self._entry_inputs(bar) if inputs is None else inputs
         for engine, structural in candidates.items():
-            signals = self._undecided_signals(structural)
+            signals = await asyncio.to_thread(self._undecided_signals, structural)
             if len(signals) >= 1 and not self.structural:
                 signals = await asyncio.to_thread(self._decision_order, engine, bar + 60, signals)
             for sig in signals:
-                await self._candidate(
-                    engine,
-                    sig,
-                    resolve_ask,
-                    cfg,
-                    blocked,
-                    allow_orders=evaluated_at is None or float(evaluated_at) <= float(bar) + 60.0 + 180.0,
-                    submit_deadline=None if evaluated_at is None else float(sig.bar_close_ts) + 180.0,
-                )
+                # Serialize sizing, simulated depth use and the durable fill,
+                # but give an already waiting exit pass the next lock turn.
+                receipts = []
+                token = self._arrival_receipts.set(receipts)
+                try:
+                    async with self.lock:
+                        await self._candidate(
+                            engine,
+                            sig,
+                            resolve_ask,
+                            cfg,
+                            blocked,
+                            allow_orders=evaluated_at is None or float(evaluated_at) <= float(bar) + 60.0 + 180.0,
+                            submit_deadline=None if evaluated_at is None else float(sig.bar_close_ts) + 180.0,
+                        )
+                finally:
+                    self._arrival_receipts.reset(token)
+                    await self._submit_exit_receipts(receipts)
             cadence = 300 if engine == SCALP else 900
             if not self.structural and int(bar) % cadence == 0 and self.market.is_file() and self.market.stat().st_size > 0:
                 emitted_syms = {str(getattr(s, "symbol", "")) for s in structural}
@@ -1404,8 +1471,11 @@ class VerifiedPaper:
                                 ref_price=float(hbars[-1][4]),
                                 evaluated_at=time.time(),
                             )
-        with _connect(self.path) as db, db:
-            db.execute("UPDATE paper_account SET last_bar=? WHERE id=1", (bar,))
+        async with self.lock:
+            await _paper_transaction(
+                self.path,
+                lambda db: db.execute("UPDATE paper_account SET last_bar=? WHERE id=1 AND (last_bar IS NULL OR last_bar<?)", (bar, bar)),
+            )
 
     def _decision_order(self, engine, decision, signals):
         if not all(hasattr(sig, "opportunity_id") and hasattr(sig, "symbol") and hasattr(sig, "setup") for sig in signals):
@@ -1434,10 +1504,15 @@ class VerifiedPaper:
         return ordered
 
     async def _candidate(self, engine, sig, resolve_ask, cfg, blocked, *, allow_orders: bool = True, submit_deadline=None):
-        with _connect(self.path) as db:
-            if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
-                return
-            positions = self._positions(db)
+        def _read_candidate():
+            with _connect(self.path, read_only=True) as db:
+                if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
+                    return None
+                return self._positions(db)
+
+        positions = await asyncio.to_thread(_read_candidate)
+        if positions is None:
+            return
         active = [p for p in positions if p["engine_id"] == engine and not p["dust"]]
         now = time.time()
         result = "PAPER_OPERATOR_PAUSE" if blocked else ""
@@ -1452,8 +1527,11 @@ class VerifiedPaper:
             if ask <= 0 or age is None or age > 30 or filters is None or filters.step_size <= 0:
                 result = "STALE_ASK_OR_MISSING_FILTERS"
             else:
-                with _connect(self.path) as db:
-                    qty, budget = self._budget(db, positions, engine, sig.symbol, ask, sig.atr_15m, filters, cfg)
+                def _read_budget():
+                    with _connect(self.path, read_only=True) as db:
+                        return self._budget(db, positions, engine, sig.symbol, ask, sig.atr_15m, filters, cfg)
+
+                qty, budget = await asyncio.to_thread(_read_budget)
                 if qty * ask < max(10, filters.min_notional):
                     result = "PAPER_BELOW_MINIMUM"
                 else:
@@ -1491,7 +1569,9 @@ class VerifiedPaper:
         decision_epoch = round(float(sig.bar_close_ts))
         strategy = PAPER_SERIES.get(sig.setup) or sig.setup
         pred_id = canonical_prediction_id(str(strategy), sig.symbol, decision_epoch)
-        sealed_at, model_digest, sealed_model = _lookup_sealed_forecast(self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch)
+        sealed_at, model_digest, sealed_model = await asyncio.to_thread(
+            _lookup_sealed_forecast, self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch
+        )
         decision_outcome = "PAPER_FILLED" if fill else result
 
         entry_ctx_dict: dict = {}
@@ -1500,15 +1580,19 @@ class VerifiedPaper:
                 sealed_mtf = sealed_model.get("mtf_context") if isinstance(sealed_model, dict) and isinstance(sealed_model.get("mtf_context"), dict) else None
                 market_mtf = {}
                 if sealed_mtf is None and self.market.is_file():
-                    with _connect(self.market, read_only=True) as mdb:
-                        market_mtf = _causal_mtf_from_db(mdb, float(decision_epoch) - 60.0)
+                    def _market_context():
+                        with _connect(self.market, read_only=True) as mdb:
+                            return _causal_mtf_from_db(mdb, float(decision_epoch) - 60.0)
+
+                    market_mtf = await asyncio.to_thread(_market_context)
                 ctx_dict, _ = _resolve_causal_mtf_context(sig.symbol, decision_epoch, sealed_mtf=sealed_mtf, market_mtf_map=market_mtf)
                 if ctx_dict:
                     entry_ctx_dict.update(ctx_dict)
             except Exception:
                 entry_ctx_dict = {}
 
-        with _connect(self.path) as db, db:
+        def _commit_candidate(db):
+            nonlocal sealed_at, model_digest
             if not self.structural:
                 pr_row = db.execute("SELECT forecasts_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?", (engine, decision_epoch)).fetchone()
                 if pr_row and pr_row[0]:
@@ -1614,8 +1698,10 @@ class VerifiedPaper:
                 ),
             )
 
+        await _paper_transaction(self.path, _commit_candidate)
+
     async def exits(self, intervals):
-        async with self.lock:
+        async with self.exit_lock:
             if not enabled():
                 return
             comparison = await self._comparison_runner()
@@ -1625,10 +1711,77 @@ class VerifiedPaper:
                 await comparison.exits(intervals)
 
     async def _exits(self, intervals):
+        # Independent scheduler, same per-account mutation lock. No overlap
+        # with an in-flight candidate, and no wait for entry feature/rank work.
+        receipts = []
+        token = self._arrival_receipts.set(receipts)
+        try:
+            async with self.lock:
+                await self._exits_locked(intervals, receipts)
+        finally:
+            self._arrival_receipts.reset(token)
+            # This is causal evidence captured at the real observation clock,
+            # not an invented fill. Store it even if an exit write was locked.
+            await self._submit_exit_receipts(receipts)
+
+    async def _submit_exit_receipts(self, receipts):
+        if not receipts:
+            return
+        from backend.services.decision_book_tape import record_paper_executable
+
+        if not self.background_quote_capture:
+            for receipt in receipts:
+                try:
+                    await asyncio.to_thread(record_paper_executable, str(self.market), **receipt)
+                except Exception:
+                    logger.warning("PAPER_RECEIPT_WRITE_FAILED", exc_info=True)
+            return
+        # Exactly one bounded writer for this account's receipt stream.
+        # Backpressure happens only AFTER protective decisions and never
+        # inside the account lock. No unbounded per-quote task creation.
+        if self._receipt_queue is None:
+            self._receipt_queue = asyncio.Queue(maxsize=128)
+        if self._receipt_worker is None or self._receipt_worker.done():
+            self._receipt_worker = asyncio.create_task(self._write_exit_receipts())
+        for receipt in receipts:
+            await self._receipt_queue.put(receipt)
+
+    async def _write_exit_receipts(self):
+        from backend.services.decision_book_tape import record_paper_executable
+
+        queue = self._receipt_queue
+        assert queue is not None
+        while True:
+            receipt = await queue.get()
+            try:
+                stored = await asyncio.to_thread(record_paper_executable, str(self.market), **receipt)
+                if not stored:
+                    logger.warning("PAPER_EXIT_RECEIPT_NOT_WRITTEN symbol=%s opportunity=%s", receipt["symbol"], receipt.get("opportunity", ""))
+            except Exception:
+                logger.warning("PAPER_EXIT_RECEIPT_WRITE_FAILED", exc_info=True)
+            finally:
+                queue.task_done()
+
+    async def stop_receipt_writer(self):
+        if self._receipt_queue is not None:
+            await self._receipt_queue.join()
+        if self._receipt_worker is not None:
+            self._receipt_worker.cancel()
+            try:
+                await self._receipt_worker
+            except asyncio.CancelledError:
+                pass
+            self._receipt_worker = None
+
+    async def _exits_locked(self, intervals, receipts):
         if not enabled():
             return
-        with _connect(self.path) as db:
-            positions = self._positions(db)
+
+        def _read_positions():
+            with _connect(self.path, read_only=True) as db:
+                return self._positions(db)
+
+        positions = await asyncio.to_thread(_read_positions)
         now = time.time()
         due = {p["engine_id"] for p in positions if now - self.last_exit_check.get(p["engine_id"], 0) >= intervals[p["engine_id"]]}
         cache = {}
@@ -1641,43 +1794,34 @@ class VerifiedPaper:
                 cache[symbol] = await self._shared_book(symbol, priority="exit")
             book = cache[symbol]
             if not book or not book.bids or not book.asks:
+                locked_engines.add(p["engine_id"])
                 continue
             observed_at = time.time()
             freshness = assess_book_freshness(symbol, book, now=observed_at)
             if freshness["freshness_result"] != FRESHNESS_FRESH:
+                locked_engines.add(p["engine_id"])
                 continue
-            try:
-                from backend.services.decision_book_tape import record_paper_executable
-
-                await asyncio.to_thread(
-                    record_paper_executable,
-                    str(self.market),
-                    symbol=symbol,
-                    ts=observed_at,
-                    bid=float(book.bids[0][0]),
-                    ask=float(book.asks[0][0]),
-                    role="quote",
-                    engine=p["engine_id"],
-                    opportunity=p["opportunity"],
-                    source="paper_executable_quote",
-                    bid_qty=_book_liquidity(book.bids),
-                    ask_qty=_book_liquidity(book.asks),
-                    bid_levels=book.bids,
-                    ask_levels=book.asks,
-                    book_age_sec=freshness["book_age_ms"] / 1000.0,
-                )
-            except Exception:
-                logger.debug("EXECUTABLE_MARK_RECORD_FAILED", exc_info=True)
+            receipts.append({
+                "symbol": symbol, "ts": observed_at,
+                "bid": float(book.bids[0][0]), "ask": float(book.asks[0][0]),
+                "role": "quote", "engine": p["engine_id"],
+                "opportunity": p["opportunity"], "source": "paper_executable_quote",
+                "bid_qty": _book_liquidity(book.bids), "ask_qty": _book_liquidity(book.asks),
+                "bid_levels": tuple(tuple(level) for level in book.bids),
+                "ask_levels": tuple(tuple(level) for level in book.asks),
+                "book_age_sec": freshness["book_age_ms"] / 1000.0,
+            })
             mark = book.bids[0][0]
             low = min(mark, p["low"])
             try:
-                await _paper_transaction(
-                    self.path,
-                    lambda db, mark=mark, low=low, opportunity=p["opportunity"]: db.execute(
-                        "UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?",
-                        (mark, low, opportunity),
-                    ),
-                )
+                if mark != p["mark"] or low != p["low"]:
+                    await _paper_transaction(
+                        self.path,
+                        lambda db, mark=mark, low=low, opportunity=p["opportunity"]: db.execute(
+                            "UPDATE paper_positions SET mark=?,low=? WHERE opportunity=?",
+                            (mark, low, opportunity),
+                        ),
+                    )
                 if not p["dust"]:
                     # Date the decision at its own observed book, not the
                     # beginning of a potentially long multi-position cycle.
@@ -1736,7 +1880,8 @@ class VerifiedPaper:
         unrealized = (mark / price - 1.0 - cost) if price > 0 else 0.0
         terminal = None
         if managed:
-            terminal = continuation_terminal(
+            terminal = await asyncio.to_thread(
+                continuation_terminal,
                 str(self.market),
                 engine_id=engine,
                 symbol=symbol,

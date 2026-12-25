@@ -500,6 +500,7 @@ def run_large_table_retention(
     max_batches_per_table: int | None = None,
     max_run_seconds: float | None = None,
     unlimited: bool = False,
+    cooperative: bool = False,
 ) -> dict[str, Any]:
     """
     Delete rows older than each policy's retention window.
@@ -522,6 +523,9 @@ def run_large_table_retention(
 
     def _run() -> None:
         with connect_rw(path) as conn:
+            if cooperative:
+                # Background maintenance must yield quickly to execution writes.
+                conn.execute("PRAGMA busy_timeout=100")
             for policy in RETENTION_POLICIES:
                 if time.monotonic() - started >= run_budget:
                     summary.setdefault("stopped_early", "run_time_budget")
@@ -565,10 +569,17 @@ def run_large_table_retention(
                 batches = 0
 
                 while batches < max_batches and time.monotonic() - started < run_budget:
-                    conn.execute("BEGIN IMMEDIATE")
                     try:
+                        conn.execute("BEGIN IMMEDIATE")
                         n = _delete_one_batch(conn, policy, cutoff, batch_sz)
                         conn.commit()
+                    except sqlite3.OperationalError as exc:
+                        conn.rollback()
+                        if cooperative and "locked" in str(exc).lower():
+                            entry["deferred"] = "writer_busy"
+                            summary.setdefault("stopped_early", "writer_busy")
+                            break
+                        raise
                     except Exception:
                         conn.rollback()
                         raise
@@ -579,11 +590,11 @@ def run_large_table_retention(
                     batches += 1
                     if n < batch_sz:
                         break
-                    time.sleep(0.01)
+                    time.sleep(0.05 if cooperative else 0.01)
 
                 entry["deleted"] = deleted_total
                 entry["batches"] = batches
-                entry["status"] = "ok" if deleted_total or batches == 0 else "partial"
+                entry["status"] = "partial" if entry.get("deferred") else ("ok" if deleted_total or batches == 0 else "partial")
                 summary["total_deleted"] += deleted_total
 
                 if deleted_total:
@@ -603,7 +614,15 @@ def run_large_table_retention(
                         cutoff,
                     )
 
-    run_locked_retry(_run)
+    if cooperative:
+        try:
+            _run()
+        except sqlite3.OperationalError as exc:
+            if "locked" not in str(exc).lower():
+                raise
+            summary.setdefault("stopped_early", "writer_busy")
+    else:
+        run_locked_retry(_run)
     summary["elapsed_sec"] = round(time.monotonic() - started, 3)
     return summary
 

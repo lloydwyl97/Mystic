@@ -467,7 +467,7 @@ async def get_portfolio_ledger() -> dict[str, Any]:
         # Keep the historical book separate when verified PAPER is authoritative.
         from backend.services.verified_paper_authority import apply_status_authority
 
-        ledger = apply_status_authority(await engine.get_ledger(), DATABASE_PATH)
+        ledger = await asyncio.to_thread(apply_status_authority, await engine.get_ledger(), DATABASE_PATH)
 
         # BUG #30 FIX: Validate equity invariant
         # INVARIANT: total_equity should equal cash_balance + positions_value
@@ -827,17 +827,33 @@ async def get_adaptive_abstention(window_days: float = 7.0) -> dict[str, Any]:
         raise HTTPException(status_code=503, detail=str(exc)) from exc
 
 
+_portfolio_status_inflight: asyncio.Task | None = None
+
+
 @router.get("/status")
 async def get_portfolio_status() -> dict[str, Any]:
+    """Coalesce overlapping dashboard requests, without caching stale balances."""
+    global _portfolio_status_inflight
+    task = _portfolio_status_inflight
+    if task is None or task.done() or task.get_loop() is not asyncio.get_running_loop():
+        task = asyncio.create_task(_build_portfolio_status())
+        _portfolio_status_inflight = task
+    try:
+        return await asyncio.shield(task)
+    finally:
+        if task.done() and _portfolio_status_inflight is task:
+            _portfolio_status_inflight = None
+
+
+async def _build_portfolio_status() -> dict[str, Any]:
     """
     Get full portfolio status including:
     - All open positions with entry price and quantity
     - Total equity and cash balance
     - Position count vs max allowed
 
-    Mystic sells only on confirmed real net profit after costs.
-
-    CANONICAL SOURCE: Adopted from PaperTradingService (not paper_trades)
+    Verified paper authority supplies its own reconciled ledger and actual
+    policy-driven exits; legacy cache fields are observational.
 
     Read-only: no write txn, no FIFO reconcile, no SQLite mutations.
     """
@@ -850,7 +866,6 @@ async def get_portfolio_status() -> dict[str, Any]:
         # Live multi-process: pull ledger/positions from SQLite (see _ensure_engine_positions_match_sqlite).
         # Paper / single-process: skip reload unless external supervisor or live worker is active.
         # Always mutation-free on GET — writer owns FIFO reconcile / heals.
-        await _ensure_engine_positions_match_sqlite(engine, allow_mutations=False)
         try:
             await engine._load_ledger_from_sqlite(allow_mutations=False)
             await engine._load_positions_from_sqlite(allow_mutations=False)
@@ -865,7 +880,7 @@ async def get_portfolio_status() -> dict[str, Any]:
             logger.warning("STATUS_SQLITE_RELOAD failed: %s", e)
         # Redis/cache marks only — never Binance REST on GET (was hanging status under load).
         await engine._recompute_positions_values(None, allow_network_mtm=False)
-        status = engine.get_portfolio_status()
+        status = await asyncio.to_thread(engine.get_portfolio_status, read_only=True)
         # Align top-level unrealized with recomputed engine marks (same as ledger MTM persist).
         status["unrealized_pnl"] = engine._unrealized_pnl
         status["positions_value"] = engine._positions_value
@@ -948,8 +963,8 @@ async def get_portfolio_status() -> dict[str, Any]:
             from backend.database_schema import DATABASE_PATH
             from backend.services.candle_contract import candle_contract_matrix
 
-            books = _status_books()
-            status["candle_contract"] = candle_contract_matrix(str(DATABASE_PATH), books=books)
+            books = await asyncio.to_thread(_status_books)
+            status["candle_contract"] = await asyncio.to_thread(candle_contract_matrix, str(DATABASE_PATH), books=books)
         except Exception as exc:
             logger.warning("STATUS_CANDLE_CONTRACT_UNAVAILABLE: %s", exc)
             status["candle_contract"] = {"error": str(exc)[:200]}
@@ -958,8 +973,8 @@ async def get_portfolio_status() -> dict[str, Any]:
             from backend.services.microstructure_engine import compute_stats
             from backend.services.mystic_maintenance import maintenance_status_summary
 
-            status["maintenance"] = maintenance_status_summary()
-            status["microstructure_compute"] = compute_stats()
+            status["maintenance"] = await asyncio.to_thread(maintenance_status_summary)
+            status["microstructure_compute"] = await asyncio.to_thread(compute_stats)
         except Exception as exc:
             status["maintenance"] = {"error": str(exc)[:200]}
 
@@ -983,7 +998,7 @@ async def get_portfolio_status() -> dict[str, Any]:
 
         from backend.services.verified_paper_authority import apply_status_authority
 
-        status = apply_status_authority(status, DATABASE_PATH)
+        status = await asyncio.to_thread(apply_status_authority, status, DATABASE_PATH)
         return {
             "success": True,
             "data": status,
@@ -2780,7 +2795,7 @@ async def get_operator_status() -> dict[str, Any]:
 
         from backend.services.verified_paper_authority import apply_status_authority
 
-        status = apply_status_authority(status, DATABASE_PATH)
+        status = await asyncio.to_thread(apply_status_authority, status, DATABASE_PATH)
         return {
             "success": True,
             "data": status,

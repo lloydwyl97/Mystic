@@ -6,7 +6,7 @@ import subprocess
 import sys
 from pathlib import Path
 
-REPO = Path("/home/mystic/mystic")
+REPO = Path(__file__).resolve().parents[1]
 
 
 def test_second_process_cannot_acquire_same_pidfile(tmp_path: Path):

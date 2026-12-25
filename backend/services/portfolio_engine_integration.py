@@ -250,6 +250,9 @@ class PortfolioEngineIntegration:
         self._ledger_mtm_task: asyncio.Task | None = None
         self._scalp_v2_task: asyncio.Task | None = None
         self._verified_alpha_bar_task: asyncio.Task | None = None
+        self._verified_exit_task: asyncio.Task | None = None
+        self._verified_quote_task: asyncio.Task | None = None
+        self._verified_account_init_lock = asyncio.Lock()
         self._verified_alpha_eval_lock = asyncio.Lock()
         self._last_verified_alpha_bar_open: int = 0
 
@@ -434,6 +437,12 @@ class PortfolioEngineIntegration:
                 self._verified_alpha_bar_loop(),
                 name="portfolio_engine:verified_alpha_bar",
             )
+            self._verified_exit_task = asyncio.create_task(
+                self._verified_paper_exit_loop(), name="portfolio_engine:verified_paper_exit"
+            )
+            self._verified_quote_task = asyncio.create_task(
+                self._verified_paper_quote_loop(), name="portfolio_engine:verified_paper_quote"
+            )
             self._scalp_momentum_task = asyncio.create_task(self._scalp_momentum_sampler_loop(), name="portfolio_engine:scalp_momentum_sampler")
             try:
                 from backend.services.simplified_pnl_observation import ENABLED as _PNLOB
@@ -585,10 +594,23 @@ class PortfolioEngineIntegration:
             self._verified_alpha_bar_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._verified_alpha_bar_task
+        for name in ("_verified_exit_task", "_verified_quote_task"):
+            task = getattr(self, name, None)
+            if task is not None:
+                task.cancel()
+                with contextlib.suppress(asyncio.CancelledError):
+                    await task
         if getattr(self, "_scalp_v2_task", None):
             self._scalp_v2_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
                 await self._scalp_v2_task
+        paper = getattr(self, "_verified_paper", None)
+        comparison = getattr(paper, "comparison", None)
+        if comparison is not None:
+            await comparison.stop_exit_worker()
+            await comparison.baseline.stop_receipt_writer()
+        if paper is not None:
+            await paper.stop_receipt_writer()
         if getattr(self, "_scalp_momentum_task", None):
             self._scalp_momentum_task.cancel()
             with contextlib.suppress(asyncio.CancelledError):
@@ -2416,7 +2438,7 @@ class PortfolioEngineIntegration:
                 return False
             if cur_bar is None:
                 return False
-            paper = self._verified_paper_account()
+            paper = await self._get_verified_paper_account()
             if paper is None:
                 await self._process_day_v2_verified_signals()
                 await self._process_scalp_v2_verified_signals()
@@ -2430,14 +2452,15 @@ class PortfolioEngineIntegration:
                 bar = next_verified_bar(int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0), latest)
                 if bar <= int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0):
                     break
-                try:
-                    consumed = await asyncio.wait_for(
-                        paper.entries(bar, self._resolve_day_executable_price, get_scalp_config(), evaluated_at=time.time()),
-                        timeout=30,
-                    )
-                except asyncio.TimeoutError:
-                    logger.warning("VERIFIED_ALPHA_BAR_TIMEOUT bar_open=%s", bar)
-                    break
+                # A diagnostic timeout must not cancel a partially completed
+                # simulated fill or leave a worker writing after releasing its
+                # account lock. Existing order-submission deadlines still apply.
+                consumed = await self._await_verified_pass(
+                    paper.entries(bar, self._resolve_day_executable_price, get_scalp_config(), evaluated_at=time.time()),
+                    timeout=30,
+                    warning="VERIFIED_ALPHA_BAR_SLOW bar_open=%s",
+                    warning_args=(bar,),
+                )
                 if consumed is False:
                     break
                 self._last_verified_alpha_bar_open = bar
@@ -2453,13 +2476,50 @@ class PortfolioEngineIntegration:
             return None
         if getattr(self, "_verified_paper", None) is None:
             self._verified_paper = VerifiedPaper(self.engine.db_path, compare=True)
+            self._verified_paper.background_quote_capture = True
             from backend.services.verified_paper_authority import record_deployed_provenance
 
             record_deployed_provenance(self.engine.db_path)
         return self._verified_paper
 
+    async def _get_verified_paper_account(self):
+        """One lazy initialization; schema work must not block the event loop."""
+        if getattr(self, "_verified_paper", None) is not None:
+            return self._verified_paper_account()
+        lock = getattr(self, "_verified_account_init_lock", None)
+        if lock is None:
+            self._verified_account_init_lock = lock = asyncio.Lock()
+        async with lock:
+            if getattr(self, "_verified_paper", None) is not None:
+                return self._verified_paper_account()
+            task = asyncio.create_task(asyncio.to_thread(self._verified_paper_account))
+            try:
+                return await asyncio.shield(task)
+            except asyncio.CancelledError:
+                await task
+                raise
+
+    @staticmethod
+    async def _await_verified_pass(coro, *, timeout: float, warning: str, warning_args=()):
+        """Report overruns without aborting a live paper ledger mutation."""
+        task = asyncio.create_task(coro)
+        try:
+            done, _pending = await asyncio.wait({task}, timeout=timeout)
+            if not done:
+                logger.warning(warning, *warning_args)
+            return await asyncio.shield(task)
+        except asyncio.CancelledError:
+            task.cancel()
+            with contextlib.suppress(asyncio.CancelledError):
+                await task
+            raise
+
+    @staticmethod
+    def _verified_poll_interval() -> float:
+        return 0.35 if 0.25 <= time.time() % 60.0 <= 16.0 else 1.25
+
     async def _verified_alpha_bar_loop(self) -> None:
-        """Low-latency watcher triggering Verified-Alpha DAY_V2 & SCALP_V2 immediately on 1m bar persist."""
+        """Closed-bar entry watcher; exit and receipt capture have independent workers."""
         from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
 
         await asyncio.sleep(2.0)
@@ -2468,17 +2528,7 @@ class PortfolioEngineIntegration:
                 engine = getattr(self, "engine", None)
                 db_path = getattr(engine, "db_path", None) if engine is not None else None
                 if db_path:
-                    paper = self._verified_paper_account()
                     cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
-                    quote_minute = int(time.time() // 60)
-                    if paper is not None and quote_minute != int(getattr(self, "_last_executable_quote_minute", -1)):
-                        try:
-                            stored = await asyncio.wait_for(paper._record_universe_quotes(), timeout=20)
-                        except asyncio.TimeoutError:
-                            logger.warning("EXECUTABLE_QUOTE_TIMEOUT")
-                            stored = 0
-                        if stored == 4:
-                            self._last_executable_quote_minute = quote_minute
                     last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
                     if cur_bar is not None and cur_bar > last_done:
                         lag_s = time.time() - (float(cur_bar) + 60.0)
@@ -2490,32 +2540,56 @@ class PortfolioEngineIntegration:
                                 lag_s,
                                 time.time() - (float(cur_bar) + 60.0),
                             )
-                    if paper is not None:
-                        from backend.services.scalp_v2.exit_evaluator import SCALP_V2_EXIT_MONITOR_INTERVAL_SEC
-
-                        try:
-                            await asyncio.wait_for(
-                                paper.exits(
-                                    {
-                                        "DAY_V2": min(float(self._exit_monitor_interval), 5.0),
-                                        "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC),
-                                    }
-                                ),
-                                timeout=25,
-                            )
-                        except asyncio.TimeoutError:
-                            logger.warning("VERIFIED_EXIT_PASS_TIMEOUT")
             except asyncio.CancelledError:
                 break
             except Exception:
                 logger.warning("VERIFIED_ALPHA_BAR_LOOP_ERROR", exc_info=True)
+            await asyncio.sleep(self._verified_poll_interval())
 
-            sec_in_min = time.time() % 60.0
-            poll_sleep = 0.35 if (0.25 <= sec_in_min <= 16.0) else 1.25
+    async def _verified_paper_exit_loop(self) -> None:
+        """Service the authoritative paper exit book independently of entry work."""
+        from backend.services.scalp_v2.exit_evaluator import SCALP_V2_EXIT_MONITOR_INTERVAL_SEC
+
+        intervals = {
+            "DAY_V2": min(float(self._exit_monitor_interval), 5.0),
+            "SCALP_V2": max(0.5, SCALP_V2_EXIT_MONITOR_INTERVAL_SEC),
+        }
+        while self.is_running:
             try:
-                await asyncio.sleep(poll_sleep)
+                if self.engine is not None:
+                    paper = await self._get_verified_paper_account()
+                    if paper is not None:
+                        await self._await_verified_pass(paper.exits(intervals), timeout=25, warning="VERIFIED_EXIT_PASS_SLOW")
             except asyncio.CancelledError:
                 break
+            except Exception:
+                logger.warning("VERIFIED_EXIT_LOOP_ERROR", exc_info=True)
+            await asyncio.sleep(min(self._verified_poll_interval(), min(intervals.values())))
+
+    async def _verified_paper_quote_loop(self) -> None:
+        """Preserve every minute's four-coin capture without blocking exits or entries."""
+        captured: set[str] = set()
+        minute = -1
+        while self.is_running:
+            try:
+                if self.engine is not None:
+                    paper = await self._get_verified_paper_account()
+                    if paper is not None:
+                        current_minute = int(time.time() // 60)
+                        if current_minute != minute:
+                            minute = current_minute
+                            captured.clear()
+                        if len(captured) != 4:
+                            await self._await_verified_pass(
+                                paper._record_universe_quotes(captured=captured, capture_minute=minute),
+                                timeout=20,
+                                warning="EXECUTABLE_QUOTE_SLOW",
+                            )
+            except asyncio.CancelledError:
+                break
+            except Exception:
+                logger.warning("EXECUTABLE_QUOTE_LOOP_ERROR", exc_info=True)
+            await asyncio.sleep(self._verified_poll_interval())
 
     async def _scalp_v2_live_loop(self) -> None:
         """
@@ -4181,10 +4255,10 @@ class PortfolioEngineIntegration:
                         if policy_research_enabled():
                             from backend.services.policy_episode import advance_live
 
-                            advance_live(self.engine.db_path)
+                            await asyncio.to_thread(advance_live, self.engine.db_path)
                         from backend.services.exact_policy_capture import advance_exact_episodes
 
-                        advance_exact_episodes(self.engine.db_path)
+                        await asyncio.to_thread(advance_exact_episodes, self.engine.db_path)
                     except Exception:
                         logger.debug("POLICY_EPISODE_ADVANCE_FAILED", exc_info=True)
 
@@ -4841,39 +4915,49 @@ class PortfolioEngineIntegration:
                     db_path = self.engine.db_path
 
                     def _run_retention(path: str) -> tuple[int, int, int]:
-                        def _op() -> tuple[int, int, int]:
-                            with connect_rw(path) as conn:
-                                conn.execute("BEGIN IMMEDIATE")
-                                cur = conn.cursor()
-                                cur.execute(f"SELECT strftime('%Y-%m-%dT00:00:00', 'now', '-{keep_days} days')")
-                                cutoff = (cur.fetchone() or ("",))[0]
-                                if not cutoff:
-                                    return (0, 0, 0)
-                                deleted_paper = 0
-                                deleted_perf = 0
-                                deleted_audit = 0
-                                cur.execute(
-                                    "DELETE FROM trade_performance WHERE timestamp < ?",
-                                    (cutoff,),
-                                )
-                                deleted_perf = cur.rowcount
-                                from backend.services.sqlite_large_table_retention import PROTECTED_TABLES
+                        # Short individually committed batches; keep the same
+                        # retention windows and protected-table policy.
+                        from backend.services.sqlite_large_table_retention import PROTECTED_TABLES
 
-                                if "portfolio_engine_audit" not in PROTECTED_TABLES:
-                                    cur.execute(
-                                        "DELETE FROM portfolio_engine_audit WHERE ts < ?",
-                                        (cutoff,),
-                                    )
-                                    deleted_audit = cur.rowcount
-                                # Laptop 24/7 hygiene: passive WAL checkpoint to bound -wal file growth without blocking writers.
-                                try:
-                                    conn.execute("PRAGMA wal_checkpoint(PASSIVE);")
-                                except Exception:
-                                    pass
-                                conn.commit()
-                                return (deleted_paper, deleted_perf, deleted_audit)
-
-                        return run_locked_retry(_op)
+                        with connect_rw(path) as conn:
+                            cutoff = conn.execute(
+                                "SELECT strftime('%Y-%m-%dT00:00:00','now',?)",
+                                (f"-{keep_days} days",),
+                            ).fetchone()[0]
+                            if not cutoff:
+                                return (0, 0, 0)
+                            conn.execute("PRAGMA busy_timeout=100")
+                            counts = {}
+                            tables = [("trade_performance", "timestamp")]
+                            if "portfolio_engine_audit" not in PROTECTED_TABLES:
+                                tables.append(("portfolio_engine_audit", "ts"))
+                            for table, column in tables:
+                                count = 0
+                                while True:
+                                    try:
+                                        with conn:
+                                            conn.execute("BEGIN IMMEDIATE")
+                                            n = conn.execute(
+                                                f"DELETE FROM {table} WHERE rowid IN "
+                                                f"(SELECT rowid FROM {table} WHERE {column}<? LIMIT 500)",
+                                                (cutoff,),
+                                            ).rowcount
+                                    except sqlite3.OperationalError as exc:
+                                        if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                                            raise
+                                        logger.info("PAPER_RETENTION_DEFERRED table=%s", table)
+                                        break
+                                    count += n
+                                    if n < 500:
+                                        break
+                                    time.sleep(0.05)
+                                counts[table] = count
+                            # Checkpoint outside a writer transaction.
+                            try:
+                                conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+                            except sqlite3.OperationalError:
+                                logger.debug("PAPER_RETENTION_CHECKPOINT_DEFERRED", exc_info=True)
+                            return (0, counts.get("trade_performance", 0), counts.get("portfolio_engine_audit", 0))
 
                     loop = asyncio.get_running_loop()
                     deleted_paper, deleted_perf, deleted_audit = await loop.run_in_executor(None, _run_retention, db_path)
@@ -4909,16 +4993,18 @@ class PortfolioEngineIntegration:
         )
         await asyncio.sleep(_LARGE_TABLE_RETENTION_INITIAL_DELAY_SEC)
         while self.is_running:
+            retry_deferred = False
             try:
                 if self.engine:
                     db_path = self.engine.db_path
-                    async with self.engine._sqlite_writer_lock:
-                        loop = asyncio.get_running_loop()
-                        summary = await loop.run_in_executor(
-                            None,
-                            lambda path=db_path: run_large_table_retention(path),
-                        )
+                    # Retention owns only its short SQLite batch transactions.
+                    # Holding the engine writer lock for 15–45s starved unrelated
+                    # execution/account writes. Protected-table policy is unchanged.
+                    summary = await asyncio.to_thread(run_large_table_retention, db_path, cooperative=True)
                     deleted = summary.get("total_deleted", 0)
+                    retry_deferred = summary.get("stopped_early") in {"writer_busy", "run_time_budget"}
+                    if retry_deferred:
+                        logger.info("LARGE_TABLE_RETENTION_DEFERRED reason=%s", summary["stopped_early"])
                     if deleted:
                         logger.info(
                             "LARGE_TABLE_RETENTION: run complete total_deleted=%s elapsed=%ss",
@@ -4931,16 +5017,19 @@ class PortfolioEngineIntegration:
                             summary.get("elapsed_sec"),
                         )
                     # Laptop 24/7 hygiene: passive checkpoint after large retention.
-                    try:
+                    def _checkpoint():
                         with connect_rw(db_path) as chk:
                             chk.execute("PRAGMA wal_checkpoint(PASSIVE);")
+
+                    try:
+                        await asyncio.to_thread(_checkpoint)
                     except Exception:
-                        pass
+                        logger.debug("RETENTION_CHECKPOINT_DEFERRED", exc_info=True)
             except asyncio.CancelledError:
                 break
             except Exception as e:
                 logger.warning("LARGE_TABLE_RETENTION: %s", e)
-            await asyncio.sleep(_LARGE_TABLE_RETENTION_INTERVAL_SEC)
+            await asyncio.sleep(min(60.0, _LARGE_TABLE_RETENTION_INTERVAL_SEC) if retry_deferred else _LARGE_TABLE_RETENTION_INTERVAL_SEC)
         logger.info("LARGE_TABLE_RETENTION: Stopped")
 
     async def _day_4h_label_loop(self) -> None:

@@ -37,6 +37,7 @@ CREATE TABLE IF NOT EXISTS policy_episodes (
     disposition TEXT NOT NULL, net_delta REAL, PRIMARY KEY(engine_id,decision_at)
 );
 CREATE INDEX IF NOT EXISTS idx_policy_pending ON policy_episodes(disposition) WHERE disposition='pending_close';
+CREATE INDEX IF NOT EXISTS idx_policy_pending_all ON policy_episodes(disposition) WHERE disposition IN ('pending_close','intersection_pending_close');
 """
 
 
@@ -104,7 +105,9 @@ class PaperPolicyComparison:
                     _reconcile_existing_episodes(adaptive_ro, target)
         self.baseline = VerifiedPaper(primary.market, cash=1, latency=primary.latency, _baseline_path=path)
         self.baseline.filters = primary.filters
+        self.baseline.background_quote_capture = primary.background_quote_capture
         self.baseline.last_exit_check = primary.last_exit_check.copy()
+        self._baseline_exit_task: asyncio.Task | None = None
 
     async def _paired(self, primary_call, baseline_call):
         shared = SharedMarketInputs()
@@ -126,15 +129,70 @@ class PaperPolicyComparison:
             self.baseline._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at),
         )
         try:
-            await asyncio.to_thread(self._checkpoint, bar, candidates)
+            # Only the structural account is written by the checkpoint.
+            # Serialize its short write phase with that account's execution;
+            # the authoritative account remains available for protective exits.
+            async with self.baseline.lock:
+                checkpoint = asyncio.create_task(asyncio.to_thread(self._checkpoint, bar, candidates))
+                try:
+                    await asyncio.shield(checkpoint)
+                except asyncio.CancelledError:
+                    try:
+                        await checkpoint
+                    except Exception:
+                        log.exception("PAPER_COMPARISON_CANCELLED_CHECKPOINT_FAILED")
+                    raise
         except Exception:
             log.exception("PAPER_COMPARISON_CHECKPOINT_FAILED")
 
     async def exits(self, intervals):
-        await self._paired(self.primary._exits(intervals), self.baseline._exits(intervals))
+        if not self.primary.background_quote_capture:
+            # Standalone/replay callers retain the paired completion contract.
+            await self._paired(self.primary._exits(intervals), self.baseline._exits(intervals))
+            return
+        # In production the research comparison must never make the active
+        # paper account wait for a slow structural exit or checkpoint.
+        shared = SharedMarketInputs()
+
+        async def arm(runner):
+            previous = runner._shared_inputs
+            runner._shared_inputs = shared
+            try:
+                await runner._exits(intervals)
+            finally:
+                runner._shared_inputs = previous
+
+        if self._baseline_exit_task is None or self._baseline_exit_task.done():
+            self._baseline_exit_task = asyncio.create_task(arm(self.baseline))
+            self._baseline_exit_task.add_done_callback(self._report_baseline_exit)
+        await arm(self.primary)
+
+    @staticmethod
+    def _report_baseline_exit(task):
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("PAPER_STRUCTURAL_EXIT_FAILED", exc_info=(type(exc), exc, exc.__traceback__))
+
+    async def stop_exit_worker(self):
+        task = self._baseline_exit_task
+        if task is None:
+            return
+        task.cancel()
+        try:
+            await task
+        except asyncio.CancelledError:
+            pass
+        except Exception:
+            # The done callback has already retained the failure evidence.
+            pass
+        finally:
+            self._baseline_exit_task = None
 
     def _checkpoint(self, bar, candidates):
         with _connect(self.baseline.path) as structural, _connect(self.primary.path, read_only=True) as adaptive:
+            adaptive.execute("BEGIN")
             seed = structural.execute("SELECT * FROM policy_seed").fetchone()
             initial = json.loads(seed["seed_json"])
             prior = structural.execute("SELECT * FROM policy_pairs ORDER BY bar DESC LIMIT 1").fetchone()
@@ -263,7 +321,7 @@ def _reconcile_existing_episodes(adaptive, structural):
 
 
 def _update_episodes(adaptive, structural, after_bar, through_bar):
-    rows = list(structural.execute("SELECT engine_id,decision_at,candidates_json FROM policy_episodes WHERE disposition='pending_close'"))
+    rows = list(structural.execute("SELECT engine_id,decision_at,candidates_json FROM policy_episodes WHERE disposition IN ('pending_close','intersection_pending_close')"))
     rows.extend(
         adaptive.execute(
             """SELECT engine_id, decision_at, structural_json FROM paper_entry_priority

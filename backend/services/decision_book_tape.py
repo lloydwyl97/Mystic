@@ -14,6 +14,7 @@ import os
 import sqlite3
 import time
 from datetime import datetime, timezone
+from functools import lru_cache
 from pathlib import Path
 from typing import Any
 
@@ -543,9 +544,9 @@ def record_paper_executable(
         _ensure_table_at(db_path)
         levels_raw = _levels_json(bid_levels, ask_levels)
         with connect_rw(db_path) as conn:
-            cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({TABLE})")}
-            if "levels_json" not in cols:
-                conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN levels_json TEXT")
+            # Serialize the identity check and append in a single short write
+            # transaction; two overlapping receipt workers cannot duplicate it.
+            conn.execute("BEGIN IMMEDIATE")
             existing = conn.execute(
                 f"SELECT 1 FROM {TABLE} WHERE book_source=? AND symbol=? AND extras_json=? LIMIT 1",
                 (kind, sym, identity),
@@ -595,11 +596,24 @@ def record_paper_executable(
             )
         return True
     except Exception as exc:
+        if isinstance(exc, sqlite3.OperationalError) and any(
+            reason in str(exc).lower() for reason in ("no such table", "no such column", "has no column")
+        ):
+            # An external schema migration/replacement can invalidate the cache.
+            _ensure_table_for_identity.cache_clear()
         logger.debug("paper executable quote failed: %s", exc)
         return False
 
 
 def _ensure_table_at(db_path: str) -> None:
+    path = Path(db_path).resolve()
+    identity = path.stat()
+    _ensure_table_for_identity(str(path), identity.st_dev, identity.st_ino)
+
+
+@lru_cache(maxsize=32)
+def _ensure_table_for_identity(db_path: str, _device: int, _inode: int) -> None:
+    """Prepare the writer schema once per actual database file, not each quote."""
     with connect_rw(db_path) as conn:
         conn.execute(
             f"""
@@ -634,6 +648,9 @@ def _ensure_table_at(db_path: str) -> None:
             """
         )
         conn.execute(f"CREATE INDEX IF NOT EXISTS idx_{TABLE}_identity ON {TABLE}(symbol, book_source, extras_json)")
+        cols = {str(row[1]) for row in conn.execute(f"PRAGMA table_info({TABLE})")}
+        if "levels_json" not in cols:
+            conn.execute(f"ALTER TABLE {TABLE} ADD COLUMN levels_json TEXT")
 
 
 def observed_quote_bid_between(

@@ -1407,7 +1407,10 @@ class PaperTradingService:
         missing_prices: list[str] = []
         for sym, pos in list(self.positions.items()):
             try:
-                cp = await self._get_current_price(sym, use_cache_only=use_cache_only)
+                # Older caches can still contain engine-qualified lot keys.
+                # Price the coin, never a composite storage identifier.
+                market_symbol = str(getattr(pos, "symbol", sym)).split("::", 1)[-1]
+                cp = await self._get_current_price(market_symbol, use_cache_only=use_cache_only)
                 if cp is None:
                     missing_prices.append(sym)
                     continue
@@ -1681,11 +1684,11 @@ class PaperTradingService:
 
         await asyncio.get_running_loop().run_in_executor(None, _sync_sqlite_persist)
 
-    async def _persist_position_to_redis(self, symbol: str, position: PaperPosition) -> None:
+    async def _persist_position_to_redis(self, symbol: str, position: PaperPosition, *, only_if_changed: bool = False) -> bool:
         """Persist position to Redis for cross-instance access and persistence"""
         try:
             if not self.redis_client:
-                return
+                return False
 
             # Store position data as hash
             # BUG #22 FIX: Include commission fields in persistence
@@ -1707,15 +1710,29 @@ class PaperTradingService:
                 "entry_strategy_id": str(getattr(position, "entry_strategy_id", "") or ""),
             }
 
-            for field, value in position_data.items():
-                await self.redis_client.hset(position_key, key=field, value=value)
-            await self.redis_client.expire(position_key, 86400)  # 24 hours TTL
+            if only_if_changed:
+                raw = await self.redis_client.hgetall(position_key)
+                existing = {
+                    (k.decode() if isinstance(k, bytes) else str(k)): (v.decode() if isinstance(v, bytes) else str(v))
+                    for k, v in (raw or {}).items()
+                }
+                same = all(existing.get(k) == v for k, v in position_data.items() if k != "last_updated")
+                if same:
+                    if await self.redis_client.ttl(position_key) < 3600:
+                        await self.redis_client.expire(position_key, 86400)
+                    if not await self.redis_client.sismember("paper:positions:active", symbol):
+                        await self.redis_client.sadd("paper:positions:active", symbol)
+                    return False
 
-            # Add to set of active positions
+            # One atomic hash update instead of a round trip for every field.
+            await self.redis_client.hset(position_key, mapping=position_data)
+            await self.redis_client.expire(position_key, 86400)
             await self.redis_client.sadd("paper:positions:active", symbol)
+            return True
 
         except Exception as e:
             logger.warning(f"Failed to persist position to Redis: {e}")
+            return False
 
     async def _delete_position_from_redis(self, symbol: str) -> None:
         """Delete position from Redis when closed"""
