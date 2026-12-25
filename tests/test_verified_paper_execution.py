@@ -233,17 +233,17 @@ def test_continuation_exit_learns_cash_not_a_horizon_mark(tmp_path) -> None:
         )
         db.execute(
             """
-            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
-            VALUES ('DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','BUY',1,100,0.02,'t',?,?,? ,NULL,NULL)
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl,code_sha)
+            VALUES ('DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','BUY',1,100,0.02,'t',?,?,? ,NULL,NULL,?)
             """,
-            (now - 90, now - 80, "opp-ll"),
+            (now - 90, now - 80, "opp-ll", paper.current_paper_code_sha()),
         )
         db.execute(
             """
-            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
-            VALUES ('DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','SELL',1,99,0.02,'t',?,?,?,'DAY_V2_LEARNED_CONTINUATION',-1.04)
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl,code_sha)
+            VALUES ('DAY_V2','ETHUSDT','BTC_LEAD_LAG_CATCHUP','SELL',1,99,0.02,'t',?,?,?,'DAY_V2_LEARNED_CONTINUATION',-1.04,?)
             """,
-            (now - 40, now - 30, "opp-ll"),
+            (now - 40, now - 30, "opp-ll", paper.current_paper_code_sha()),
         )
         db.execute(
             "INSERT INTO paper_position_state(opportunity,engine_id,symbol,setup,lifecycle) VALUES (?,?,?,?,?)",
@@ -254,6 +254,10 @@ def test_continuation_exit_learns_cash_not_a_horizon_mark(tmp_path) -> None:
     assert rows[0]["price_basis"] == "executable_fill"
     assert rows[0]["horizon_counterfactual_net"] is None
     assert abs(rows[0]["net_return"] - (-1.04 / (100 + 0.02))) < 1e-9
+    with sqlite3.connect(runner.path) as db:
+        db.execute("UPDATE paper_trades SET code_sha=NULL")
+        db.commit()
+    assert paper._closed_paper_roundtrips(runner.path, now, None) == []
 
 
 def test_priority_json_backfills_a_missing_forecast(tmp_path) -> None:

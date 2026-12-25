@@ -905,11 +905,19 @@ def sync_historical_outcomes_to_role_learner(
                     if {"paper_trades", "paper_positions"} <= ptables:
                         rem_map = {r[0]: (int(r[1] or 0), float(r[2] or 0.0), str(r[3] or "")) for r in pconn.execute("SELECT opportunity, dust, quantity, exit_reason FROM paper_positions")}
                         by_opp: dict[str, list[tuple]] = {}
-                        for leg in pconn.execute("SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, exit_reason FROM paper_trades ORDER BY filled, id"):
+                        trade_cols = {r[1] for r in pconn.execute("PRAGMA table_info(paper_trades)")}
+                        sha_sql = ", code_sha" if "code_sha" in trade_cols else ", NULL"
+                        from backend.services.verified_paper_execution import current_paper_code_sha
+
+                        current_sha = current_paper_code_sha()
+                        for leg in pconn.execute(f"SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, exit_reason{sha_sql} FROM paper_trades ORDER BY filled, id"):
                             by_opp.setdefault(str(leg[0]), []).append(tuple(leg))
                         for opp, legs in by_opp.items():
                             tid = f"paper-close:{opp}"
                             if tid in existing or len(legs) < 2 or legs[0][1] != "BUY":
+                                continue
+                            buy_sha = str(legs[0][10] or "") if len(legs[0]) > 10 else ""
+                            if buy_sha != current_sha:
                                 continue
                             rem = rem_map.get(opp)
                             sym_u = _norm_symbol(legs[0][8])

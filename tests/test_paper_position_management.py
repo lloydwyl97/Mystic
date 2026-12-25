@@ -296,23 +296,27 @@ def _paper_book(path, *, exit_reason: str, exit_price: float, exit_pnl: float) -
         CREATE TABLE paper_decisions (opportunity TEXT, engine_id TEXT, symbol TEXT, setup TEXT, decision_at REAL, observed_at REAL, result TEXT);
         CREATE TABLE paper_trades (
             id INTEGER PRIMARY KEY, opportunity TEXT, side TEXT, quantity REAL, price REAL,
-            fee REAL, filled REAL, pnl REAL, engine_id TEXT, symbol TEXT, setup TEXT, exit_reason TEXT
+            fee REAL, filled REAL, pnl REAL, engine_id TEXT, symbol TEXT, setup TEXT, exit_reason TEXT,
+            code_sha TEXT
         );
         CREATE TABLE paper_position_state (opportunity TEXT, lifecycle TEXT, engine_id TEXT, symbol TEXT, setup TEXT, anchor REAL, atr_15m REAL, opened REAL);
         """
     )
     entry = 1_700_000_000.0
+    from backend.services.verified_paper_execution import current_paper_code_sha
+
+    sha = current_paper_code_sha()
     conn.execute(
         "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
         ("OPP", "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, entry, entry, "PAPER_FILLED"),
     )
     conn.execute(
-        "INSERT INTO paper_trades (opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup, exit_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        ("OPP", "BUY", 1.0, 100.0, 0.05, entry, None, "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, None),
+        "INSERT INTO paper_trades (opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup, exit_reason, code_sha) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("OPP", "BUY", 1.0, 100.0, 0.05, entry, None, "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, None, sha),
     )
     conn.execute(
-        "INSERT INTO paper_trades (opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup, exit_reason) VALUES (?,?,?,?,?,?,?,?,?,?,?)",
-        ("OPP", "SELL", 1.0, exit_price, 0.05, entry + 600.0, exit_pnl, "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, exit_reason),
+        "INSERT INTO paper_trades (opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup, exit_reason, code_sha) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
+        ("OPP", "SELL", 1.0, exit_price, 0.05, entry + 600.0, exit_pnl, "DAY_V2", "BTCUSDT", DAY_VERIFIED_LEAD_LAG_SETUP, exit_reason, sha),
     )
     conn.execute(
         "INSERT INTO paper_position_state VALUES (?,?,?,?,?,?,?,?)",

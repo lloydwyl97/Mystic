@@ -62,7 +62,11 @@ CREATE TABLE IF NOT EXISTS paper_positions(
 CREATE TABLE IF NOT EXISTS paper_trades(
     id INTEGER PRIMARY KEY, engine_id TEXT, symbol TEXT, setup TEXT, side TEXT, quantity REAL, price REAL, fee REAL,
     timestamp TEXT, submitted REAL, filled REAL, opportunity TEXT, exit_reason TEXT, pnl REAL,
-    counts_toward_realized INTEGER DEFAULT 1, is_synthetic INTEGER DEFAULT 0, mode TEXT DEFAULT 'paper'
+    counts_toward_realized INTEGER DEFAULT 1, is_synthetic INTEGER DEFAULT 0, mode TEXT DEFAULT 'paper',
+    code_sha TEXT
+);
+CREATE TABLE IF NOT EXISTS paper_code_epochs(
+    code_sha TEXT PRIMARY KEY, started_at REAL NOT NULL, recorded_at TEXT NOT NULL
 );
 CREATE INDEX IF NOT EXISTS idx_verified_paper_trades_opportunity_side ON paper_trades(opportunity,side);
 CREATE INDEX IF NOT EXISTS idx_verified_paper_trades_engine_id ON paper_trades(engine_id,id);
@@ -374,6 +378,44 @@ def _resolve_causal_mtf_context(
     return {}, 0.0
 
 
+def current_paper_code_sha() -> str:
+    from backend.services.strategy_version import current_code_sha
+
+    return str(current_code_sha() or "unknown")[:40]
+
+
+def _ensure_code_epoch(db) -> str:
+    """Open a fresh reading epoch when the running code SHA changes.
+
+    Prior fills stay on the ledger for cash and accounting. They are not
+    stamped with the new SHA, so they cannot be read as current-code results.
+    """
+    sha = current_paper_code_sha()
+    cols = {r[1] for r in db.execute("PRAGMA table_info(paper_trades)")}
+    if "code_sha" not in cols:
+        db.execute("ALTER TABLE paper_trades ADD COLUMN code_sha TEXT")
+    db.execute(
+        """
+        CREATE TABLE IF NOT EXISTS paper_code_epochs(
+            code_sha TEXT PRIMARY KEY, started_at REAL NOT NULL, recorded_at TEXT NOT NULL
+        )
+        """
+    )
+    now = time.time()
+    db.execute(
+        "INSERT OR IGNORE INTO paper_code_epochs(code_sha, started_at, recorded_at) VALUES (?,?,?)",
+        (sha, now, _iso(now)),
+    )
+    return sha
+
+
+def _trade_code_sha(db) -> str:
+    cols = {r[1] for r in db.execute("PRAGMA table_info(paper_trades)")}
+    if "code_sha" not in cols:
+        return ""
+    return current_paper_code_sha()
+
+
 def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path: Path | None = None) -> list[dict]:
     """Read-only scan of completed paper round-trips closed strictly before `before`."""
     if paper_path is None or not paper_path.is_file():
@@ -394,7 +436,10 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                     for pr in db.execute("SELECT opportunity FROM paper_positions"):
                         pos_map[str(pr[0])] = (0, 1.0, "")
             fills: dict[str, list[tuple]] = {}
-            for leg in db.execute("SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup FROM paper_trades ORDER BY filled, id"):
+            trade_cols = {r[1] for r in db.execute("PRAGMA table_info(paper_trades)")}
+            sha_sql = ", code_sha" if "code_sha" in trade_cols else ", NULL"
+            current_sha = current_paper_code_sha()
+            for leg in db.execute(f"SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup{sha_sql} FROM paper_trades ORDER BY filled, id"):
                 fills.setdefault(str(leg[0]), []).append(tuple(leg))
             from backend.services.paper_position_management import STRUCTURE_SETUPS, counts_for_fixed_horizon
 
@@ -403,6 +448,9 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 opp = str(drow[0])
                 legs = fills.get(opp) or []
                 if len(legs) < 2 or legs[0][1] != "BUY":
+                    continue
+                buy_sha = str(legs[0][10] or "") if len(legs[0]) > 10 else ""
+                if buy_sha != current_sha:
                     continue
                 last_fill = float(legs[-1][5] or 0.0)
                 if not (0.0 < last_fill < float(before)):
@@ -1118,6 +1166,7 @@ class VerifiedPaper:
             from backend.services.paper_position_management import ensure_position_tables
 
             ensure_position_tables(db)
+            _ensure_code_epoch(db)
             cols = {r[1] for r in db.execute("PRAGMA table_info(paper_execution_chain)")}
             if "entry_context_json" not in cols:
                 db.execute("ALTER TABLE paper_execution_chain ADD COLUMN entry_context_json TEXT")
@@ -1274,14 +1323,19 @@ class VerifiedPaper:
         # comparison-arm fill or a fill before the primary ledger commits.
         # The confirmed-fill backfill reads only the primary paper ledger.
         if not self.structural:
-            receipt = dict(
-                symbol=symbol, ts=observed_at,
-                bid=float(book.bids[0][0]), ask=float(book.asks[0][0]),
-                role="quote", source="paper_executable_quote",
-                bid_qty=_book_liquidity(book.bids), ask_qty=_book_liquidity(book.asks),
-                bid_levels=book.bids, ask_levels=book.asks,
-                book_age_sec=(float(freshness["book_age_ms"]) / 1000.0 if freshness.get("book_age_ms") is not None else None),
-            )
+            receipt = {
+                "symbol": symbol,
+                "ts": observed_at,
+                "bid": float(book.bids[0][0]),
+                "ask": float(book.asks[0][0]),
+                "role": "quote",
+                "source": "paper_executable_quote",
+                "bid_qty": _book_liquidity(book.bids),
+                "ask_qty": _book_liquidity(book.asks),
+                "bid_levels": book.bids,
+                "ask_levels": book.asks,
+                "book_age_sec": (float(freshness["book_age_ms"]) / 1000.0 if freshness.get("book_age_ms") is not None else None),
+            }
             pending = self._arrival_receipts.get()
             if pending is not None:
                 pending.append(receipt)
@@ -1299,10 +1353,10 @@ class VerifiedPaper:
         qty, price, fee, submitted, filled = fill
         cur = db.execute(
             """
-            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl)
-            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+            INSERT INTO paper_trades(engine_id,symbol,setup,side,quantity,price,fee,timestamp,submitted,filled,opportunity,exit_reason,pnl,code_sha)
+            VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)
         """,
-            (engine, symbol, setup, side, qty, price, fee, _iso(filled), submitted, filled, opportunity, reason, pnl),
+            (engine, symbol, setup, side, qty, price, fee, _iso(filled), submitted, filled, opportunity, reason, pnl, _trade_code_sha(db)),
         )
         return int(cur.lastrowid or 0)
 
@@ -1527,6 +1581,7 @@ class VerifiedPaper:
             if ask <= 0 or age is None or age > 30 or filters is None or filters.step_size <= 0:
                 result = "STALE_ASK_OR_MISSING_FILTERS"
             else:
+
                 def _read_budget():
                     with _connect(self.path, read_only=True) as db:
                         return self._budget(db, positions, engine, sig.symbol, ask, sig.atr_15m, filters, cfg)
@@ -1569,9 +1624,7 @@ class VerifiedPaper:
         decision_epoch = round(float(sig.bar_close_ts))
         strategy = PAPER_SERIES.get(sig.setup) or sig.setup
         pred_id = canonical_prediction_id(str(strategy), sig.symbol, decision_epoch)
-        sealed_at, model_digest, sealed_model = await asyncio.to_thread(
-            _lookup_sealed_forecast, self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch
-        )
+        sealed_at, model_digest, sealed_model = await asyncio.to_thread(_lookup_sealed_forecast, self.learning, PAPER_SERIES.get(sig.setup), sig.symbol, decision_epoch)
         decision_outcome = "PAPER_FILLED" if fill else result
 
         entry_ctx_dict: dict = {}
@@ -1580,6 +1633,7 @@ class VerifiedPaper:
                 sealed_mtf = sealed_model.get("mtf_context") if isinstance(sealed_model, dict) and isinstance(sealed_model.get("mtf_context"), dict) else None
                 market_mtf = {}
                 if sealed_mtf is None and self.market.is_file():
+
                     def _market_context():
                         with _connect(self.market, read_only=True) as mdb:
                             return _causal_mtf_from_db(mdb, float(decision_epoch) - 60.0)
@@ -1801,16 +1855,23 @@ class VerifiedPaper:
             if freshness["freshness_result"] != FRESHNESS_FRESH:
                 locked_engines.add(p["engine_id"])
                 continue
-            receipts.append({
-                "symbol": symbol, "ts": observed_at,
-                "bid": float(book.bids[0][0]), "ask": float(book.asks[0][0]),
-                "role": "quote", "engine": p["engine_id"],
-                "opportunity": p["opportunity"], "source": "paper_executable_quote",
-                "bid_qty": _book_liquidity(book.bids), "ask_qty": _book_liquidity(book.asks),
-                "bid_levels": tuple(tuple(level) for level in book.bids),
-                "ask_levels": tuple(tuple(level) for level in book.asks),
-                "book_age_sec": freshness["book_age_ms"] / 1000.0,
-            })
+            receipts.append(
+                {
+                    "symbol": symbol,
+                    "ts": observed_at,
+                    "bid": float(book.bids[0][0]),
+                    "ask": float(book.asks[0][0]),
+                    "role": "quote",
+                    "engine": p["engine_id"],
+                    "opportunity": p["opportunity"],
+                    "source": "paper_executable_quote",
+                    "bid_qty": _book_liquidity(book.bids),
+                    "ask_qty": _book_liquidity(book.asks),
+                    "bid_levels": tuple(tuple(level) for level in book.bids),
+                    "ask_levels": tuple(tuple(level) for level in book.asks),
+                    "book_age_sec": freshness["book_age_ms"] / 1000.0,
+                }
+            )
             mark = book.bids[0][0]
             low = min(mark, p["low"])
             try:

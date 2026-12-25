@@ -244,6 +244,8 @@ def test_missing_chain_is_rebuilt_once(tmp_path, monkeypatch):
     view = read_verified_paper_view(market)
     assert view["realized_pnl"] == -1.5
     assert view["sells"] == 1
+    assert view["current_code_realized_pnl"] == 0.0
+    assert view["current_code_sells"] == 0
 
 
 def test_provenance_does_not_touch_an_empty_sentinel_or_old_boundaries(tmp_path):
@@ -356,18 +358,25 @@ def test_verified_views_agree_with_positions_dust_and_fills(tmp_path, monkeypatc
             )
         db.execute("UPDATE paper_account SET cash=principal-100.42008 WHERE id=1")
     stale = {
-        "positions_count": 99, "sqlite_open_positions_count": 99, "slots_used": 99,
-        "slots_open": 0, "max_positions": 4, "active_position_market_value": 0,
-        "dust_by_coin": [{"symbol": "OLD"}], "performance_equity": 300, "equity_check": 400,
-        "exchange_equity": {"cash_usdt": "999"}, "gross_exchange_equity": 999,
-        "paper_realized_pnl": 123, "total_open_risk": 0, "open_risk_pct": 0,
+        "positions_count": 99,
+        "sqlite_open_positions_count": 99,
+        "slots_used": 99,
+        "slots_open": 0,
+        "max_positions": 4,
+        "active_position_market_value": 0,
+        "dust_by_coin": [{"symbol": "OLD"}],
+        "performance_equity": 300,
+        "equity_check": 400,
+        "exchange_equity": {"cash_usdt": "999"},
+        "gross_exchange_equity": 999,
+        "paper_realized_pnl": 123,
+        "total_open_risk": 0,
+        "open_risk_pct": 0,
     }
     status = apply_status_authority(stale, market)
     view = read_verified_paper_view(market)
     positions = verified_positions_payload(market, {})
-    dashboard = apply_dashboard_authority(
-        {"performance": {"trades": [{"symbol": "OLD"}]}}, market
-    )
+    dashboard = apply_dashboard_authority({"performance": {"trades": [{"symbol": "OLD"}]}}, market)
     performance = apply_performance_authority({"trades": [{"symbol": "OLD"}]}, market)
     for value in (status, positions["data"], dashboard["positions"]):
         assert value["positions_count"] == value["open_positions_count"] == value["sqlite_open_positions_count"] == 2

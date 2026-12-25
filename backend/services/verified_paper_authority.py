@@ -28,6 +28,65 @@ def _sqlite_file(path: Path) -> bool:
         return False
 
 
+def _current_code_reading(db) -> dict[str, Any]:
+    """Performance of fills opened by the running code only.
+
+    Lifetime realized PnL stays on the account for cash reconciliation.
+    Unstamped or prior-SHA fills are historical and are not current-code results.
+    """
+    from backend.services.verified_paper_execution import current_paper_code_sha
+
+    sha = current_paper_code_sha()
+    empty = {
+        "current_code_sha": sha,
+        "current_code_started_at": None,
+        "current_code_realized_pnl": 0.0,
+        "current_code_sells": 0,
+        "current_code_wins": 0,
+        "current_code_win_rate_pct": 0.0,
+        "current_code_buys": 0,
+        "lifetime_realized_pnl": None,
+    }
+    cols = {r[1] for r in db.execute("PRAGMA table_info(paper_trades)")}
+    if "code_sha" not in cols:
+        return empty
+    started = None
+    tables = {r[0] for r in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    if "paper_code_epochs" in tables:
+        row = db.execute("SELECT started_at FROM paper_code_epochs WHERE code_sha=?", (sha,)).fetchone()
+        if row is not None:
+            started = float(row[0])
+    buys = {str(row[0]) for row in db.execute("SELECT opportunity FROM paper_trades WHERE side='BUY' AND code_sha=?", (sha,))}
+    sells = 0
+    wins = 0
+    realized = 0.0
+    if buys:
+        placeholders = ",".join("?" for _ in buys)
+        for (pnl,) in db.execute(
+            f"""
+            SELECT pnl FROM paper_trades
+            WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0
+              AND opportunity IN ({placeholders})
+            """,
+            tuple(buys),
+        ):
+            sells += 1
+            value = float(pnl or 0.0)
+            realized += value
+            if value > 0:
+                wins += 1
+    return {
+        "current_code_sha": sha,
+        "current_code_started_at": started,
+        "current_code_realized_pnl": realized,
+        "current_code_sells": sells,
+        "current_code_wins": wins,
+        "current_code_win_rate_pct": round(wins / sells * 100.0, 1) if sells else 0.0,
+        "current_code_buys": len(buys),
+        "lifetime_realized_pnl": None,
+    }
+
+
 def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     """Read-only view of the verified paper book. None when the ledger is absent."""
     from backend.config.trading_economics import TAKER_FEE
@@ -47,6 +106,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         buys = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='BUY'").fetchone()[0] or 0)
         sells = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0").fetchone()[0] or 0)
         wins = int(db.execute("SELECT COUNT(*) FROM paper_trades WHERE side='SELL' AND COALESCE(counts_toward_realized,1)=1 AND COALESCE(is_synthetic,0)=0 AND pnl>0").fetchone()[0] or 0)
+        current_code = _current_code_reading(db)
         positions = [dict(row) for row in VerifiedPaper._positions(db)]
         today = {
             row["engine_id"]: dict(row)
@@ -124,6 +184,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         "sells": sells,
         "winning_sells": wins,
         "losing_sells": sells - wins,
+        **current_code,
         "active_positions": len(active),
         "dust_positions": len(dust),
         "dust_market_value": sum(row["net_liquidatable_value"] for row in rows if row["dust"]),
@@ -255,8 +316,10 @@ def _position_summary(view: dict[str, Any]) -> dict[str, Any]:
         "dust_market_value": view["dust_market_value"],
         "dust_by_coin": [
             {
-                "symbol": row["symbol"], "engine_id": row["engine_id"],
-                "quantity": row["quantity"], "executable_bid": row["current_price"],
+                "symbol": row["symbol"],
+                "engine_id": row["engine_id"],
+                "quantity": row["quantity"],
+                "executable_bid": row["current_price"],
                 "dust_market_value": row["net_liquidatable_value"],
                 "gross_market_value": row["market_value"],
                 "estimated_liquidation_cost": row["estimated_liquidation_cost"],
@@ -327,6 +390,12 @@ def verified_display_context(market_path: str | Path) -> dict[str, Any] | None:
             "lifetime_account_pnl_usd": round(equity - principal, 2),
             "realized_pnl": round(realized, 2),
             "visible_history_realized_pnl": round(realized, 2),
+            "current_code_sha": view.get("current_code_sha"),
+            "current_code_started_at": view.get("current_code_started_at"),
+            "current_code_realized_pnl": round(float(view.get("current_code_realized_pnl") or 0.0), 2),
+            "current_code_win_rate_pct": float(view.get("current_code_win_rate_pct") or 0.0),
+            "current_code_sells": int(view.get("current_code_sells") or 0),
+            "current_code_buys": int(view.get("current_code_buys") or 0),
             "unrealized_pnl": round(unrealized, 2),
             "history_incomplete": abs(equity - pnl_equity) >= 0.01,
             "performance_equity_usd": round(pnl_equity, 2),
@@ -341,10 +410,10 @@ def verified_display_context(market_path: str | Path) -> dict[str, Any] | None:
             "today_scalp_win_rate_pct": round(scalp.get("wins", 0) / scalp["sells"] * 100.0, 1) if scalp.get("sells") else 0.0,
             "today_scalp_realized_pnl": round(scalp.get("pnl", 0.0), 2),
             "win_rate_basis": "net_pnl_after_fees",
-            "current_run_available": False,
-            "current_run_start": None,
-            "current_run_note": "No separate process-run marker in the verified paper book.",
-            "note": "Verified PAPER account includes both engines. Today's DAY and SCALP SELL results are separate; historical diagnostics retain their original book.",
+            "current_run_available": True,
+            "current_run_start": view.get("current_code_started_at"),
+            "current_run_note": "Current-code reading uses only fills opened by the running code SHA. Prior-code fills stay on the account ledger and are not treated as fresh results.",
+            "note": "Verified PAPER account includes both engines. Lifetime realized PnL is the account ledger. Current-code PnL and win rate exclude earlier code.",
         },
     }
 
@@ -379,10 +448,7 @@ def verified_risk_view(view: dict[str, Any], *, max_risk_pct: float | None = Non
         "total_open_risk_pct": risk,
         "max_risk_pct": max_risk_pct,
         "risk_cap_remaining_pct": max_risk_pct if risk == 0.0 else None,
-        "position_risks": [
-            {"symbol": row["symbol"], "engine_id": row["engine_id"], "risk_usd": None, "risk_pct": None}
-            for row in view["position_rows"] if not row["dust"]
-        ],
+        "position_risks": [{"symbol": row["symbol"], "engine_id": row["engine_id"], "risk_usd": None, "risk_pct": None} for row in view["position_rows"] if not row["dust"]],
         "risk_measurement": "flat" if risk == 0.0 else "verified_paper_stop_risk_not_measured",
     }
 
