@@ -19,6 +19,8 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          git fetch --no-tags --depth=1 origin 9b240fa5525f3fe2ae3673e95ada44ae71e69bbb
+          git cat-file -e 9b240fa5525f3fe2ae3673e95ada44ae71e69bbb^{commit}
           sudo apt-get update -qq
           sudo apt-get install -y redis-server iproute2
           python -m venv "${RUNNER_TEMP}/mystic-venv"
