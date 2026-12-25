@@ -278,6 +278,9 @@ async def main() -> None:
         threading.Thread(target=_verified_paper_counterfactual_loop, name="paper-counterfactual", daemon=True).start()
         asyncio.ensure_future(_autonomous_strategy_research_loop())
         threading.Thread(target=_verified_action_economics_loop, name="verified-action-economics", daemon=True).start()
+        from backend.services.autonomous_research.verified_quote_capture import run_quote_capture
+
+        threading.Thread(target=run_quote_capture, name="verified-quote-capture", daemon=True).start()
         while True:
             await asyncio.sleep(60)
     except KeyboardInterrupt:

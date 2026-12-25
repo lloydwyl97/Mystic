@@ -126,6 +126,8 @@ def publish_ws_depth(
     bids: list[list[float]],
     asks: list[list[float]],
     last_update_id: int | None = None,
+    *,
+    source_received_at: float | None = None,
 ) -> None:
     """Publish the live depth20@100ms book for SCALP fills (runner is another process).
 
@@ -144,6 +146,7 @@ def publish_ws_depth(
         payload = json.dumps(
             {
                 "fetched_at": time.time(),
+                "source_received_at": source_received_at,
                 "bids": bids,
                 "asks": asks,
                 "source": "websocket",

@@ -11,6 +11,7 @@ import json
 import logging
 import os
 import socket
+import time
 from typing import Any
 
 # Force IPv4 only for Binance US (required) — shared bootstrap patch.
@@ -122,7 +123,7 @@ class OrderBookCollector:
                 # per stream. Processing every snapshot in order falls behind in busy
                 # markets: old books get published with a fresh timestamp, and the
                 # undrained socket delays keepalive pongs until the connection drops (1011).
-                latest: dict[str, str] = {}
+                latest: dict[str, tuple[str, float]] = {}
                 ready = asyncio.Event()
                 worker = asyncio.create_task(self._process_latest(latest, ready), name="order_book_collector:process_latest")
                 try:
@@ -137,7 +138,7 @@ class OrderBookCollector:
                         self.stats["messages_received"] += 1
                         if stream in latest:
                             self.stats["snapshots_superseded"] += 1
-                        latest[stream] = message
+                        latest[stream] = (message, time.time())
                         ready.set()
                 finally:
                     worker.cancel()
@@ -152,19 +153,19 @@ class OrderBookCollector:
             logger.warning("WebSocket error: %s, reconnecting", err_msg)
             raise
 
-    async def _process_latest(self, latest: dict[str, str], ready: asyncio.Event) -> None:
+    async def _process_latest(self, latest: dict[str, tuple[str, float]], ready: asyncio.Event) -> None:
         while True:
             await ready.wait()
             ready.clear()
             while latest:
-                _stream, message = latest.popitem()
+                _stream, (message, received_at) = latest.popitem()
                 try:
-                    await self._process_message(message)
+                    await self._process_message(message, source_received_at=received_at)
                 except Exception as e:
                     logger.debug(f"Error processing message: {e}")
                     self.stats["errors"] += 1
 
-    async def _process_message(self, message: str) -> None:
+    async def _process_message(self, message: str, *, source_received_at: float | None = None) -> None:
         """
         Process order book update message from Binance
 
@@ -222,7 +223,8 @@ class OrderBookCollector:
             with contextlib.suppress(Exception):
                 from backend.services.binance_scalp.market_reader import publish_ws_depth
 
-                publish_ws_depth(symbol, top_bids, top_asks, last_update_id=last_update_id)
+                publish_ws_depth(symbol, top_bids, top_asks, last_update_id=last_update_id,
+                                 source_received_at=source_received_at)
 
             self.stats["order_books_processed"] += 1
             await self._heartbeat_throttled(symbol)

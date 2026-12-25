@@ -21,6 +21,11 @@ from typing import Any
 import numpy as np
 
 from backend.services.autonomous_research.counterfactual_learning import sealed_forecast_digest
+from backend.services.autonomous_research.verified_quote_capture import (
+    SOURCE as WS_QUOTE_SOURCE,
+    _five_levels,
+    qualified_metadata,
+)
 
 ENGINES = ("DAY_V2", "SCALP_V2")
 SYMBOLS = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
@@ -431,13 +436,24 @@ def _exit_followthrough(paper, market, base, counts, as_of):
         return None
     # Independent market-wide book sampler only, no later position-selected
     # observations or structural comparator fill. First terminal quote, not best.
-    quotes = market.execute(
-        """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json
+    quotes = list(market.execute(
+        """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json,book_source
            FROM decision_book_tape WHERE symbol=? AND book_source='paper_executable_quote'
              AND engine='' AND selected_action='quote' AND ts_utc>=? AND ts_utc<=?
            ORDER BY ts_utc,id""",
         (symbol, _iso(stamp), _iso(deadline)),
-    )
+    ))
+    # Dedicated research tape: no existing active feature reader sees these
+    # added records. Old databases without the new table retain old semantics.
+    if market.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_ws_quote_tape'").fetchone():
+        quotes.extend(market.execute(
+            """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json,book_source
+               FROM verified_ws_quote_tape WHERE symbol=? AND book_source=?
+                 AND engine='' AND selected_action='quote' AND ts_utc>=? AND ts_utc<=?
+               ORDER BY ts_utc,id""",
+            (symbol, WS_QUOTE_SOURCE, _iso(stamp), _iso(deadline)),
+        ))
+        quotes.sort(key=lambda q: (q["ts_utc"], q["book_source"]))
     proceeds = base["proceeds"]
     if not math.isfinite(proceeds) or proceeds <= 0:
         counts["invalid_actual_proceeds"] += 1
@@ -452,6 +468,7 @@ def _exit_followthrough(paper, market, base, counts, as_of):
     anchor = anchor if anchor is not None and anchor > 0 else None
     anchor_crossed = False
     path_flags = set()
+    ws_last_id, ws_samples = 0, 0
     for q in quotes:
         clock, age = _clock(q["ts_utc"]), _num(q["book_age_sec"])
         bid, ask = _num(q["best_bid"]), _num(q["best_ask"])
@@ -462,10 +479,26 @@ def _exit_followthrough(paper, market, base, counts, as_of):
         if clock - previous > FOLLOWTHROUGH_MAX_GAP:
             path_flags.add("sampling_gap")
         previous = clock
+        source_valid = False
+        if age is not None and q["book_source"] == WS_QUOTE_SOURCE:
+            update_id = qualified_metadata(q["extras_json"], symbol=symbol, observed=clock,
+                                           age=age, last_id=ws_last_id)
+            try:
+                levels = json.loads(q["levels_json"])
+                bids = _five_levels(levels.get("bids"), bids=True)
+                asks = _five_levels(levels.get("asks"), bids=False)
+                source_valid = (update_id is not None and bids is not None and asks is not None
+                                and bids[0][0] == bid and asks[0][0] == ask)
+            except (ValueError, TypeError, AttributeError):
+                source_valid = False
+            if source_valid:
+                ws_last_id = update_id
+        elif q["book_source"] == "paper_executable_quote":
+            source_valid = q["extras_json"] == f"paper_executable_quote||quote|{_iso(clock)}"
         if (
             age is None or not 0 <= age <= MAX_AGE
             or bid is None or ask is None or not 0 < bid <= ask
-            or q["extras_json"] != f"paper_executable_quote||quote|{_iso(clock)}"
+            or not source_valid
         ):
             if is_terminal:
                 counts["terminal_invalid_quote"] += 1
@@ -491,6 +524,7 @@ def _exit_followthrough(paper, market, base, counts, as_of):
             path_flags.add("invalid_intermediate_liquidation")
             continue
         n += 1
+        ws_samples += int(q["book_source"] == WS_QUOTE_SOURCE)
         minimum = min(minimum, value)
         maximum = max(maximum, value)
         anchor_crossed |= anchor is not None and bid < anchor
@@ -507,7 +541,7 @@ def _exit_followthrough(paper, market, base, counts, as_of):
     return {
         "decision": stamp, "symbol": symbol, "incremental_net_bps": 10000 * (terminal - proceeds) / proceeds,
         "incremental_net_usd": terminal - proceeds, "observed_min_bps": 10000 * (minimum - proceeds) / proceeds,
-        "observed_max_bps": 10000 * (maximum - proceeds) / proceeds, "sample_count": n,
+        "observed_max_bps": 10000 * (maximum - proceeds) / proceeds, "sample_count": n, "ws_sample_count": ws_samples,
         "anchor_observable": anchor is not None, "observed_bid_below_anchor": anchor_crossed, "path_complete": not path_flags,
     }
 
@@ -519,6 +553,8 @@ def _followthrough_stats(rows):
             "observed": n,
             "complete_sampled_paths": sum(r["path_complete"] for r in group),
             "terminal_only": sum(not r["path_complete"] for r in group),
+            "with_certified_ws_samples": sum(r.get("ws_sample_count", 0)>0 for r in group),
+            "certified_ws_sample_count": sum(r.get("ws_sample_count",0) for r in group),
             "mean_incremental_net_bps": float(np.mean([r["incremental_net_bps"] for r in group])) if n else None,
             "mean_sampled_downside_bps": float(np.mean([r["observed_min_bps"] for r in group])) if n else None,
             "positive": sum(r["incremental_net_bps"] > 0 for r in group),
