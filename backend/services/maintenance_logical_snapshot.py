@@ -50,9 +50,7 @@ def _literal(kind: bytes, value) -> str:
 
 
 def _inventory(conn: sqlite3.Connection) -> tuple[list[tuple], list[str]]:
-    objects = conn.execute(
-        "SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid"
-    ).fetchall()
+    objects = conn.execute("SELECT type,name,sql FROM sqlite_schema WHERE sql IS NOT NULL ORDER BY rowid").fetchall()
     table_list = {r[1]: r for r in conn.execute("PRAGMA main.table_list")}
     tables, trailing = [], []
     for kind, name, sql in objects:
@@ -95,7 +93,7 @@ def _atomic_json(path: Path, payload: dict) -> None:
     try:
         with open(tmp, "x", encoding="utf-8") as out:
             owned = True
-            os.chmod(tmp, 0o600)
+            tmp.chmod(0o600)
             json.dump(payload, out, sort_keys=True, indent=2, allow_nan=False)
             out.flush()
             os.fsync(out.fileno())
@@ -123,8 +121,7 @@ def _stream_check(path: Path, digest: str, size: int, guard) -> None:
         raise OSError("logical backup gzip round-trip mismatch")
 
 
-def capture(db: Path, directory: Path, *, now: datetime, reserve: int,
-            source_reserve: int, max_seconds: float = MAX_SECONDS) -> dict:
+def capture(db: Path, directory: Path, *, now: datetime, reserve: int, source_reserve: int, max_seconds: float = MAX_SECONDS) -> dict:
     """Capture without touching any existing physical or logical restore point."""
     if now.tzinfo is None or max_seconds <= 0:
         raise ValueError("invalid snapshot clock or deadline")
@@ -185,14 +182,15 @@ def capture(db: Path, directory: Path, *, now: datetime, reserve: int,
             conn.text_factory = bytes
             with open(partial, "xb") as raw:
                 owned_partial = True
-                os.chmod(partial, 0o600)
+                partial.chmod(0o600)
                 with gzip.GzipFile(fileobj=raw, mode="wb", compresslevel=6, mtime=0) as zipped:
+
                     def emit(statement: str):
                         nonlocal size
                         data = (statement.rstrip() + ";\n").encode("utf-8")
                         for offset in range(0, len(data), CHUNK):
                             guard(force=False)
-                            block = data[offset:offset + CHUNK]
+                            block = data[offset : offset + CHUNK]
                             zipped.write(block)
                             digest.update(block)
                             size += len(block)
@@ -228,13 +226,21 @@ def capture(db: Path, directory: Path, *, now: datetime, reserve: int,
         _stream_check(partial, digest.hexdigest(), size, guard)
         guard()
         manifest = {
-            "format": FORMAT, "name": final.name, "source": str(db),
+            "format": FORMAT,
+            "name": final.name,
+            "source": str(db),
             "created_utc": now.astimezone(UTC).isoformat(),
-            "source_integrity": "ok", "stream_roundtrip_verified": True,
-            "restore_verified": False, "sha256_uncompressed": digest.hexdigest(),
-            "uncompressed_bytes": size, "compressed_bytes": partial.stat().st_size,
-            "tables": counts, "encoding": encoding, "user_version": user_version,
-            "application_id": application_id, "source_database_bytes": source_database_bytes,
+            "source_integrity": "ok",
+            "stream_roundtrip_verified": True,
+            "restore_verified": False,
+            "sha256_uncompressed": digest.hexdigest(),
+            "uncompressed_bytes": size,
+            "compressed_bytes": partial.stat().st_size,
+            "tables": counts,
+            "encoding": encoding,
+            "user_version": user_version,
+            "application_id": application_id,
+            "source_database_bytes": source_database_bytes,
         }
         # Never overwrite an older successful artifact. Manifest publication
         # happens after the data; an orphan stream is not a verified backup.
@@ -242,10 +248,16 @@ def capture(db: Path, directory: Path, *, now: datetime, reserve: int,
         partial.unlink()
         owned_partial = False
         _atomic_json(manifest_path, manifest)
-        return {"status": "supplemental_captured", "path": str(final),
-                "manifest": str(manifest_path), "bytes": manifest["compressed_bytes"],
-                "source_integrity": "ok", "stream_roundtrip_verified": True,
-                "restore_verified": False, "table_count": len(counts)}
+        return {
+            "status": "supplemental_captured",
+            "path": str(final),
+            "manifest": str(manifest_path),
+            "bytes": manifest["compressed_bytes"],
+            "source_integrity": "ok",
+            "stream_roundtrip_verified": True,
+            "restore_verified": False,
+            "table_count": len(counts),
+        }
     except (OSError, ValueError, sqlite3.Error, TimeoutError) as exc:
         return {"status": "supplemental_failed", "error": str(exc)[:250], "restore_verified": False}
     finally:
@@ -306,9 +318,11 @@ def restore_to_new_file(archive: Path, destination: Path, *, reserve: int = 2 * 
             for table, expected in manifest["tables"].items():
                 if conn.execute(f"SELECT count(*) FROM {_identifier(table)}").fetchone()[0] != expected:
                     raise ValueError(f"restored row count differs: {table}")
-            if (conn.execute("PRAGMA user_version").fetchone()[0] != manifest["user_version"]
+            if (
+                conn.execute("PRAGMA user_version").fetchone()[0] != manifest["user_version"]
                 or conn.execute("PRAGMA application_id").fetchone()[0] != manifest["application_id"]
-                or conn.execute("PRAGMA encoding").fetchone()[0] != manifest["encoding"]):
+                or conn.execute("PRAGMA encoding").fetchone()[0] != manifest["encoding"]
+            ):
                 raise ValueError("restored database metadata differs")
             conn.execute("PRAGMA journal_mode=DELETE")
         with open(partial, "rb") as out:
@@ -321,9 +335,7 @@ def restore_to_new_file(archive: Path, destination: Path, *, reserve: int = 2 * 
             Path(str(partial) + suffix).unlink(missing_ok=True)
 
 
-def scheduled_fallback(db: Path, directory: Path, *, now: datetime,
-                       cadence_hours: float, reserve: int, source_reserve: int,
-                       dry_run: bool) -> dict:
+def scheduled_fallback(db: Path, directory: Path, *, now: datetime, cadence_hours: float, reserve: int, source_reserve: int, dry_run: bool) -> dict:
     """Respect existing backup cadence, including unsuccessful attempts."""
     if directory.is_symlink():
         return {"status": "supplemental_failed", "error": "logical snapshot directory is a symlink"}

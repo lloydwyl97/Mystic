@@ -33,8 +33,14 @@ def _report(now):
         "prospective_since": job.PROSPECTIVE_SINCE,
         "authority_changed": False,
         "promotion_supported": False,
-        "early_sell_followthrough": {"promotion_supported": False, "authority_changed": False, "per_engine": {
-            engine: {cohort: {"observed": 0, "complete_sampled_paths": 0, "terminal_only": 0, "mean_incremental_net_bps": None} for cohort in ("development", "prospective")} for engine in econ.ENGINES}},
+        "early_sell_followthrough": {
+            "promotion_supported": False,
+            "authority_changed": False,
+            "per_engine": {
+                engine: {cohort: {"observed": 0, "complete_sampled_paths": 0, "terminal_only": 0, "mean_incremental_net_bps": None} for cohort in ("development", "prospective")}
+                for engine in econ.ENGINES
+            },
+        },
         "prospective_per_engine": {engine: dict.fromkeys(("BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD"), head) for engine in econ.ENGINES},
     }
 
@@ -43,14 +49,16 @@ def test_durable_report_only_new_evidence_after_cadence(tmp_path, monkeypatch):
     paper = _paper(tmp_path / "paper.db")
     report = tmp_path / "logs" / "research" / "report.json"
     calls = []
+
     def run(args, **kwargs):
         calls.append((args, kwargs))
-        now = datetime.fromisoformat(args[args.index("--as-of")+1]).timestamp()
+        now = datetime.fromisoformat(args[args.index("--as-of") + 1]).timestamp()
         return SimpleNamespace(stdout=json.dumps(_report(now)))
+
     monkeypatch.setattr(job.subprocess, "run", run)
     monkeypatch.setenv("SECRET_TEST_TOKEN", "sensitive")
     assert job.run_due(paper, paper, report, START)["status"] == "completed"
-    assert job.run_due(paper, paper, report, START+1)["status"] == "not_due"
+    assert job.run_due(paper, paper, report, START + 1)["status"] == "not_due"
     later = START + job.REPORT_INTERVAL_SEC + 1
     assert job.run_due(paper, paper, report, later)["status"] == "unchanged"
     with sqlite3.connect(paper) as db:
@@ -75,6 +83,7 @@ def test_failure_keeps_previous_report_and_can_retry(tmp_path, monkeypatch, fail
     later = START + job.REPORT_INTERVAL_SEC + 1
     with sqlite3.connect(paper) as db:
         db.execute("INSERT INTO paper_forecast_error_log VALUES(?,?)", (later, "x"))
+
     def fail(*a, **kw):
         if failure == "timeout":
             raise subprocess.TimeoutExpired("evaluator", 1)
@@ -86,6 +95,7 @@ def test_failure_keeps_previous_report_and_can_retry(tmp_path, monkeypatch, fail
         elif failure == "invalid":
             return SimpleNamespace(stdout="bad json")
         return SimpleNamespace(stdout=json.dumps(r))
+
     monkeypatch.setattr(job.subprocess, "run", fail)
     with pytest.raises((ValueError, subprocess.TimeoutExpired)):
         job.run_due(paper, paper, report, later)
@@ -95,16 +105,27 @@ def test_failure_keeps_previous_report_and_can_retry(tmp_path, monkeypatch, fail
 
 
 def _row(i, decision, available=None):
-    return {"id": str(i), "symbol": "BTCUSDT", "engine": "DAY_V2", "decision": decision,
-            "label": decision + 10, "available": decision+11 if available is None else available,
-            "target": .01 if i % 2 else -.01, "incumbent": .001, "base": 0.,
-            "features": [float(i % 3), 1.], "entry": decision, "exit": decision+10,
-            "cost": 10., "proceeds": 10.1}
+    return {
+        "id": str(i),
+        "symbol": "BTCUSDT",
+        "engine": "DAY_V2",
+        "decision": decision,
+        "label": decision + 10,
+        "available": decision + 11 if available is None else available,
+        "target": 0.01 if i % 2 else -0.01,
+        "incumbent": 0.001,
+        "base": 0.0,
+        "features": [float(i % 3), 1.0],
+        "entry": decision,
+        "exit": decision + 10,
+        "cost": 10.0,
+        "proceeds": 10.1,
+    }
 
 
 def test_forward_training_clock_stable_and_only_post_freeze_scored(tmp_path, monkeypatch):
     paper = _paper(tmp_path / "paper.db")
-    prior = [_row(i, START - 2*86400 + (i//12)*86400 + (i%12)*60) for i in range(24)]
+    prior = [_row(i, START - 2 * 86400 + (i // 12) * 86400 + (i % 12) * 60) for i in range(24)]
     # It would be available at the first eligible observation but not at midnight.
     prior.append(_row(30, START - 60, START + 5))
     early = _row(35, START + 10)
@@ -117,7 +138,7 @@ def test_forward_training_clock_stable_and_only_post_freeze_scored(tmp_path, mon
     assert later_only[-1]["calibrated"] == pytest.approx(before_prediction)
     cohorts = {engine: {h: rows if h == "BUY_actual" and engine == "DAY_V2" else [] for h in ("BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD")} for engine in econ.ENGINES}
     monkeypatch.setattr(econ, "collect", lambda *_: (cohorts, {}))
-    report = econ.evaluate(paper, paper, START+200, START+50)
+    report = econ.evaluate(paper, paper, START + 200, START + 50)
     forward = report["prospective_per_engine"]["DAY_V2"]["BUY_actual"]
     assert forward["eligible"] == forward["scored"] == 1
     assert report["prospective_observed_entry_cohort_account"]["always"]["entries"] == 1
@@ -137,9 +158,6 @@ def test_learning_scheduler_does_not_depend_on_event_loop():
     assert isinstance(loop, ast.FunctionDef)
     assert not any(isinstance(n, ast.Await) for n in ast.walk(loop))
     startup = next(node for node in tree.body if getattr(node, "name", None) == "main")
-    thread = next(n for n in ast.walk(startup) if isinstance(n, ast.Call) and any(
-        kw.arg == "target" and isinstance(kw.value, ast.Name) and kw.value.id == loop.name for kw in n.keywords
-    ))
+    thread = next(n for n in ast.walk(startup) if isinstance(n, ast.Call) and any(kw.arg == "target" and isinstance(kw.value, ast.Name) and kw.value.id == loop.name for kw in n.keywords))
     assert isinstance(thread.func, ast.Attribute) and thread.func.attr == "Thread"
     assert any(kw.arg == "daemon" and isinstance(kw.value, ast.Constant) and kw.value.value is True for kw in thread.keywords)
-

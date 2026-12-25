@@ -177,7 +177,10 @@ def test_continuation_targets_incremental_full_depth_cash_not_entry_pnl():
 
 def test_new_simulated_receipts_use_original_observation_and_priority():
     from backend.services.autonomous_research.counterfactual_learning import (
-        _clean_levels, _new_receipt_provenance, _receipt_entry_time, entry_quote_time,
+        _clean_levels,
+        _new_receipt_provenance,
+        _receipt_entry_time,
+        entry_quote_time,
     )
     from backend.services.autonomous_research.verified_action_economics import _receipt_qualified_unfilled
 
@@ -185,20 +188,24 @@ def test_new_simulated_receipts_use_original_observation_and_priority():
     assert _receipt_entry_time(100, 115, 119) == 119
     assert _clean_levels([[100, 1], [100, 2]], buy=True) == []
     assert _clean_levels([[100, 1], [101, 2]], buy=False) == []
-    target = (61.875 * .999 - 62.5625) / 62.5625
+    target = (61.875 * 0.999 - 62.5625) / 62.5625
     clocks = [100.0, 119.0, 115.0, 3720.0, 3780.0]
-    timing = {"entry_reference_at": 119.0, "entry_quote_at": 118.0,
-              "entry_book_age_sec": .5, "exit_quote_at": 3720.0,
-              "exit_book_age_sec": .1, "entry_avg_ask": 100.0,
-              "quantity": .625, "exit_avg_bid": 99.0,
-              "entry_fee": .0625, "fee_rate": .001}
-    record = {"horizon_sec": 3600, "learning_provenance_json": _new_receipt_provenance(
-        target, "size_executable_quote", 3720., 3780., timing, 115., 119.)}
+    timing = {
+        "entry_reference_at": 119.0,
+        "entry_quote_at": 118.0,
+        "entry_book_age_sec": 0.5,
+        "exit_quote_at": 3720.0,
+        "exit_book_age_sec": 0.1,
+        "entry_avg_ask": 100.0,
+        "quantity": 0.625,
+        "exit_avg_bid": 99.0,
+        "entry_fee": 0.0625,
+        "fee_rate": 0.001,
+    }
+    record = {"horizon_sec": 3600, "learning_provenance_json": _new_receipt_provenance(target, "size_executable_quote", 3720.0, 3780.0, timing=timing, observed=115.0, priority=119.0)}
     assert _receipt_qualified_unfilled(record, clocks, target)
-    for changed in ({"entry_reference_at": 100}, {"entry_quote_at": 120},
-                    {"exit_book_age_sec": -1}, {"quantity": .5}, {"entry_book_age_sec": float("inf")}):
-        record["learning_provenance_json"] = _new_receipt_provenance(
-            target, "size_executable_quote", 3720., 3780., dict(timing, **changed), 115., 119.)
+    for changed in ({"entry_reference_at": 100}, {"entry_quote_at": 120}, {"exit_book_age_sec": -1}, {"quantity": 0.5}, {"entry_book_age_sec": float("inf")}):
+        record["learning_provenance_json"] = _new_receipt_provenance(target, "size_executable_quote", 3720.0, 3780.0, timing=dict(timing, **changed), observed=115.0, priority=119.0)
         assert not _receipt_qualified_unfilled(record, clocks, target)
     record["learning_provenance_json"] = None
     assert not _receipt_qualified_unfilled(record, clocks, target)
@@ -212,12 +219,14 @@ def test_closed_legs_do_not_cross_engine_or_symbol_identity():
     db.execute("""CREATE TABLE paper_trades(id INTEGER, opportunity TEXT, engine_id TEXT,
         symbol TEXT, side TEXT, quantity REAL, price REAL, fee REAL, filled REAL,
         pnl REAL, mode TEXT, is_synthetic INTEGER, counts_toward_realized INTEGER)""")
-    db.executemany("INSERT INTO paper_trades VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)", [
-        (1, "o", "DAY_V2", "BTCUSDT", "BUY", 1, 100, 0, 100, 0, "paper", 0, 1),
-        (2, "o", "DAY_V2", "BTCUSDT", "SELL", 1, 101, 0, 200, 1, "paper", 0, 1),
-    ])
-    r = {"opportunity": "o", "engine_id": "DAY_V2", "symbol": "BTCUSDT",
-         "closed_at": 200.0, "realized_net": .01}
+    db.executemany(
+        "INSERT INTO paper_trades VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+        [
+            (1, "o", "DAY_V2", "BTCUSDT", "BUY", 1, 100, 0, 100, 0, "paper", 0, 1),
+            (2, "o", "DAY_V2", "BTCUSDT", "SELL", 1, 101, 0, 200, 1, "paper", 0, 1),
+        ],
+    )
+    r = {"opportunity": "o", "engine_id": "DAY_V2", "symbol": "BTCUSDT", "closed_at": 200.0, "realized_net": 0.01}
     assert _closed_legs(db, r) is not None
     db.execute("UPDATE paper_trades SET symbol='ETHUSDT' WHERE id=2")
     assert _closed_legs(db, r) is None

@@ -175,7 +175,11 @@ def record_bar_hold_observation(
 
 
 def sealed_forecast_digest(
-    conn: sqlite3.Connection, opportunity: str, engine_id: str, symbol: str, predicted_net: float | None,
+    conn: sqlite3.Connection,
+    opportunity: str,
+    engine_id: str,
+    symbol: str,
+    predicted_net: float | None,
 ) -> str | None:
     """Attribute a forecast only to its exact sealed and filled decision.
 
@@ -526,16 +530,20 @@ def _hypothetical_outcome(
                 net = _quote_net(walked[0], exit_px, quantity=walked[1], entry_fee=entry_fee)
                 if net is not None:
                     if timing is not None:
-                        timing.update({
-                            "entry_reference_at": float(decision_ts),
-                            "entry_quote_at": quote.get("ts"),
-                            "entry_book_age_sec": quote.get("book_age_sec"),
-                            "exit_quote_at": float(depth["ts"]),
-                            "exit_book_age_sec": depth.get("book_age_sec"),
-                            "entry_avg_ask": walked[0], "quantity": walked[1],
-                            "exit_avg_bid": exit_px, "entry_fee": entry_fee,
-                            "fee_rate": float(TAKER_FEE),
-                        })
+                        timing.update(
+                            {
+                                "entry_reference_at": float(decision_ts),
+                                "entry_quote_at": quote.get("ts"),
+                                "entry_book_age_sec": quote.get("book_age_sec"),
+                                "exit_quote_at": float(depth["ts"]),
+                                "exit_book_age_sec": depth.get("book_age_sec"),
+                                "entry_avg_ask": walked[0],
+                                "quantity": walked[1],
+                                "exit_avg_bid": exit_px,
+                                "entry_fee": entry_fee,
+                                "fee_rate": float(TAKER_FEE),
+                            }
+                        )
                     return float(net), float(depth["ts"]), SIZE_EXECUTABLE_BASIS
             touch = _quote_net(entry, float(depth["bid"]), quantity=quantity, entry_fee=entry_fee)
             if touch is not None:
@@ -622,24 +630,32 @@ def _priority_receipt(conn, opportunity, engine, signal):
         return None
 
 
-def _new_receipt_provenance(net, basis, label, available, timing, observed, priority):
+def _new_receipt_provenance(net, basis, label, available, *, timing, observed, priority):
     def valid(raw):
         try:
             c = float(raw)
             return c if math.isfinite(c) and c > 0 else None
         except (TypeError, ValueError, OverflowError):
             return None
+
     timing = {k: (v if isinstance(v, (int, float)) and math.isfinite(v) else None) for k, v in timing.items()}
-    return json.dumps([
-        {"version": EXECUTION_REVISION, "role": "current", "net_return": net,
-         "price_basis": basis, "label_at": label, "available_at": available,
-         "quote_clock": {"version": 1, "observed_at": valid(observed),
-                         "priority_recorded_at": valid(priority), **timing}},
-        # New rows already use the evaluation receipt. Historical late-clock
-        # correction must not replace this forecast-aware observation clock.
-        {"version": EXECUTION_REVISION, "role": "evaluation_clock",
-         "observed_at": valid(observed), "priority_recorded_at": valid(priority)},
-    ], allow_nan=False)
+    return json.dumps(
+        [
+            {
+                "version": EXECUTION_REVISION,
+                "role": "current",
+                "net_return": net,
+                "price_basis": basis,
+                "label_at": label,
+                "available_at": available,
+                "quote_clock": {"version": 1, "observed_at": valid(observed), "priority_recorded_at": valid(priority), **timing},
+            },
+            # New rows already use the evaluation receipt. Historical late-clock
+            # correction must not replace this forecast-aware observation clock.
+            {"version": EXECUTION_REVISION, "role": "evaluation_clock", "observed_at": valid(observed), "priority_recorded_at": valid(priority)},
+        ],
+        allow_nan=False,
+    )
 
 
 def resolve_verified_paper_counterfactuals(
@@ -795,8 +811,10 @@ def resolve_verified_paper_counterfactuals(
                         float(label_ts),
                         float(moment),
                         EXECUTION_REVISION,
-                        _new_receipt_provenance(float(cf_net), basis_tag, float(label_ts), float(moment), timing, evaluated, priority),
-                        float(cf_net), basis_tag, float(label_ts),
+                        _new_receipt_provenance(float(cf_net), basis_tag, float(label_ts), float(moment), timing=timing, observed=evaluated, priority=priority),
+                        float(cf_net),
+                        basis_tag,
+                        float(label_ts),
                     )
                 )
             if to_insert:
@@ -858,9 +876,21 @@ def resolve_verified_paper_counterfactuals(
             if marked is None:
                 continue
             cf_net, label_ts, basis_tag = marked
-            hold_updates.append((float(label_ts), float(cf_net), basis_tag, float(label_ts), float(moment), EXECUTION_REVISION,
-                                 _new_receipt_provenance(float(cf_net), basis_tag, float(label_ts), float(moment), timing, evaluated, None),
-                                 float(cf_net), basis_tag, float(label_ts), str(hrow["hold_id"])))
+            hold_updates.append(
+                (
+                    float(label_ts),
+                    float(cf_net),
+                    basis_tag,
+                    float(label_ts),
+                    float(moment),
+                    EXECUTION_REVISION,
+                    _new_receipt_provenance(float(cf_net), basis_tag, float(label_ts), float(moment), timing=timing, observed=evaluated, priority=None),
+                    float(cf_net),
+                    basis_tag,
+                    float(label_ts),
+                    str(hrow["hold_id"]),
+                )
+            )
         if hold_updates:
             with pconn:
                 pconn.executemany(

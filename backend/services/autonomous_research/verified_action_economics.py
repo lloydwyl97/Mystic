@@ -23,6 +23,8 @@ import numpy as np
 from backend.services.autonomous_research.counterfactual_learning import sealed_forecast_digest
 from backend.services.autonomous_research.verified_quote_capture import (
     SOURCE as WS_QUOTE_SOURCE,
+)
+from backend.services.autonomous_research.verified_quote_capture import (
     _five_levels,
     qualified_metadata,
 )
@@ -290,8 +292,7 @@ def _receipt_qualified_unfilled(r, clocks, target) -> bool:
         if current is None or current.get("price_basis") != "size_executable_quote":
             return False
         signal, recorded, observed, label, available = clocks
-        if (_num(current.get("label_at")) != label or _num(current.get("available_at")) != available
-                or _num(current.get("net_return")) != target):
+        if _num(current.get("label_at")) != label or _num(current.get("available_at")) != available or _num(current.get("net_return")) != target:
             return False
         q = current.get("quote_clock")
         if not isinstance(q, dict) or q.get("version") != 1:
@@ -299,24 +300,29 @@ def _receipt_qualified_unfilled(r, clocks, target) -> bool:
         if _num(q.get("observed_at")) != observed or _num(q.get("priority_recorded_at")) != recorded:
             return False
         ref, entry, age, exit_, exit_age, ask, qty, bid, fee, rate = (
-            _num(q.get(k)) for k in ("entry_reference_at", "entry_quote_at", "entry_book_age_sec",
-                                    "exit_quote_at", "exit_book_age_sec", "entry_avg_ask",
-                                    "quantity", "exit_avg_bid", "entry_fee", "fee_rate")
+            _num(q.get(k))
+            for k in ("entry_reference_at", "entry_quote_at", "entry_book_age_sec", "exit_quote_at", "exit_book_age_sec", "entry_avg_ask", "quantity", "exit_avg_bid", "entry_fee", "fee_rate")
         )
         if None in (ref, entry, age, exit_, exit_age, ask, qty, bid, fee, rate):
             return False
         horizon = r["horizon_sec"]
-        if (ref != max(signal, recorded, observed) or not 0 <= ref - entry <= 30
-                or not 0 <= age + ref - entry <= 30 or age < 0
-                or not 0 <= exit_age <= 30 or exit_ != label
-                or not ref + horizon <= label <= ref + horizon + 90
-                or not min(ask, qty, bid) > 0 or not 0 <= rate < 1 or fee < 0):
+        if (
+            ref != max(signal, recorded, observed)
+            or not 0 <= ref - entry <= 30
+            or not 0 <= age + ref - entry <= 30
+            or age < 0
+            or not 0 <= exit_age <= 30
+            or exit_ != label
+            or not ref + horizon <= label <= ref + horizon + 90
+            or not min(ask, qty, bid) > 0
+            or not 0 <= rate < 1
+            or fee < 0
+        ):
             return False
         cost = ask * qty + fee
         if not math.isfinite(cost) or cost <= 0:
             return False
-        return (math.isclose(fee, ask * qty * rate, rel_tol=1e-7, abs_tol=1e-8)
-                and math.isclose((bid * qty * (1 - rate) - cost) / cost, target, rel_tol=1e-7, abs_tol=1e-9))
+        return math.isclose(fee, ask * qty * rate, rel_tol=1e-7, abs_tol=1e-8) and math.isclose((bid * qty * (1 - rate) - cost) / cost, target, rel_tol=1e-7, abs_tol=1e-9)
     except (ValueError, TypeError, KeyError, IndexError, OverflowError):
         return False
 
@@ -460,7 +466,9 @@ def _exit_followthrough(paper, market, base, counts, as_of):
     sell_qty = _num(sell["quantity"])
     if (
         None in (qty, price, fee, bought, sold, sell_qty)
-        or qty <= 0 or price <= 0 or fee < 0
+        or qty <= 0
+        or price <= 0
+        or fee < 0
         or not math.isclose(qty, sell_qty, rel_tol=1e-8, abs_tol=1e-10)
         or not math.isclose(bought, base["entry"], abs_tol=1e-5, rel_tol=0)
         or not math.isclose(sold, base["exit"], abs_tol=1e-5, rel_tol=0)
@@ -475,7 +483,7 @@ def _exit_followthrough(paper, market, base, counts, as_of):
         counts["missing_sell_decision"] += 1
         return None
     stamp = _num(decision["evaluated_at"])
-    if stamp is None or not bought <= stamp <= sold or sold-stamp > 30:
+    if stamp is None or not bought <= stamp <= sold or sold - stamp > 30:
         counts["sell_decision_clock_mismatch"] += 1
         return None
     target = stamp + CHECKPOINT[engine]
@@ -488,23 +496,27 @@ def _exit_followthrough(paper, market, base, counts, as_of):
         return None
     # Independent market-wide book sampler only, no later position-selected
     # observations or structural comparator fill. First terminal quote, not best.
-    quotes = list(market.execute(
-        """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json,book_source
+    quotes = list(
+        market.execute(
+            """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json,book_source
            FROM decision_book_tape WHERE symbol=? AND book_source='paper_executable_quote'
              AND engine='' AND selected_action='quote' AND ts_utc>=? AND ts_utc<=?
            ORDER BY ts_utc,id""",
-        (symbol, _iso(stamp), _iso(deadline)),
-    ))
+            (symbol, _iso(stamp), _iso(deadline)),
+        )
+    )
     # Dedicated research tape: no existing active feature reader sees these
     # added records. Old databases without the new table retain old semantics.
     if market.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='verified_ws_quote_tape'").fetchone():
-        quotes.extend(market.execute(
-            """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json,book_source
+        quotes.extend(
+            market.execute(
+                """SELECT ts_utc,book_age_sec,levels_json,best_bid,best_ask,extras_json,book_source
                FROM verified_ws_quote_tape WHERE symbol=? AND book_source=?
                  AND engine='' AND selected_action='quote' AND ts_utc>=? AND ts_utc<=?
                ORDER BY ts_utc,id""",
-            (symbol, WS_QUOTE_SOURCE, _iso(stamp), _iso(deadline)),
-        ))
+                (symbol, WS_QUOTE_SOURCE, _iso(stamp), _iso(deadline)),
+            )
+        )
         quotes.sort(key=lambda q: (q["ts_utc"], q["book_source"]))
     proceeds = base["proceeds"]
     if not math.isfinite(proceeds) or proceeds <= 0:
@@ -533,25 +545,19 @@ def _exit_followthrough(paper, market, base, counts, as_of):
         previous = clock
         source_valid = False
         if age is not None and q["book_source"] == WS_QUOTE_SOURCE:
-            update_id = qualified_metadata(q["extras_json"], symbol=symbol, observed=clock,
-                                           age=age, last_id=ws_last_id)
+            update_id = qualified_metadata(q["extras_json"], symbol=symbol, observed=clock, age=age, last_id=ws_last_id)
             try:
                 levels = json.loads(q["levels_json"])
                 bids = _five_levels(levels.get("bids"), bids=True)
                 asks = _five_levels(levels.get("asks"), bids=False)
-                source_valid = (update_id is not None and bids is not None and asks is not None
-                                and bids[0][0] == bid and asks[0][0] == ask)
+                source_valid = update_id is not None and bids is not None and asks is not None and bids[0][0] == bid and asks[0][0] == ask
             except (ValueError, TypeError, AttributeError):
                 source_valid = False
             if source_valid:
                 ws_last_id = update_id
         elif q["book_source"] == "paper_executable_quote":
             source_valid = q["extras_json"] == f"paper_executable_quote||quote|{_iso(clock)}"
-        if (
-            age is None or not 0 <= age <= MAX_AGE
-            or bid is None or ask is None or not 0 < bid <= ask
-            or not source_valid
-        ):
+        if age is None or not 0 <= age <= MAX_AGE or bid is None or ask is None or not 0 < bid <= ask or not source_valid:
             if is_terminal:
                 counts["terminal_invalid_quote"] += 1
                 return None
@@ -591,10 +597,17 @@ def _exit_followthrough(paper, market, base, counts, as_of):
     for flag in path_flags:
         counts["terminal_only_" + flag] += 1
     return {
-        "decision": stamp, "symbol": symbol, "incremental_net_bps": 10000 * (terminal - proceeds) / proceeds,
-        "incremental_net_usd": terminal - proceeds, "observed_min_bps": 10000 * (minimum - proceeds) / proceeds,
-        "observed_max_bps": 10000 * (maximum - proceeds) / proceeds, "sample_count": n, "ws_sample_count": ws_samples,
-        "anchor_observable": anchor is not None, "observed_bid_below_anchor": anchor_crossed, "path_complete": not path_flags,
+        "decision": stamp,
+        "symbol": symbol,
+        "incremental_net_bps": 10000 * (terminal - proceeds) / proceeds,
+        "incremental_net_usd": terminal - proceeds,
+        "observed_min_bps": 10000 * (minimum - proceeds) / proceeds,
+        "observed_max_bps": 10000 * (maximum - proceeds) / proceeds,
+        "sample_count": n,
+        "ws_sample_count": ws_samples,
+        "anchor_observable": anchor is not None,
+        "observed_bid_below_anchor": anchor_crossed,
+        "path_complete": not path_flags,
     }
 
 
@@ -605,8 +618,8 @@ def _followthrough_stats(rows):
             "observed": n,
             "complete_sampled_paths": sum(r["path_complete"] for r in group),
             "terminal_only": sum(not r["path_complete"] for r in group),
-            "with_certified_ws_samples": sum(r.get("ws_sample_count", 0)>0 for r in group),
-            "certified_ws_sample_count": sum(r.get("ws_sample_count",0) for r in group),
+            "with_certified_ws_samples": sum(r.get("ws_sample_count", 0) > 0 for r in group),
+            "certified_ws_sample_count": sum(r.get("ws_sample_count", 0) for r in group),
             "mean_incremental_net_bps": float(np.mean([r["incremental_net_bps"] for r in group])) if n else None,
             "mean_sampled_downside_bps": float(np.mean([r["observed_min_bps"] for r in group])) if n else None,
             "positive": sum(r["incremental_net_bps"] > 0 for r in group),
@@ -614,6 +627,7 @@ def _followthrough_stats(rows):
             "observed_bid_below_anchor": sum(r["observed_bid_below_anchor"] for r in group),
             "anchor_observable": sum(r["anchor_observable"] for r in group),
         }
+
     return {
         **summarize(rows),
         "complete_sampled_path_subset": summarize([r for r in rows if r["path_complete"]]),
@@ -640,8 +654,7 @@ def evaluate_exit_followthrough(paper, market, cohorts, as_of):
     return {
         "prospective_since": FOLLOWTHROUGH_SINCE,
         "qualification": (
-            "conditional learned-sell followthrough quote marks, not fills or complete policy; "
-            "sampled path cannot establish protective or structural exit eligibility; no hypothetical trade credited"
+            "conditional learned-sell followthrough quote marks, not fills or complete policy; sampled path cannot establish protective or structural exit eligibility; no hypothetical trade credited"
         ),
         "benchmark": "actual net sale proceeds versus full-size first sampled bid-depth mark after fixed checkpoint, fee counted once; no trade authority",
         "coverage_qualification": "terminal-only marks never validate an executable path; sampled downside and anchor breaches cannot establish absence of protective exits",
@@ -651,6 +664,7 @@ def evaluate_exit_followthrough(paper, market, cohorts, as_of):
         "promotion_supported": False,
         "authority_changed": False,
     }
+
 
 def sequential_observed_cohort(rows: list[dict], prediction: str, principal: float) -> dict:
     """Fixed observed notional and realized liquidation; not a complete policy.
@@ -732,12 +746,14 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
         "rejects": rejects,
         "per_engine": report,
         "observed_entry_cohort_account": {k: sequential_observed_cohort(scored_actual, k, principal) for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")},
-        "prospective_observed_entry_cohort_account": {
-            k: sequential_observed_cohort(scored_fresh_actual, k, principal)
-            for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")
-        } if scored_fresh_actual else None,
+        "prospective_observed_entry_cohort_account": {k: sequential_observed_cohort(scored_fresh_actual, k, principal) for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")}
+        if scored_fresh_actual
+        else None,
         "continuation_qualification": "first fixed hold checkpoint, hypothetical full displayed bid liquidation vs actual subsequent sale; no passive or guaranteed fill",
-        "unfilled_qualification": "BUY_unfilled is legacy descriptive-only; BUY_unfilled_receipt_qualified requires original forecast/evaluation and full displayed-price receipts; neither represents actual eligible orders or guaranteed fills",
+        "unfilled_qualification": (
+            "BUY_unfilled is legacy descriptive-only; BUY_unfilled_receipt_qualified requires original forecast/evaluation and full displayed-price receipts; "
+            "neither represents actual eligible orders or guaranteed fills"
+        ),
     }
 
 

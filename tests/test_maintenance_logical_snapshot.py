@@ -1,6 +1,6 @@
-from datetime import datetime, timedelta, timezone
 import gzip
 import sqlite3
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
 import pytest
@@ -15,12 +15,12 @@ def _database(path):
         c.execute("PRAGMA user_version=7")
         c.execute("PRAGMA application_id=12345")
         c.execute('CREATE TABLE "quotes" (symbol TEXT, raw BLOB, amount REAL)')
-        c.execute('INSERT INTO quotes(rowid,symbol,raw,amount) VALUES (10,?,?,?)', ("BTC\x00USDT", b"\x00\x01", 1.25))
-        c.execute('INSERT INTO quotes(rowid,symbol,raw,amount) VALUES (99,?,?,?)', ("ETH", b"\xff", float("inf")))
+        c.execute("INSERT INTO quotes(rowid,symbol,raw,amount) VALUES (10,?,?,?)", ("BTC\x00USDT", b"\x00\x01", 1.25))
+        c.execute("INSERT INTO quotes(rowid,symbol,raw,amount) VALUES (99,?,?,?)", ("ETH", b"\xff", float("inf")))
         c.execute("CREATE TABLE ledger(id INTEGER PRIMARY KEY AUTOINCREMENT, amount INT)")
         c.execute("INSERT INTO ledger(id,amount) VALUES(55,2)")
         c.execute("DELETE FROM ledger WHERE id=55")
-        c.execute('CREATE TABLE strict_key (key TEXT PRIMARY KEY, val INTEGER) WITHOUT ROWID')
+        c.execute("CREATE TABLE strict_key (key TEXT PRIMARY KEY, val INTEGER) WITHOUT ROWID")
         c.execute("INSERT INTO strict_key VALUES('a',7)")
         c.execute("CREATE INDEX symbol_idx ON quotes(symbol)")
 
@@ -45,7 +45,7 @@ def test_backup_dry_run_and_attempt_cadence(tmp_path):
     db = tmp_path / "original.db"
     _database(db)
     folder = tmp_path / "logical"
-    args = dict(cadence_hours=24, reserve=0, source_reserve=0)
+    args = {"cadence_hours": 24, "reserve": 0, "source_reserve": 0}
     assert scheduled_fallback(db, folder, now=NOW, dry_run=True, **args)["status"] == "supplemental_dry_run"
     assert not folder.exists()
     result = scheduled_fallback(db, folder, now=NOW, dry_run=False, **args)
