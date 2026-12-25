@@ -181,40 +181,64 @@ def test_timeout_missing_data_restart_and_outage_do_not_replay_orders(monkeypatc
                 raise self.result
             return self.result
 
-    original_wait = asyncio.wait_for
-
-    async def _timeout(coro: object, timeout: float = 0) -> bool:
-        close = getattr(coro, "close", None)
-        if close is not None:
-            close()
-        raise asyncio.TimeoutError
-
-    monkeypatch.setattr(asyncio, "wait_for", _timeout)
-    monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(True))
+    # A provider timeout is a genuine failed attempt, unlike a slow-pass
+    # warning which must never cancel an in-flight durable paper mutation.
+    monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(asyncio.TimeoutError()))
     integ._last_verified_alpha_bar_open = 940
     assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=1_000)) is False
     assert integ._last_verified_alpha_bar_open == 940
-    assert calls == []
+    assert calls == [1_000]
 
-    monkeypatch.setattr(asyncio, "wait_for", original_wait)
     monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(False))
     assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=1_060)) is False
     assert integ._last_verified_alpha_bar_open == 940
-    assert calls == [1_000]
+    assert calls == [1_000, 1_000]
 
     monkeypatch.setattr(integ, "_verified_paper_account", lambda: _Paper(True))
     integ._last_verified_alpha_bar_open = 0
     assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is True
-    assert calls == [1_000, 5_000]
+    assert calls == [1_000, 1_000, 5_000]
     assert integ._last_verified_alpha_bar_open == 5_000
     assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is False
-    assert calls == [1_000, 5_000]
+    assert calls == [1_000, 1_000, 5_000]
 
     integ._last_verified_alpha_bar_open = 1_000
     assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is True
-    assert calls[2] == 5_000 - 180
+    assert calls[3] == 5_000 - 180
     assert 1_060 not in calls
     assert integ._last_verified_alpha_bar_open == 5_000
+
+
+@pytest.mark.asyncio
+async def test_slow_verified_pass_does_not_cancel_a_durable_fill(monkeypatch):
+    started = asyncio.Event()
+    release = asyncio.Event()
+    finished = asyncio.Event()
+    warning_seen = asyncio.Event()
+    from backend.services import portfolio_engine_integration as runtime
+
+    def seen(message, *_args):
+        assert message == "TEST_SLOW_PAPER_PASS"
+        warning_seen.set()
+
+    monkeypatch.setattr(runtime.logger, "warning", seen)
+
+    async def fill():
+        started.set()
+        await release.wait()
+        finished.set()
+        return True
+
+    task = asyncio.create_task(PortfolioEngineIntegration._await_verified_pass(fill(), timeout=0, warning="TEST_SLOW_PAPER_PASS"))
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        await asyncio.wait_for(warning_seen.wait(), 2)
+        assert not task.done()
+    finally:
+        release.set()
+    assert await task is True
+    assert finished.is_set()
+    assert warning_seen.is_set()
 
 
 def test_public_book_warmup_never_raises(monkeypatch: pytest.MonkeyPatch) -> None:

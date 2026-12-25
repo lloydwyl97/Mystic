@@ -24,7 +24,9 @@ def test_scoreboard_today_route_source_has_no_update_scoreboard() -> None:
 
 
 def test_status_route_loads_without_mutations() -> None:
-    source = inspect.getsource(portfolio_engine_endpoints.get_portfolio_status)
+    wrapper = inspect.getsource(portfolio_engine_endpoints.get_portfolio_status)
+    assert "_build_portfolio_status()" in wrapper
+    source = inspect.getsource(portfolio_engine_endpoints._build_portfolio_status)
     assert "allow_mutations=False" in source
     assert "BEGIN IMMEDIATE" not in source
     assert "ensure_portfolio_engine_readable" in source
@@ -201,7 +203,36 @@ def test_connect_ro_sets_busy_timeout(tmp_path: Path) -> None:
 def test_get_scoreboard_route_not_writer_path() -> None:
     """FIFO reconcile / update_scoreboard must stay on writer or mutation paths."""
     score_src = inspect.getsource(portfolio_engine_endpoints.get_scoreboard_today)
-    status_src = inspect.getsource(portfolio_engine_endpoints.get_portfolio_status)
+    status_src = inspect.getsource(portfolio_engine_endpoints._build_portfolio_status)
     assert "await engine.update_scoreboard" not in score_src
     assert "_sync_paper_fifo_remaining_to_engine_positions_sync" not in status_src
     assert "allow_mutations=False" in status_src
+
+
+@pytest.mark.asyncio
+async def test_status_singleflight_shares_only_inflight_observations(monkeypatch):
+    calls = 0
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def read():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return {"observation": calls}
+
+    monkeypatch.setattr(portfolio_engine_endpoints, "_portfolio_status_inflight", None)
+    monkeypatch.setattr(portfolio_engine_endpoints, "_build_portfolio_status", read)
+    first = asyncio.create_task(portfolio_engine_endpoints.get_portfolio_status())
+    second = None
+    try:
+        await asyncio.wait_for(started.wait(), 2)
+        second = asyncio.create_task(portfolio_engine_endpoints.get_portfolio_status())
+        await asyncio.sleep(0)
+        assert calls == 1
+    finally:
+        release.set()
+    assert await first == {"observation": 1}
+    assert await second == {"observation": 1}
+    assert await portfolio_engine_endpoints.get_portfolio_status() == {"observation": 2}

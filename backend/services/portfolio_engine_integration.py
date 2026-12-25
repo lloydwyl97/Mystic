@@ -2455,12 +2455,18 @@ class PortfolioEngineIntegration:
                 # A diagnostic timeout must not cancel a partially completed
                 # simulated fill or leave a worker writing after releasing its
                 # account lock. Existing order-submission deadlines still apply.
-                consumed = await self._await_verified_pass(
-                    paper.entries(bar, self._resolve_day_executable_price, get_scalp_config(), evaluated_at=time.time()),
-                    timeout=30,
-                    warning="VERIFIED_ALPHA_BAR_SLOW bar_open=%s",
-                    warning_args=(bar,),
-                )
+                try:
+                    consumed = await self._await_verified_pass(
+                        paper.entries(bar, self._resolve_day_executable_price, get_scalp_config(), evaluated_at=time.time()),
+                        timeout=30,
+                        warning="VERIFIED_ALPHA_BAR_SLOW bar_open=%s",
+                        warning_args=(bar,),
+                    )
+                except asyncio.TimeoutError:
+                    # An actual provider timeout leaves the bar unconsumed;
+                    # a diagnostic slow-pass warning never cancels the order.
+                    logger.warning("VERIFIED_ALPHA_BAR_PROVIDER_TIMEOUT bar_open=%s", bar)
+                    break
                 if consumed is False:
                     break
                 self._last_verified_alpha_bar_open = bar

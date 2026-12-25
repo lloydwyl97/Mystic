@@ -200,7 +200,12 @@ case "$cmd" in
             if [ ! -e "$path" ] && [ ! -L "$path" ]; then
                 continue
             fi
-            if [ ! -f "$path" ] || [ ! -r "$path" ]; then
+            # A privileged watchdog can read a mode-0200 file. Canonical
+            # locks still need a valid owner identity, even in that case.
+            # The historic non-JSON legacy alias follows its old owner-dead path.
+            if [ ! -f "$path" ] || [ ! -r "$path" ] ||
+               { [ "$path" = "$CANONICAL_LOCK" ] &&
+                 { [ -z "$(_json_field "$path" pid)" ] || [ -z "$(_json_field "$path" starttime_ticks)" ]; }; }; then
                 echo "DEPLOY_LOCK_STALE reason=malformed path=$path"
                 _quarantine "$path"
                 stale=1

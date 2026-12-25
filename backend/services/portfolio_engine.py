@@ -25762,6 +25762,7 @@ class PortfolioEngine:
         - total_equity: cash + positions (INVARIANT: must match)
         - account_status: HEALTHY, OVERALLOCATED, etc.
         """
+        positions = self.open_positions.copy()
         # Canonical: total_equity = cash_balance + positions_value
         total_equity = self._total_equity
         equity_check_canonical = self.cash_balance + self._positions_value
