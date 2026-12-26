@@ -85,21 +85,30 @@ class _AutoCloseConnection:
     with zero changes required at any of the 37 existing call sites.
     """
 
-    __slots__ = ("_conn",)
+    __slots__ = ("_conn", "_depth")
 
     def __init__(self, conn: sqlite3.Connection) -> None:
         object.__setattr__(self, "_conn", conn)
+        object.__setattr__(self, "_depth", 0)
 
     def __enter__(self):
-        self._conn.__enter__()
+        depth = int(self._depth) + 1
+        object.__setattr__(self, "_depth", depth)
+        if depth == 1:
+            self._conn.__enter__()
         return self
 
     def __exit__(self, exc_type, exc, tb):
         try:
+            # Nested `with conn:` is a transaction boundary. Closing here would
+            # make the outer `with connect_rw(...)` operate on a closed handle.
             return self._conn.__exit__(exc_type, exc, tb)
         finally:
-            with contextlib.suppress(Exception):
-                self._conn.close()
+            depth = int(self._depth) - 1
+            object.__setattr__(self, "_depth", max(0, depth))
+            if depth <= 0:
+                with contextlib.suppress(Exception):
+                    self._conn.close()
 
     def __getattr__(self, name):
         return getattr(self._conn, name)

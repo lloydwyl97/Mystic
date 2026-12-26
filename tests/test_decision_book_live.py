@@ -106,3 +106,13 @@ def test_executable_quote_reads_only_header_and_records_observed_age(monkeypatch
     )
     with sqlite3.connect(path) as conn:
         assert conn.execute(f"SELECT best_bid, best_ask, book_age_sec FROM {dbt.TABLE}").fetchone() == (100.0, 100.1, 0.2)
+    assert dbt.record_paper_executable(
+        str(path),
+        symbol="BTCUSDT",
+        ts=1_800_000_000.0,
+        bid=100.0,
+        ask=100.1,
+        book_age_sec=0.2,
+    )
+    with sqlite3.connect(path) as conn:
+        assert conn.execute(f"SELECT COUNT(*) FROM {dbt.TABLE}").fetchone()[0] == 1

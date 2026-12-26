@@ -543,62 +543,64 @@ def record_paper_executable(
         identity = f"{kind}|{opportunity}|{role}|{stamp}"
         _ensure_table_at(db_path)
         levels_raw = _levels_json(bid_levels, ask_levels)
-        with connect_rw(db_path) as conn:
-            # Serialize the identity check and append in a single short write
-            # transaction; two overlapping receipt workers cannot duplicate it.
-            conn.execute("BEGIN IMMEDIATE")
-            existing = conn.execute(
-                f"SELECT 1 FROM {TABLE} WHERE book_source=? AND symbol=? AND extras_json=? LIMIT 1",
-                (kind, sym, identity),
-            ).fetchone()
-            if existing:
-                return False
-            mid = None
-            spread = None
-            if bid_v and ask_v and bid_v > 0 and ask_v > 0:
-                mid = (bid_v + ask_v) / 2.0
-                spread = (ask_v - bid_v) / mid if mid else None
-            conn.execute(
-                f"""
-                INSERT INTO {TABLE} (
-                    ts_utc, engine, symbol, selected_action, selection_reason,
-                    buy_ev, hold_ev, model_version,
-                    best_bid, best_ask, mid, spread_pct,
-                    bid_qty_top5, ask_qty_top5, imbalance_top5,
-                    ofi_5s, agg_flow_imbalance_5s, microprice_pressure,
-                    book_source, book_age_sec, extras_json, levels_json
-                ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
-                """,
-                (
-                    stamp,
-                    str(engine or ""),
-                    sym,
-                    role,
-                    kind,
-                    None,
-                    None,
-                    None,
-                    bid_v,
-                    ask_v,
-                    mid,
-                    spread,
-                    _num(bid_qty),
-                    _num(ask_qty),
-                    None,
-                    None,
-                    None,
-                    None,
-                    kind,
-                    _num(book_age_sec),
-                    identity,
-                    levels_raw,
-                ),
-            )
-        return True
+
+        def _write() -> bool:
+            with connect_rw(db_path) as conn:
+                # Serialize the identity check and append in a single short write
+                # transaction; two overlapping receipt workers cannot duplicate it.
+                conn.execute("BEGIN IMMEDIATE")
+                existing = conn.execute(
+                    f"SELECT 1 FROM {TABLE} WHERE book_source=? AND symbol=? AND extras_json=? LIMIT 1",
+                    (kind, sym, identity),
+                ).fetchone()
+                if existing:
+                    return True
+                mid = None
+                spread = None
+                if bid_v and ask_v and bid_v > 0 and ask_v > 0:
+                    mid = (bid_v + ask_v) / 2.0
+                    spread = (ask_v - bid_v) / mid if mid else None
+                conn.execute(
+                    f"""
+                    INSERT INTO {TABLE} (
+                        ts_utc, engine, symbol, selected_action, selection_reason,
+                        buy_ev, hold_ev, model_version,
+                        best_bid, best_ask, mid, spread_pct,
+                        bid_qty_top5, ask_qty_top5, imbalance_top5,
+                        ofi_5s, agg_flow_imbalance_5s, microprice_pressure,
+                        book_source, book_age_sec, extras_json, levels_json
+                    ) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)
+                    """,
+                    (
+                        stamp,
+                        str(engine or ""),
+                        sym,
+                        role,
+                        kind,
+                        None,
+                        None,
+                        None,
+                        bid_v,
+                        ask_v,
+                        mid,
+                        spread,
+                        _num(bid_qty),
+                        _num(ask_qty),
+                        None,
+                        None,
+                        None,
+                        None,
+                        kind,
+                        _num(book_age_sec),
+                        identity,
+                        levels_raw,
+                    ),
+                )
+            return True
+
+        return bool(run_locked_retry(_write))
     except Exception as exc:
-        if isinstance(exc, sqlite3.OperationalError) and any(
-            reason in str(exc).lower() for reason in ("no such table", "no such column", "has no column")
-        ):
+        if isinstance(exc, sqlite3.OperationalError) and any(reason in str(exc).lower() for reason in ("no such table", "no such column", "has no column")):
             # An external schema migration/replacement can invalidate the cache.
             _ensure_table_for_identity.cache_clear()
         logger.debug("paper executable quote failed: %s", exc)

@@ -437,12 +437,8 @@ class PortfolioEngineIntegration:
                 self._verified_alpha_bar_loop(),
                 name="portfolio_engine:verified_alpha_bar",
             )
-            self._verified_exit_task = asyncio.create_task(
-                self._verified_paper_exit_loop(), name="portfolio_engine:verified_paper_exit"
-            )
-            self._verified_quote_task = asyncio.create_task(
-                self._verified_paper_quote_loop(), name="portfolio_engine:verified_paper_quote"
-            )
+            self._verified_exit_task = asyncio.create_task(self._verified_paper_exit_loop(), name="portfolio_engine:verified_paper_exit")
+            self._verified_quote_task = asyncio.create_task(self._verified_paper_quote_loop(), name="portfolio_engine:verified_paper_quote")
             self._scalp_momentum_task = asyncio.create_task(self._scalp_momentum_sampler_loop(), name="portfolio_engine:scalp_momentum_sampler")
             try:
                 from backend.services.simplified_pnl_observation import ENABLED as _PNLOB
@@ -2570,7 +2566,7 @@ class PortfolioEngineIntegration:
                 break
             except Exception:
                 logger.warning("VERIFIED_EXIT_LOOP_ERROR", exc_info=True)
-            await asyncio.sleep(min(self._verified_poll_interval(), min(intervals.values())))
+            await asyncio.sleep(min(self._verified_poll_interval(), *intervals.values()))
 
     async def _verified_paper_quote_loop(self) -> None:
         """Preserve every minute's four-coin capture without blocking exits or entries."""
@@ -4947,14 +4943,15 @@ class PortfolioEngineIntegration:
                                 count = 0
                                 while True:
                                     try:
-                                        with conn:
-                                            conn.execute("BEGIN IMMEDIATE")
-                                            n = conn.execute(
-                                                f"DELETE FROM {table} WHERE rowid IN "
-                                                f"(SELECT rowid FROM {table} WHERE {column}<? LIMIT 500)",
-                                                (cutoff,),
-                                            ).rowcount
+                                        conn.execute("BEGIN IMMEDIATE")
+                                        n = conn.execute(
+                                            f"DELETE FROM {table} WHERE rowid IN (SELECT rowid FROM {table} WHERE {column}<? LIMIT 500)",
+                                            (cutoff,),
+                                        ).rowcount
+                                        conn.commit()
                                     except sqlite3.OperationalError as exc:
+                                        with contextlib.suppress(Exception):
+                                            conn.rollback()
                                         if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
                                             raise
                                         logger.info("PAPER_RETENTION_DEFERRED table=%s", table)
@@ -5010,7 +5007,7 @@ class PortfolioEngineIntegration:
                 if self.engine:
                     db_path = self.engine.db_path
                     # Retention owns only its short SQLite batch transactions.
-                    # Holding the engine writer lock for 15–45s starved unrelated
+                    # Holding the engine writer lock for 15-45s starved unrelated
                     # execution/account writes. Protected-table policy is unchanged.
                     summary = await asyncio.to_thread(run_large_table_retention, db_path, cooperative=True)
                     deleted = summary.get("total_deleted", 0)
@@ -5028,9 +5025,10 @@ class PortfolioEngineIntegration:
                             "LARGE_TABLE_RETENTION: run complete nothing deleted elapsed=%ss",
                             summary.get("elapsed_sec"),
                         )
+
                     # Laptop 24/7 hygiene: passive checkpoint after large retention.
-                    def _checkpoint():
-                        with connect_rw(db_path) as chk:
+                    def _checkpoint(path=db_path):
+                        with connect_rw(path) as chk:
                             chk.execute("PRAGMA wal_checkpoint(PASSIVE);")
 
                     try:

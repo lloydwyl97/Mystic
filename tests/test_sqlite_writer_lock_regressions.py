@@ -46,6 +46,28 @@ def test_connect_rw_with_block_closes_underlying_connection(tmp_path: Path) -> N
         assert c2.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 1
 
 
+def test_connect_rw_nested_with_does_not_close_outer_connection(tmp_path: Path) -> None:
+    """Retention batches used `with conn:` inside `with connect_rw(...) as conn:`.
+
+    The inner exit must commit the batch and leave the outer handle usable.
+    """
+    db = tmp_path / "nested_autoclose.db"
+    with sqlite3.connect(db) as c:
+        c.execute("CREATE TABLE t(x INTEGER)")
+        c.commit()
+
+    with sqlite_runtime.connect_rw(db) as conn:
+        with conn:
+            conn.execute("INSERT INTO t (x) VALUES (1)")
+        conn.execute("INSERT INTO t (x) VALUES (2)")
+        conn.commit()
+
+    with pytest.raises(sqlite3.ProgrammingError):
+        conn.execute("SELECT 1")
+    with sqlite3.connect(db) as c2:
+        assert c2.execute("SELECT COUNT(*) FROM t").fetchone()[0] == 2
+
+
 def test_connect_rw_with_block_closes_on_exception(tmp_path: Path) -> None:
     """Connection must close (and roll back) even when the `with` body raises."""
     db = tmp_path / "autoclose_err.db"

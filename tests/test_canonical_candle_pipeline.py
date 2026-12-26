@@ -303,6 +303,24 @@ def test_trailing_buy_remains_callable():
 
 
 @pytest.mark.asyncio
+async def test_startup_hydrate_repairs_gaps_instead_of_redownloading_history(monkeypatch):
+    pipe = CanonicalCandlePipeline()
+    pipe._cached_start_ms = 1_700_000_000_000
+    pipe.refresh_live = AsyncMock(return_value={})
+    pipe.repair_gaps = AsyncMock(return_value={"repaired_fetched": 0})
+    pipe.backfill_range = AsyncMock(return_value={"fetched": 0})
+    pipe.ensure_htf_history_depth = AsyncMock(return_value=[])
+    pipe.publish_redis = AsyncMock()
+    monkeypatch.setattr("backend.services.canonical_candle_store.delete_unaligned_persist_now_rows", lambda *_args, **_kwargs: 0)
+    monkeypatch.setattr("backend.services.canonical_candle_pipeline.load_aligned_candles", lambda *_args, **_kwargs: [])
+    monkeypatch.setattr("backend.services.canonical_candle_store.aggregate_exact_from_1m", lambda *_args, **_kwargs: [])
+    await pipe.startup_hydrate(["BTCUSDT"])
+    assert pipe.repair_gaps.await_count == 1
+    pipe.backfill_range.assert_not_awaited()
+    assert pipe._hydrate_done is True
+
+
+@pytest.mark.asyncio
 async def test_refresh_live_skips_full_history_before_hydrate(monkeypatch):
     pipe = CanonicalCandlePipeline()
     pipe._cached_start_ms = 1_700_000_000_000

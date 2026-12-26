@@ -18,7 +18,7 @@ from pathlib import Path
 from statistics import median
 from types import SimpleNamespace
 
-from backend.config.protected_execution import PROTECTED_LIMIT_ALLOW_PARTIAL
+from backend.config.protected_execution import ORDERBOOK_MISSING, ORDERBOOK_STALE, PROTECTED_LIMIT_ALLOW_PARTIAL
 from backend.config.trading_economics import taker_fee_for
 from backend.config.trading_mode import TradingMode, TradingModeError, resolve_trading_mode
 from backend.services.circuit_breaker_service import read_persisted_entry_control
@@ -52,6 +52,15 @@ from backend.services.verified_alpha_signals import (
 DAY = "DAY_V2"
 SCALP = "SCALP_V2"
 logger = logging.getLogger(__name__)
+_TRANSIENT_ENTRY_RESULTS = frozenset(
+    {
+        ORDERBOOK_MISSING,
+        ORDERBOOK_STALE,
+        "STALE_ASK_OR_MISSING_FILTERS",
+        "NO_FRESH_ARRIVAL_BOOK",
+        "NO_ARRIVAL_BOOK_ID",
+    }
+)
 _DEFAULT_LEARNING_DB = "/home/mystic/mystic_research/prediction_ledger.adaptive.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_account(id INTEGER PRIMARY KEY CHECK(id=1), principal REAL, cash REAL, high REAL, started REAL, heartbeat REAL, last_bar INTEGER);
@@ -1274,6 +1283,7 @@ class VerifiedPaper:
 
     async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None, submit_deadline=None):
         buy = side == "BUY"
+        preflight_kwargs = {"fetch_book": self._shared_book} if self._shared_inputs is not None else {}
         pre = await run_protected_preflight(
             symbol=symbol,
             side=side,
@@ -1283,8 +1293,22 @@ class VerifiedPaper:
             paper_book=True,
             mandatory_exit=not buy,
             allow_chunk=not buy,
-            **({"fetch_book": self._shared_book} if self._shared_inputs is not None else {}),
+            **preflight_kwargs,
         )
+        missing_book = getattr(pre, "reject_reason", None) in {ORDERBOOK_MISSING, ORDERBOOK_STALE} or getattr(pre, "book_age_sec", None) is None
+        if (not pre.passed or getattr(pre, "book_age_sec", None) is None) and missing_book:
+            await asyncio.sleep(0.25)
+            pre = await run_protected_preflight(
+                symbol=symbol,
+                side=side,
+                quantity=qty,
+                reference_price=reference,
+                live_capable=True,
+                paper_book=True,
+                mandatory_exit=not buy,
+                allow_chunk=not buy,
+                **preflight_kwargs,
+            )
         if not pre.passed or pre.book_age_sec is None:
             return None, pre.reject_reason or "NO_VERIFIED_PREFLIGHT"
         if boundary is not None and not await boundary(pre):
@@ -1627,6 +1651,11 @@ class VerifiedPaper:
                         submit_deadline=submit_deadline,
                     )
 
+        # A missing or stale book is a transient market-data miss. Sealing it
+        # would burn the opportunity for the rest of the 15m bucket.
+        if not fill and result in _TRANSIENT_ENTRY_RESULTS:
+            return
+
         decision_epoch = round(float(sig.bar_close_ts))
         strategy = PAPER_SERIES.get(sig.setup) or sig.setup
         pred_id = canonical_prediction_id(str(strategy), sig.symbol, decision_epoch)
@@ -1814,7 +1843,12 @@ class VerifiedPaper:
         while True:
             receipt = await queue.get()
             try:
-                stored = await asyncio.to_thread(record_paper_executable, str(self.market), **receipt)
+                stored = False
+                for attempt in range(3):
+                    stored = await asyncio.to_thread(record_paper_executable, str(self.market), **receipt)
+                    if stored:
+                        break
+                    await asyncio.sleep(0.05 * (attempt + 1))
                 if not stored:
                     logger.warning("PAPER_EXIT_RECEIPT_NOT_WRITTEN symbol=%s opportunity=%s", receipt["symbol"], receipt.get("opportunity", ""))
             except Exception:

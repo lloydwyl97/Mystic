@@ -386,7 +386,7 @@ class CanonicalCandlePipeline:
             for interval in CANONICAL_CANDLE_INTERVALS:
                 try:
                     while True:
-                        removed = delete_unaligned_persist_now_rows(symbol, interval)
+                        removed = await asyncio.to_thread(delete_unaligned_persist_now_rows, symbol, interval)
                         if removed:
                             logger.info("purged persist-now rows symbol=%s interval=%s count=%s", symbol, interval, removed)
                         if removed < 50000:
@@ -395,20 +395,23 @@ class CanonicalCandlePipeline:
                     logger.warning("persist-now purge failed %s %s: %s", symbol, interval, exc)
         for symbol in symbols:
             end_ms = self._completed_open_ms("1m")
-            result = await self.backfill_range(symbol, "1m", start_ms, end_ms)
-            out["streams"].append({"backfill": result})
+            # Retained 1m history is already on disk after the first hydrate.
+            # Re-downloading every page on restart saturates the shared weight
+            # limiter and starves live ticker/OHLCV loops.
+            result = await self.repair_gaps(symbol, "1m", start_ms, end_ms)
+            out["streams"].append({"repair": result})
             await asyncio.sleep(0.2)
         from backend.services.canonical_candle_store import aggregate_exact_from_1m, upsert_completed_candles
 
         for symbol in symbols:
-            bars_1m = load_aligned_candles(symbol, "1m", start_ms=start_ms)
+            bars_1m = await asyncio.to_thread(load_aligned_candles, symbol, "1m", start_ms=start_ms)
             for interval in CANONICAL_CANDLE_INTERVALS:
                 if interval == "1m":
                     continue
-                aggregated = aggregate_exact_from_1m(bars_1m, interval)
+                aggregated = await asyncio.to_thread(aggregate_exact_from_1m, bars_1m, interval)
                 if aggregated:
                     async with self._lock:
-                        upsert_completed_candles(symbol, interval, aggregated)
+                        await asyncio.to_thread(upsert_completed_candles, symbol, interval, aggregated)
                     await self.publish_redis(symbol, interval, aggregated[-200:], None)
                 out["streams"].append({"symbol": symbol, "interval": interval, "aggregated": len(aggregated)})
                 await asyncio.sleep(0.05)

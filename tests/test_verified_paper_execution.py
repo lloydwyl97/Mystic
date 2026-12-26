@@ -1067,3 +1067,40 @@ async def test_paper_buy_honors_verified_symbol_cooldown(tmp_path, paper_mode, m
         decs = dict(db.execute("SELECT opportunity, result FROM paper_decisions").fetchall())
     assert decs["cool-1"] == "PAPER_FILLED"
     assert decs["cool-2"] == "PAPER_VERIFIED_COOLDOWN"
+
+
+@pytest.mark.asyncio
+async def test_missing_orderbook_does_not_seal_paper_opportunity(tmp_path, paper_mode, monkeypatch):
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0, "SELL": 0.0})
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+    now_bar = int(time.time()) // 60 * 60
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 50.0, 0.01
+
+    calls = {"n": 0}
+
+    async def fill_fn(symbol, side, qty, *_a, **_k):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            return None, "ORDERBOOK_MISSING"
+        ts = time.time()
+        return (1.0, 50.0, 0.01, ts, ts), ""
+
+    runner.filters.get_symbol_filters = get_filters
+    monkeypatch.setattr(runner, "_try_fill", fill_fn)
+    sig = SimpleNamespace(symbol="SOLUSDT", setup="EARLY_TREND_CONTINUATION", opportunity_id="book-miss-1", atr_15m=1.0, bar_close_ts=now_bar)
+    await runner._candidate(paper.DAY, sig, ask, cfg, False)
+    with closing(sqlite3.connect(runner.path)) as db:
+        assert db.execute("SELECT COUNT(*) FROM paper_decisions").fetchone()[0] == 0
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0
+    await runner._candidate(paper.DAY, sig, ask, cfg, False)
+    with closing(sqlite3.connect(runner.path)) as db:
+        assert db.execute("SELECT result FROM paper_decisions WHERE opportunity='book-miss-1'").fetchone()[0] == "PAPER_FILLED"
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 1
