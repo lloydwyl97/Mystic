@@ -32,7 +32,62 @@ TIER0_TAKER_FEE_PCT: Final[float] = 0.0001
 UNIVERSAL_MAKER_FEE_PCT: Final[float] = 0.0
 UNIVERSAL_TAKER_FEE_PCT: Final[float] = 0.0002
 
+# Published VIP-1 schedule effective 2027-01-15 07:00 America/New_York (12:00 UTC).
+# https://support.binance.us/en/articles/19013181-updates-to-advanced-spot-trading-fees-effective-january-15-2027
+FEE_SCHEDULE_2027_EFFECTIVE_UTC: Final[datetime] = datetime(2027, 1, 15, 12, 0, tzinfo=timezone.utc)
+BTC_2027_MAKER_FEE_PCT: Final[float] = 0.00015
+BTC_2027_TAKER_FEE_PCT: Final[float] = 0.00025
+MAJOR_2027_MAKER_FEE_PCT: Final[float] = 0.0025
+MAJOR_2027_TAKER_FEE_PCT: Final[float] = 0.0040
+
 TOP_FOUR_SYMBOLS: Final[tuple[str, ...]] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+_MAJOR_BASES: Final[frozenset[str]] = frozenset({"ETH", "SOL", "XRP", "BNB"})
+
+
+def _api_symbol(symbol: str | None) -> str:
+    raw = str(symbol or "").replace("/", "").replace("-", "").replace("_", "").upper()
+    if raw.endswith("USD") and not raw.endswith("USDT"):
+        raw = raw + "T"
+    return raw
+
+
+def _as_utc(when: datetime | float | int | None) -> datetime:
+    if when is None:
+        return datetime.now(timezone.utc)
+    if isinstance(when, datetime):
+        return when if when.tzinfo is not None else when.replace(tzinfo=timezone.utc)
+    return datetime.fromtimestamp(float(when), tz=timezone.utc)
+
+
+def schedule_2027_active(when: datetime | float | int | None = None) -> bool:
+    return _as_utc(when) >= FEE_SCHEDULE_2027_EFFECTIVE_UTC
+
+
+def scheduled_maker_fee(symbol: str | None = None, when: datetime | float | int | None = None, *, fallback: float = UNIVERSAL_MAKER_FEE_PCT) -> float:
+    """Maker fee for ``symbol`` at ``when``. VIP-1 is assumed for this account size."""
+    if not schedule_2027_active(when):
+        return float(fallback)
+    api = _api_symbol(symbol)
+    if api.startswith("BTC"):
+        return BTC_2027_MAKER_FEE_PCT
+    return MAJOR_2027_MAKER_FEE_PCT
+
+
+def scheduled_taker_fee(symbol: str | None = None, when: datetime | float | int | None = None, *, fallback: float = UNIVERSAL_TAKER_FEE_PCT) -> float:
+    """Taker fee for ``symbol`` at ``when``.
+
+    After the 2027 cutover the published pair schedule overrides the April 2026
+    universal 0.02% pin. Unknown symbols use the Category-2 major rate so cost
+    is not understated.
+    """
+    if not schedule_2027_active(when):
+        return float(fallback)
+    api = _api_symbol(symbol)
+    if api.startswith("BTC"):
+        return BTC_2027_TAKER_FEE_PCT
+    if not api or api[:3] in _MAJOR_BASES or api in TOP_FOUR_SYMBOLS:
+        return MAJOR_2027_TAKER_FEE_PCT
+    return MAJOR_2027_TAKER_FEE_PCT
 
 
 _FEE_VERIFICATION_CACHE: tuple[float, dict[str, Any]] | None = None
@@ -82,17 +137,15 @@ def verify_top_four_pairs() -> dict[str, Any]:
     for api_sym in TOP_FOUR_SYMBOLS:
         display = f"{api_sym[:-4]}/USDT"
         half_spread = fetch_book_spread_half_pct(api_sym)
-        # Apr 2026 universal schedule: all Advanced Spot USDT pairs → 0%/0.02%
-        # Tier 0 0.01% taker applies to documented Tier-0 subset (Dec 2025 list used USD pairs;
-        # blog Apr 2026 moved universal rate to 0.02% for all pairs; BNB/USD etc. remain 0.01%).
+        # Apr 2026 universal schedule until 2027-01-15 12:00 UTC; then VIP-1 pair rates.
         tier0 = False
         pairs[display] = {
             "api_symbol": api_sym,
             "status": "TRADING",
-            "fee_tier_label": "advanced_spot_universal",
+            "fee_tier_label": "advanced_spot_2027_vip1" if schedule_2027_active() else "advanced_spot_universal",
             "is_tier0_001_taker": tier0,
-            "maker_fee_pct": UNIVERSAL_MAKER_FEE_PCT,
-            "taker_fee_pct": UNIVERSAL_TAKER_FEE_PCT,
+            "maker_fee_pct": scheduled_maker_fee(api_sym),
+            "taker_fee_pct": scheduled_taker_fee(api_sym),
             "orderbook_half_spread_pct": round(half_spread, 6),
             "orderbook_full_spread_pct": round(half_spread * 2, 6),
             "platform_spread": 0.0,

@@ -600,7 +600,9 @@ async def test_protected_ioc_uses_arrival_book_and_does_not_reuse_depth(tmp_path
     monkeypatch.setattr(paper, "assess_book_freshness", lambda *_, **_kw: {"freshness_result": paper.FRESHNESS_FRESH})
     fill, why = await runner._try_fill("ETHUSDT", "BUY", 2, 10, filters, budget=20)
     assert not why
-    assert fill[:3] == (1, 10.02, 10.02 * paper.TAKER_FEE)
+    from backend.config.trading_economics import taker_fee_for
+
+    assert fill[:3] == (1, 10.02, 10.02 * taker_fee_for("ETHUSDT"))
     assert await runner._try_fill("ETHUSDT", "BUY", 2, 10, filters, budget=20) == (None, "PAPER_IOC_UNFILLED")
 
 

@@ -443,7 +443,7 @@ def test_day_structure_posterior_learns_realized_net_not_later_candle(tmp_path) 
 
 
 def test_early_managed_horizon_prefers_observed_bid_to_candle(tmp_path) -> None:
-    from backend.config.trading_economics import TAKER_FEE
+    from backend.config.trading_economics import taker_fee_for
     from backend.services.decision_book_tape import record_paper_executable
     from backend.services.verified_paper_execution import _closed_paper_roundtrips
 
@@ -478,7 +478,7 @@ def test_early_managed_horizon_prefers_observed_bid_to_candle(tmp_path) -> None:
     assert rows[0]["closed_at"] == entry + 600.0
     assert abs(rows[0]["net_return"] - (-10.0 / 100.05)) < 1e-10
     assert rows[0]["horizon_price_basis"] == "observed_bid_mark"
-    assert abs(rows[0]["horizon_counterfactual_net"] - (95.0 * (1 - TAKER_FEE) - 100.05) / 100.05) < 1e-10
+    assert abs(rows[0]["horizon_counterfactual_net"] - (95.0 * (1 - taker_fee_for("BTCUSDT")) - 100.05) / 100.05) < 1e-10
     early = _closed_paper_roundtrips(paper, entry + 700.0, market)
     assert len(early) == 1
     assert early[0]["horizon_counterfactual_net"] is None
@@ -562,3 +562,77 @@ def test_discovery_day_signals_rejects_pending_reclaim_and_falling_knife(tmp_pat
     # Same 15m bucket produces deterministic opportunity_id even if anchor ticks slightly
     same_bucket = discovery_day_signals(str(market2), reclaim_bar + 60, now_ts=reclaim_bar + 121)
     assert same_bucket[0].opportunity_id == emitted[0].opportunity_id
+
+
+def test_early_trend_requires_green_reclaim_bar(tmp_path) -> None:
+    from datetime import datetime, timezone
+
+    from backend.services.paper_position_management import discovery_day_signals
+
+    start = 1_700_000_000
+    market = tmp_path / "early.db"
+    rows = []
+
+    def _add(ts: int, open_: float, close: float, vol: float) -> None:
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        high = max(open_, close) + 0.05
+        low = min(open_, close) - 0.05
+        rows.append((iso, "ETH-USDT", "1m", open_, high, low, close, vol))
+
+    px = 103.5
+    for i in range(80):
+        _add(start + i * 60, px, px - 0.04, 9.0)
+        px -= 0.04
+    for i in range(50):
+        _add(start + (80 + i) * 60, 100.0, 100.0, 8.0)
+    px = 100.10
+    for i in range(10):
+        _add(start + (130 + i) * 60, px, px + 0.08, 20.0)
+        px += 0.08
+    with sqlite3.connect(market) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
+    last_bar = start + 139 * 60
+    emitted = discovery_day_signals(str(market), last_bar, now_ts=last_bar + 61)
+    assert len(emitted) == 1
+    assert emitted[0].setup == "EARLY_TREND_CONTINUATION"
+
+    red_bar = last_bar + 60
+    iso = datetime.fromtimestamp(red_bar, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+    with sqlite3.connect(market) as conn:
+        conn.execute(
+            "INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)",
+            (iso, "ETH-USDT", "1m", px, px + 0.02, px - 0.20, px - 0.12, 20.0),
+        )
+    assert discovery_day_signals(str(market), red_bar, now_ts=red_bar + 61) == []
+
+
+def test_structure_fill_rejects_red_bar_and_high_chase() -> None:
+    from backend.services.paper_position_management import _structure_fill_still_valid
+
+    bars_15 = [{"low": 100.0, "high": 101.0, "close": 100.4, "open": 100.2}] * 20
+    rising = [(float(i), 100.0 + i * 0.01, 100.05 + i * 0.01, 99.98 + i * 0.01, 100.02 + i * 0.01, 10.0) for i in range(16)]
+    assert _structure_fill_still_valid("HTF_TREND_PULLBACK", bars_15, rising)
+    red = list(rising)
+    last = red[-1]
+    red[-1] = (last[0], last[4], last[4] + 0.01, last[4] - 0.05, last[4] - 0.03, last[5])
+    assert not _structure_fill_still_valid("HTF_TREND_PULLBACK", bars_15, red)
+    chased = [(float(i), 100.0, 100.8, 99.9, 100.75, 10.0) for i in range(16)]
+    chased[-1] = (15.0, 100.70, 100.82, 100.68, 100.80, 10.0)
+    chased[-2] = (14.0, 100.60, 100.72, 100.58, 100.70, 10.0)
+    assert not _structure_fill_still_valid("VWAP_REVERSION", bars_15, chased)
+    assert not _structure_fill_still_valid("RANGE_BOUNCE", bars_15, chased)
+
+
+def test_day_structure_learned_exit_waits_for_fifteen_minutes() -> None:
+    from backend.services.paper_position_management import (
+        LIFECYCLE_DAY_STRUCTURE,
+        LIFECYCLE_DAY_VERIFIED,
+        LIFECYCLE_SCALP,
+        structure_learned_exit_terminal,
+    )
+
+    assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 15.0, -0.01) is None
+    assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 900.0, -0.01) == -0.01
+    assert structure_learned_exit_terminal(LIFECYCLE_DAY_VERIFIED, 15.0, -0.01) == -0.01
+    assert structure_learned_exit_terminal(LIFECYCLE_SCALP, 15.0, -0.01) == -0.01

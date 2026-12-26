@@ -106,6 +106,32 @@ def test_day_verified_lead_lag_triggers_and_ranks_by_lag(tmp_path: Path) -> None
     assert sigs[0].score > sigs[1].score
 
 
+def test_day_lead_lag_rejects_red_response_bar(tmp_path: Path) -> None:
+    db = tmp_path / "red.db"
+    conn = _init_ohlcv_db(db)
+    base_ts = 1_760_000_000
+    n = 70
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 + 0.90 * ((i + 1) / 15.0) for i in range(15)]
+    eth = [2000.0 * (1.0 + wobble[i]) for i in range(55)] + [2000.0 * (1.0 + 0.0025 * ((i + 1) / 15.0)) for i in range(15)]
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(55)] + [100.0 + 0.40 * ((i + 1) / 15.0) for i in range(15)]
+    xrp = [2.0 * (1.0 + wobble[i]) for i in range(55)] + [2.0 * (1.0 + 0.0080 * ((i + 1) / 15.0)) for i in range(15)]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, eth)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol)
+    _insert_bars(conn, "XRP-USDT", base_ts, xrp)
+    last_ts = datetime.fromtimestamp(base_ts + (n - 1) * 60, tz=timezone.utc).isoformat()
+    conn.execute(
+        "UPDATE feature_ohlcv SET open=?, high=?, low=?, close=? WHERE symbol=? AND ts=?",
+        (eth[-1] + 1.0, eth[-1] + 1.2, eth[-1] - 2.0, eth[-1] - 1.5, "ETH-USDT", last_ts),
+    )
+    conn.commit()
+    conn.close()
+    as_of = base_ts + n * 60 + 5
+    sigs = evaluate_day_verified_signals(str(db), now_ts=as_of)
+    assert [s.symbol for s in sigs] == ["SOLUSDT"]
+
+
 def test_day_lead_lag_rejects_flat_weak_or_reversing_alts(tmp_path: Path) -> None:
     db = tmp_path / "reject.db"
     conn = _init_ohlcv_db(db)

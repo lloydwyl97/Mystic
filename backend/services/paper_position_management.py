@@ -30,6 +30,13 @@ LIFECYCLE_DAY_STRUCTURE = "day_structure_managed_v1"
 LIFECYCLE_SCALP = "scalp_managed_v1"
 MANAGED_LIFECYCLES = frozenset({LIFECYCLE_DAY_VERIFIED, LIFECYCLE_DAY_STRUCTURE, LIFECYCLE_SCALP})
 STRUCTURE_SETUPS = ENABLED_SETUPS | frozenset({"EARLY_TREND_CONTINUATION", "STRUCTURED_PULLBACK_RECLAIM"})
+# Structure theses are 15-minute. Learned continuation may not cash them out
+# on the first noise ticks; 0-15s DAY structure exits won 2.6% on the old book.
+DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC = 900.0
+# Bounce/reversion fills that are already within 20 bp of the 15m high are chases.
+STRUCTURE_CHASE_HIGH_BPS = 20.0
+# HTF pullback fills more than 30 bp off the 15m low were the losing chase bucket.
+HTF_MAX_DIST_LOW_BPS = 30.0
 
 STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_position_state (
@@ -114,7 +121,7 @@ def horizon_quote_return(
     before: float,
 ) -> tuple[float, float] | None:
     """Fixed-horizon return marked at an observed bid, not a hypothetical fill."""
-    from backend.config.trading_economics import TAKER_FEE
+    from backend.config.trading_economics import taker_fee_for
     from backend.services.decision_book_tape import observed_quote_bid_between
 
     target = float(entry_time) + int(horizon_sec)
@@ -134,7 +141,7 @@ def horizon_quote_return(
         return None
     basis = quantity * entry_price + max(0.0, entry_fee)
     proceeds = quantity * bid
-    net = proceeds - proceeds * float(TAKER_FEE) - basis
+    net = proceeds - proceeds * float(taker_fee_for(symbol, label_time)) - basis
     if basis <= 0 or not math.isfinite(net):
         return None
     return net / basis, label_time
@@ -156,7 +163,7 @@ def horizon_mark_return(
     The close is used only after that bar has closed, and only when ``before``
     is past it. The early exit price is not an input. Returns ``(net_return, label_time)``.
     """
-    from backend.config.trading_economics import TAKER_FEE
+    from backend.config.trading_economics import taker_fee_for
     from backend.services.day_v2.lifecycle_sim import ohlcv_bars_1m
 
     moment = float(entry_time) + int(horizon_sec)
@@ -176,7 +183,7 @@ def horizon_mark_return(
         return None
     basis = quantity * entry_price + max(0.0, entry_fee)
     proceeds = quantity * close
-    net = proceeds - proceeds * float(TAKER_FEE) - basis
+    net = proceeds - proceeds * float(taker_fee_for(symbol, label_time)) - basis
     if basis <= 0 or not math.isfinite(net):
         return None
     return net / basis, label_time
@@ -464,6 +471,38 @@ def continuation_terminal(
     return float(unrealized_net) + value
 
 
+def minute_bar_reclaimed(bars: list[Any]) -> bool:
+    """True when the last closed 1m bar is not red and closes above the prior close."""
+    if len(bars) < 2:
+        return False
+    prev, last = bars[-2], bars[-1]
+    if isinstance(last, dict):
+        close = float(last["close"])
+        open_ = float(last["open"])
+        prev_close = float(prev["close"])
+    else:
+        close = float(last[4])
+        open_ = float(last[1])
+        prev_close = float(prev[4])
+    return close >= open_ and close > prev_close
+
+
+def structure_learned_exit_terminal(lifecycle: str, age_sec: float, terminal: float | None) -> float | None:
+    """Withhold learned continuation on DAY structure until the 15m thesis bar can develop."""
+    if str(lifecycle or "") == LIFECYCLE_DAY_STRUCTURE and float(age_sec) < DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC:
+        return None
+    return terminal
+
+
+def _window_high_low(bars: list[Any], count: int) -> tuple[float, float]:
+    window = bars[-count:] if bars else []
+    if not window:
+        return 0.0, 0.0
+    if isinstance(window[0], dict):
+        return max(float(b["high"]) for b in window), min(float(b["low"]) for b in window)
+    return max(float(b[2]) for b in window), min(float(b[3]) for b in window)
+
+
 def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Early-trend and structured-pullback classifications as paper entries.
 
@@ -508,6 +547,12 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
             bar_reclaimed = len(bars) >= 2 and prior_low_held and float(bars[-1]["close"]) > float(bars[-1]["open"]) and float(bars[-1]["close"]) > float(bars[-2]["close"])
             reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
             if not (bar_reclaimed and ret_5 > 0.0 and reclaim_zone):
+                continue
+        if setup == EARLY_TREND:
+            # Old-book early-trend fills on a red 1m bar were 101 trades / -$14.21.
+            # Green fill bars were 79 trades / +$0.38. Require the same completed
+            # reclaim used by structured pullback, plus a positive 5m response.
+            if not minute_bar_reclaimed(bars) or float(found.get("ret_5") or 0.0) <= 0.0:
                 continue
         price = float(found.get("price") or bars[-1]["close"])
         width = float(found.get("atr") or atr or 0.0)
@@ -569,6 +614,8 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
             if hit.setup not in STRUCTURE_SETUPS:
                 continue
             one_min = _load_closed_1m_bars(market_path, symbol, limit=20, as_of=moment)
+            if not _structure_fill_still_valid(hit.setup, bars_15, one_min):
+                continue
             out.append(
                 VerifiedAlphaSignal(
                     engine_id="DAY_V2",
@@ -593,6 +640,30 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
                 )
             )
     return out
+
+
+def _structure_fill_still_valid(setup: str, bars_15: list[dict[str, float]], one_min: list[tuple[float, float, float, float, float, float]]) -> bool:
+    """Keep 15m structure signals only while the live 1m fill is still the setup, not a chase."""
+    name = str(setup or "")
+    if name not in {"HTF_TREND_PULLBACK", "RANGE_BOUNCE", "VWAP_REVERSION"}:
+        return True
+    if len(one_min) < 16 or not minute_bar_reclaimed(one_min):
+        return False
+    live = float(one_min[-1][4])
+    if live <= 0:
+        return False
+    high_15, low_15 = _window_high_low(one_min, 15)
+    dist_high_bps = ((high_15 / live) - 1.0) * 1e4 if high_15 > 0 else 0.0
+    dist_low_bps = ((live / low_15) - 1.0) * 1e4 if low_15 > 0 else 0.0
+    if name == "HTF_TREND_PULLBACK":
+        return dist_low_bps <= HTF_MAX_DIST_LOW_BPS
+    if dist_high_bps < STRUCTURE_CHASE_HIGH_BPS:
+        return False
+    if name == "RANGE_BOUNCE" and len(bars_15) >= 20:
+        low20 = min(float(b["low"]) for b in bars_15[-20:])
+        if low20 <= 0 or live > low20 * 1.005:
+            return False
+    return True
 
 
 def _interval_bars(db_path: str, symbol: str, interval: str, bar_sec: int, as_of: float, limit: int) -> list[dict[str, float]]:

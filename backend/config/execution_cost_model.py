@@ -57,9 +57,13 @@ def _api(symbol: str) -> str:
     return s
 
 
-def expected_exchange_commission_rt_pct(*, taker_entry: bool = True, taker_exit: bool = True) -> float:
-    entry = TAKER_COMMISSION_PCT if taker_entry else MAKER_COMMISSION_PCT
-    exit_ = TAKER_COMMISSION_PCT if taker_exit else MAKER_COMMISSION_PCT
+def expected_exchange_commission_rt_pct(*, taker_entry: bool = True, taker_exit: bool = True, symbol: str | None = None, when: float | None = None) -> float:
+    from backend.config.trading_economics import maker_fee_for, taker_fee_for
+
+    maker = maker_fee_for(symbol, when)
+    taker = taker_fee_for(symbol, when)
+    entry = taker if taker_entry else maker
+    exit_ = taker if taker_exit else maker
     rt = entry + exit_
     if BNB_FEE_PAYMENT_ACTIVE:
         rt *= 1.0 - BNB_TAKER_DISCOUNT
@@ -74,8 +78,8 @@ def expected_slippage_rt_pct() -> float:
     return max(MIN_SLIPPAGE_ONE_WAY_PCT * 2.0, MEASURED_SLIPPAGE_ONE_WAY_PCT * 2.0)
 
 
-def honest_all_in_rt_pct(symbol: str) -> float:
-    return expected_exchange_commission_rt_pct() + expected_spread_pct(symbol) + expected_slippage_rt_pct()
+def honest_all_in_rt_pct(symbol: str, when: float | None = None) -> float:
+    return expected_exchange_commission_rt_pct(symbol=symbol, when=when) + expected_spread_pct(symbol) + expected_slippage_rt_pct()
 
 
 def bnb_savings_usd(*, notional_usd: float, trades: int = 1) -> float:

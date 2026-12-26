@@ -292,6 +292,9 @@ def _lead_lag_catchup(
     cost = float(honest_all_in_rt_pct(symbol))
     if lag < min_lag or lag <= cost:
         return None
+    # Old-book DAY lead-lag fills on a red 1m bar were -$40.88; green fill bars were +$2.11.
+    if not _minute_response_held(alt_bars):
+        return None
     return {
         "btc_ret": float(btc_ret),
         "alt_ret": float(alt_ret),
@@ -301,6 +304,14 @@ def _lead_lag_catchup(
         "lag": float(lag),
         "cost": float(cost),
     }
+
+
+def _minute_response_held(bars: list[tuple[float, float, float, float, float, float]]) -> bool:
+    """Last closed 1m bar must still be responding: not red, and above the prior close."""
+    if len(bars) < 2:
+        return False
+    last, prev = bars[-1], bars[-2]
+    return float(last[4]) >= float(last[1]) and float(last[4]) > float(prev[4])
 
 
 def _aligned_return(bars: list[tuple[float, float, float, float, float, float]], lookback_min: int) -> float | None:

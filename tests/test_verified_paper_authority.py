@@ -341,7 +341,7 @@ def test_paper_aliases_presentation_and_operator_pause(tmp_path, monkeypatch):
 
 
 def test_verified_views_agree_with_positions_dust_and_fills(tmp_path, monkeypatch):
-    from backend.config.trading_economics import TAKER_FEE
+    from backend.config.trading_economics import taker_fee_for
 
     _enable(monkeypatch)
     market = _ledger(tmp_path)
@@ -385,7 +385,7 @@ def test_verified_views_agree_with_positions_dust_and_fills(tmp_path, monkeypatc
         assert value["day_open_positions_count"] == value["scalp_open_positions_count"] == 1
         assert {row["symbol"] for row in value["positions"]} == {"BTCUSDT", "SOLUSDT"}
         assert value["dust_by_coin"][0]["symbol"] == "XRPUSDT"
-        assert value["dust_market_value"] == pytest.approx(0.4 * (1 - TAKER_FEE))
+        assert value["dust_market_value"] == pytest.approx(0.4 * (1 - taker_fee_for("XRPUSDT")))
         assert value["active_position_market_value"] == pytest.approx(102)
     assert status["equity_check"] == pytest.approx(status["total_equity"])
     assert status["performance_equity"] == pytest.approx(status["total_equity"], abs=1e-8)

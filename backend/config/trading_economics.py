@@ -70,6 +70,22 @@ FEE_SCHEDULE_SOURCE_DATE: Final[str] = os.getenv("FEE_SCHEDULE_SOURCE_DATE", "20
 
 MAKER_FEE: Final[float] = _env_float("MAKER_FEE", BINANCE_US_MAKER_FEE_PCT)
 TAKER_FEE: Final[float] = _env_float("TAKER_FEE", BINANCE_US_TAKER_FEE_PCT)
+
+
+def taker_fee_for(symbol: str | None = None, when: float | None = None) -> float:
+    """Runtime taker fee. The 2027 pair schedule overrides the April 2026 env pin."""
+    from backend.config.binance_us_fee_schedule import scheduled_taker_fee
+
+    return float(scheduled_taker_fee(symbol, when, fallback=TAKER_FEE))
+
+
+def maker_fee_for(symbol: str | None = None, when: float | None = None) -> float:
+    """Runtime maker fee. The 2027 pair schedule overrides the April 2026 env pin."""
+    from backend.config.binance_us_fee_schedule import scheduled_maker_fee
+
+    return float(scheduled_maker_fee(symbol, when, fallback=MAKER_FEE))
+
+
 # One-sided slippage buffer beyond order-book (Advanced Trading has no platform spread).
 SLIPPAGE_BUFFER: Final[float] = _env_float("SLIPPAGE_BUFFER", 0.0001)
 # Default order-book half-spread estimate (live measured via bookTicker; override via env).
@@ -81,6 +97,8 @@ def canonical_roundtrip_cost_pct(
     spread_pct: float | None = None,
     buy_impact_pct: float = 0.0,
     sell_impact_pct: float = 0.0,
+    symbol: str | None = None,
+    when: float | None = None,
 ) -> float:
     """One executable round-trip cost for every edge consumer.
 
@@ -91,7 +109,7 @@ def canonical_roundtrip_cost_pct(
     both sides. Impact is added only when a book walk supplies it. The flat
     estimate and the live spread are never both included.
     """
-    fee = 2.0 * TAKER_FEE
+    fee = 2.0 * taker_fee_for(symbol, when)
     slip = 2.0 * SLIPPAGE_BUFFER
     half = ORDERBOOK_HALF_SPREAD_ESTIMATE if spread_pct is None else max(0.0, float(spread_pct)) / 2.0
     impact = max(0.0, float(buy_impact_pct or 0.0)) + max(0.0, float(sell_impact_pct or 0.0))
@@ -241,7 +259,10 @@ def get_trading_economics_display() -> dict[str, Any]:
         "roundtrip_estimated_cost_pct": snap.estimated_roundtrip_cost,
         "roundtrip_estimated_cost_bps": round(snap.estimated_roundtrip_cost * 10000, 2),
         "fee_schedule_source_date": snap.fee_schedule_source_date,
-        "fee_schedule_note": ("Binance.US Advanced Spot: 0% maker / 0.02% taker universal (Apr 2026). No platform spread; order-book spread + slippage buffer only."),
+        "fee_schedule_note": (
+            "Binance.US Advanced Spot: 0% maker / 0.02% taker universal through 2027-01-15 07:00 ET; "
+            "then VIP-1 BTC 0.015%/0.025% and ETH/SOL/XRP 0.25%/0.40%. No platform spread; order-book spread + slippage buffer only."
+        ),
         "min_net_profit_to_sell_pct": snap.min_net_profit_to_sell,
         "day_notional_mult": snap.day_notional_mult,
         "day_base_notional_per_slot_usd": DAY_BASE_NOTIONAL_PER_SLOT_USD,

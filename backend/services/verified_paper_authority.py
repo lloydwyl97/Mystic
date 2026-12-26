@@ -89,7 +89,7 @@ def _current_code_reading(db) -> dict[str, Any]:
 
 def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     """Read-only view of the verified paper book. None when the ledger is absent."""
-    from backend.config.trading_economics import TAKER_FEE
+    from backend.config.trading_economics import taker_fee_for
     from backend.services.verified_alpha_signals import VERIFIED_MAX_CONCURRENT_PER_ENGINE
     from backend.services.verified_paper_execution import VerifiedPaper, _connect, _operator_blocks, ledger_path
 
@@ -133,8 +133,10 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     block = "PAPER_OPERATOR_PAUSE" if _operator_blocks(market_path) else ""
     active = [row for row in positions if not row["dust"]]
     dust = [row for row in positions if row["dust"]]
-    mark_value = sum(float(row["quantity"]) * float(row["mark"]) * (1.0 - float(TAKER_FEE)) for row in positions)
-    unrealized = sum(float(row["quantity"]) * (float(row["mark"]) * (1.0 - float(TAKER_FEE)) - float(row["entry_price"])) - float(row["remaining_entry_fee"] or 0.0) for row in positions)
+    mark_value = sum(float(row["quantity"]) * float(row["mark"]) * (1.0 - float(taker_fee_for(row["symbol"]))) for row in positions)
+    unrealized = sum(
+        float(row["quantity"]) * (float(row["mark"]) * (1.0 - float(taker_fee_for(row["symbol"]))) - float(row["entry_price"])) - float(row["remaining_entry_fee"] or 0.0) for row in positions
+    )
     drawdown = (high - equity_f) / high if high > 0 else 0.0
     rows = []
     for row in positions:
@@ -142,7 +144,8 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         entry = float(row["entry_price"])
         mark = float(row["mark"])
         basis = qty * entry + max(0.0, float(row["remaining_entry_fee"] or 0.0))
-        unreal = qty * (mark * (1.0 - float(TAKER_FEE)) - entry) - float(row["remaining_entry_fee"] or 0.0)
+        fee = float(taker_fee_for(row["symbol"]))
+        unreal = qty * (mark * (1.0 - fee) - entry) - float(row["remaining_entry_fee"] or 0.0)
         hold_min = max(0.0, now.timestamp() - float(row["opened"] or now.timestamp())) / 60.0
         rows.append(
             {
@@ -154,8 +157,8 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
                 "quantity": qty,
                 "entry_fee": float(row["remaining_entry_fee"] or 0.0),
                 "market_value": qty * mark,
-                "net_liquidatable_value": qty * mark * (1.0 - float(TAKER_FEE)),
-                "estimated_liquidation_cost": qty * mark * float(TAKER_FEE),
+                "net_liquidatable_value": qty * mark * (1.0 - fee),
+                "estimated_liquidation_cost": qty * mark * fee,
                 "entry_price": entry,
                 "average_price": entry,
                 "current_price": mark,

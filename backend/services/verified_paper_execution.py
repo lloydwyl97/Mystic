@@ -19,7 +19,7 @@ from statistics import median
 from types import SimpleNamespace
 
 from backend.config.protected_execution import PROTECTED_LIMIT_ALLOW_PARTIAL
-from backend.config.trading_economics import TAKER_FEE
+from backend.config.trading_economics import taker_fee_for
 from backend.config.trading_mode import TradingMode, TradingModeError, resolve_trading_mode
 from backend.services.circuit_breaker_service import read_persisted_entry_control
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
@@ -875,10 +875,10 @@ def _continuation_rank_adjustment(market_path, sig, decision: float) -> float | 
     if market_path is None or not Path(market_path).is_file() or Path(market_path).stat().st_size <= 0:
         return None
     try:
-        from backend.config.trading_economics import TAKER_FEE
+        from backend.config.trading_economics import taker_fee_for
         from backend.services.paper_position_management import continuation_terminal
 
-        cost = 2.0 * float(TAKER_FEE)
+        cost = 2.0 * float(taker_fee_for(str(getattr(sig, "symbol", "") or ""), float(decision)))
         price = float(getattr(sig, "close_price", 0.0) or 0.0)
         if not math.isfinite(price) or price <= 0:
             price = 1.0
@@ -1218,7 +1218,10 @@ class VerifiedPaper:
     @staticmethod
     def _equity(db):
         account = db.execute("SELECT * FROM paper_account").fetchone()
-        value = db.execute("SELECT COALESCE(SUM(mark*quantity*(1-?)),0) FROM paper_positions", (TAKER_FEE,)).fetchone()[0]
+        rows = db.execute("SELECT symbol, mark, quantity FROM paper_positions").fetchall()
+        value = 0.0
+        for row in rows:
+            value += float(row["mark"] or 0.0) * float(row["quantity"] or 0.0) * (1.0 - float(taker_fee_for(row["symbol"])))
         return account, account["cash"] + value
 
     def _budget(self, db, positions, engine, symbol, ask, atr, filters, cfg):
@@ -1288,7 +1291,7 @@ class VerifiedPaper:
         limit = pre.protected_limit_price
         qty = min(qty, pre.executable_qty)
         if buy:
-            qty = min(qty, budget / (limit * (1 + TAKER_FEE)))
+            qty = min(qty, budget / (limit * (1 + taker_fee_for(symbol))))
         qty = _floor(qty, filters.step_size)
         if not _valid_amount(qty, limit, filters):
             return None, "VENUE_MINIMUM"
@@ -1346,7 +1349,7 @@ class VerifiedPaper:
                     await asyncio.to_thread(record_paper_executable, str(self.market), **receipt)
                 except Exception:
                     logger.debug("EXECUTABLE_ARRIVAL_RECORD_FAILED", exc_info=True)
-        return (qty, price, qty * price * TAKER_FEE, submitted, observed_at), ""
+        return (qty, price, qty * price * taker_fee_for(symbol, observed_at), submitted, observed_at), ""
 
     @staticmethod
     def _trade(db, engine, symbol, setup, side, opportunity, fill, *, reason=None, pnl=None) -> int:
@@ -1915,12 +1918,13 @@ class VerifiedPaper:
             continuation_terminal,
             load_state,
             record_decision,
+            structure_learned_exit_terminal,
             update_excursion,
         )
 
         engine, symbol, setup, price = p["engine_id"], p["symbol"], p["setup"], p["entry_price"]
         exit_setup = BTC_PAPER_EXIT_SETUP.get(setup, setup)
-        cost = 2 * TAKER_FEE
+        cost = 2 * taker_fee_for(symbol, now)
         prior_net = None
 
         def _touch(db):
@@ -1979,7 +1983,11 @@ class VerifiedPaper:
                 setup=exit_setup,
                 atr_1h_at_entry=atr_1h,
                 objective_structural=objective,
-                expected_terminal_net=terminal,
+                expected_terminal_net=structure_learned_exit_terminal(
+                    str((state or {}).get("lifecycle") or ""),
+                    max(0.0, now - float(p["opened"] or now)),
+                    terminal,
+                ),
                 now=now,
             )
         else:
@@ -2232,10 +2240,10 @@ def status(market_path):
                     (engine,),
                 ).fetchone()
             )
-            unrealized = db.execute(
-                "SELECT COALESCE(SUM(quantity*(mark*(1-?)-entry_price)-remaining_entry_fee),0) FROM paper_positions WHERE engine_id=?",
-                (TAKER_FEE, engine),
-            ).fetchone()[0]
+            unrealized = 0.0
+            for pos in db.execute("SELECT symbol, quantity, mark, entry_price, remaining_entry_fee FROM paper_positions WHERE engine_id=?", (engine,)):
+                fee = float(taker_fee_for(pos["symbol"]))
+                unrealized += float(pos["quantity"] or 0.0) * (float(pos["mark"] or 0.0) * (1.0 - fee) - float(pos["entry_price"] or 0.0)) - float(pos["remaining_entry_fee"] or 0.0)
             latest_priority = db.execute("SELECT decision_at, policy FROM paper_entry_priority WHERE engine_id=? ORDER BY decision_at DESC LIMIT 1", (engine,)).fetchone() if priority_exists else None
             last_shadow_row = (
                 db.execute(
