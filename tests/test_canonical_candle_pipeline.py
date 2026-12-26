@@ -321,6 +321,36 @@ async def test_startup_hydrate_repairs_gaps_instead_of_redownloading_history(mon
 
 
 @pytest.mark.asyncio
+async def test_startup_hydrate_keeps_current_htf_instead_of_rewriting_history(monkeypatch):
+    pipe = CanonicalCandlePipeline()
+    start = 1_700_000_000_000
+    pipe._cached_start_ms = start
+    pipe._now_ms = lambda: start + 3_600_000  # type: ignore[method-assign]
+    pipe.refresh_live = AsyncMock(return_value={})
+    pipe.repair_gaps = AsyncMock(return_value={"repaired_fetched": 0})
+    pipe.backfill_range = AsyncMock(return_value={"fetched": 0})
+    pipe.ensure_htf_history_depth = AsyncMock(return_value=[])
+    pipe.publish_redis = AsyncMock()
+    monkeypatch.setattr("backend.services.canonical_candle_store.delete_unaligned_persist_now_rows", lambda *_args, **_kwargs: 0)
+
+    def fake_load(symbol, interval, start_ms=None, end_ms=None, limit=None):
+        if interval == "1m":
+            raise AssertionError("current HTF hydrate must not reload full 1m history")
+        open_ms = pipe._completed_open_ms(interval)
+        return [{"open_ms": open_ms, "completed": True}]
+
+    monkeypatch.setattr("backend.services.canonical_candle_pipeline.load_aligned_candles", fake_load)
+    monkeypatch.setattr(
+        "backend.services.canonical_candle_store.aggregate_exact_from_1m",
+        lambda *_args, **_kwargs: (_ for _ in ()).throw(AssertionError("must not reaggregate current HTF")),
+    )
+    await pipe.startup_hydrate(["BTCUSDT"])
+    pipe.backfill_range.assert_not_awaited()
+    assert pipe._hydrate_done is True
+    assert pipe.publish_redis.await_count >= 1
+
+
+@pytest.mark.asyncio
 async def test_refresh_live_skips_full_history_before_hydrate(monkeypatch):
     pipe = CanonicalCandlePipeline()
     pipe._cached_start_ms = 1_700_000_000_000

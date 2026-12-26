@@ -404,14 +404,51 @@ class CanonicalCandlePipeline:
         from backend.services.canonical_candle_store import aggregate_exact_from_1m, upsert_completed_candles
 
         for symbol in symbols:
-            bars_1m = await asyncio.to_thread(load_aligned_candles, symbol, "1m", start_ms=start_ms)
+            bars_1m = None
             for interval in CANONICAL_CANDLE_INTERVALS:
                 if interval == "1m":
                     continue
+                end_ms = self._completed_open_ms(interval)
+                # Restart hydrate must not rewrite months of already-stored HTF
+                # bars. That select-then-upsert loop holds SQLite and stalls the
+                # live 1m writer until the supervisor declares market data stale.
+                current = await asyncio.to_thread(
+                    load_aligned_candles,
+                    symbol,
+                    interval,
+                    start_ms=end_ms,
+                    end_ms=end_ms,
+                )
+                if current:
+                    tail = await asyncio.to_thread(
+                        load_aligned_candles,
+                        symbol,
+                        interval,
+                        limit=200,
+                    )
+                    if tail:
+                        await self.publish_redis(symbol, interval, tail, None)
+                    out["streams"].append({"symbol": symbol, "interval": interval, "aggregated": 0, "kept": True})
+                    await asyncio.sleep(0.01)
+                    continue
+                if bars_1m is None:
+                    bars_1m = await asyncio.to_thread(load_aligned_candles, symbol, "1m", start_ms=start_ms)
                 aggregated = await asyncio.to_thread(aggregate_exact_from_1m, bars_1m, interval)
                 if aggregated:
-                    async with self._lock:
-                        await asyncio.to_thread(upsert_completed_candles, symbol, interval, aggregated)
+                    last_exc: Exception | None = None
+                    for attempt in range(5):
+                        try:
+                            async with self._lock:
+                                await asyncio.to_thread(upsert_completed_candles, symbol, interval, aggregated)
+                            last_exc = None
+                            break
+                        except Exception as exc:
+                            last_exc = exc
+                            if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                                raise
+                            await asyncio.sleep(0.4 * (attempt + 1))
+                    if last_exc is not None:
+                        raise last_exc
                     await self.publish_redis(symbol, interval, aggregated[-200:], None)
                 out["streams"].append({"symbol": symbol, "interval": interval, "aggregated": len(aggregated)})
                 await asyncio.sleep(0.05)
@@ -643,14 +680,23 @@ class CanonicalCandlePipeline:
             await asyncio.sleep(120)
 
     async def _hydrate_background(self) -> None:
-        try:
-            await self.startup_hydrate()
-            self._hydrate_done = True
-            logger.info("canonical candle hydrate complete")
-        except asyncio.CancelledError:
-            raise
-        except Exception as exc:
-            logger.exception("canonical startup hydrate failed: %s", exc)
+        last_exc: Exception | None = None
+        for attempt in range(4):
+            try:
+                await self.startup_hydrate()
+                self._hydrate_done = True
+                logger.info("canonical candle hydrate complete")
+                return
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                last_exc = exc
+                logger.exception("canonical startup hydrate failed: %s", exc)
+                if "locked" not in str(exc).lower() and "busy" not in str(exc).lower():
+                    return
+                await asyncio.sleep(2.0 * (attempt + 1))
+        if last_exc is not None:
+            logger.error("canonical startup hydrate gave up after lock retries: %s", last_exc)
 
     async def start(self) -> None:
         if self._running:
