@@ -199,7 +199,14 @@ def fold(db_path: str, *, now: float | None = None) -> int:
                 (ENGINE,),
             )
         )
-        buys = {str(row["opportunity"]): row for row in source.execute("SELECT opportunity, price, filled FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled")}
+        buy_cols = {str(r[1]) for r in source.execute("PRAGMA table_info(paper_trades)")}
+        sha_sql = ", code_sha" if "code_sha" in buy_cols else ", NULL AS code_sha"
+        buys = {str(row["opportunity"]): row for row in source.execute(f"SELECT opportunity, price, filled{sha_sql} FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled")}
+        if "code_sha" in buy_cols:
+            from backend.services.verified_paper_execution import current_paper_code_sha
+
+            current_sha = current_paper_code_sha()
+            buys = {opp: row for opp, row in buys.items() if str(row["code_sha"] or "") == current_sha}
         grouped: dict[str, list] = {}
         for row in source.execute(f"SELECT opportunity, evaluated_at, features_json, {net_sql} AS unrealized_net FROM paper_position_decisions ORDER BY evaluated_at"):
             grouped.setdefault(str(row["opportunity"]), []).append(row)

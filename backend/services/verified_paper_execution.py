@@ -44,6 +44,7 @@ from backend.services.verified_alpha_signals import (
     evaluate_day_verified_signals,
     evaluate_paper_btc_signals,
     evaluate_scalp_verified_signals,
+    is_symbol_on_verified_cooldown,
     verified_alpha_only_enabled,
     verified_scalp_executable_edge,
 )
@@ -1575,6 +1576,8 @@ class VerifiedPaper:
         result = "PAPER_OPERATOR_PAUSE" if blocked else ""
         if not result and (len(active) >= VERIFIED_MAX_CONCURRENT_PER_ENGINE or any(p["symbol"] == sig.symbol for p in active)):
             result = "PAPER_ENGINE_CAPACITY_OR_SYMBOL_OPEN"
+        if not result and is_symbol_on_verified_cooldown(str(self.path), engine, sig.symbol, now_ts=now, mode="paper"):
+            result = "PAPER_VERIFIED_COOLDOWN"
         fill = None
         if not result and not allow_orders:
             result = "EVALUATED_AFTER_ORDER_WINDOW"

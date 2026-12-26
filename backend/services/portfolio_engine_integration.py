@@ -2661,6 +2661,9 @@ class PortfolioEngineIntegration:
 
             diag_emitter = get_decision_event_emitter()
             db_path = str(self.engine.db_path)
+            from backend.services.verified_paper_execution import ledger_path
+
+            cooldown_db = str(ledger_path(db_path))
             now_ts = time.time()
             signals = await asyncio.to_thread(evaluate_day_verified_signals, db_path, now_ts=now_ts)
             if not signals:
@@ -2741,7 +2744,7 @@ class PortfolioEngineIntegration:
                         frozen_features=sig.frozen_features,
                     )
                     continue
-                if await asyncio.to_thread(is_symbol_on_verified_cooldown, db_path, "DAY_V2", norm, now_ts=now_ts):
+                if await asyncio.to_thread(is_symbol_on_verified_cooldown, cooldown_db, "DAY_V2", norm, now_ts=now_ts, mode="paper"):
                     diag_emitter.emit_decision_event(
                         engine_id="DAY_V2",
                         strategy="DAY",
@@ -3001,6 +3004,9 @@ class PortfolioEngineIntegration:
             if not live_entry_enabled(cfg.resolved_structural_mode()):
                 return
             db_path = str(self.engine.db_path)
+            from backend.services.verified_paper_execution import ledger_path
+
+            cooldown_db = str(ledger_path(db_path))
             try:
                 scalp_share = get_capital_shares()[1]
             except ValueError:
@@ -3093,7 +3099,7 @@ class PortfolioEngineIntegration:
                         frozen_features=sig.frozen_features,
                     )
                     continue
-                if await asyncio.to_thread(is_symbol_on_verified_cooldown, db_path, "SCALP_V2", norm_key, now_ts=now_ts):
+                if await asyncio.to_thread(is_symbol_on_verified_cooldown, cooldown_db, "SCALP_V2", norm_key, now_ts=now_ts, mode="paper"):
                     diag_emitter.emit_decision_event(
                         engine_id="SCALP_V2",
                         strategy=s_strat,

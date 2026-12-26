@@ -37,6 +37,8 @@ DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC = 900.0
 STRUCTURE_CHASE_HIGH_BPS = 20.0
 # HTF pullback fills more than 30 bp off the 15m low were the losing chase bucket.
 HTF_MAX_DIST_LOW_BPS = 30.0
+# A 15-minute structure signal is only executable while that close is still fresh.
+STRUCTURE_SIGNAL_MAX_AGE_SEC = 180.0
 
 STATE_SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_position_state (
@@ -608,7 +610,7 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         if len(bars_15) < 32:
             continue
         last_open = float(bars_15[-1].get("ts_epoch") or 0.0)
-        if last_open <= 0 or (moment - (last_open + 900.0)) > 1200.0:
+        if last_open <= 0 or (moment - (last_open + 900.0)) > STRUCTURE_SIGNAL_MAX_AGE_SEC:
             continue
         for hit in evaluate_all_entry_signals(symbol, bars_15, bars_1h, bars_4h):
             if hit.setup not in STRUCTURE_SETUPS:

@@ -1690,7 +1690,14 @@ def fold_verified_paper_advantages(market_db: str, *, now: float | None = None) 
                 """
             )
         )
-        buys = {str(row["opportunity"]): row for row in source.execute("SELECT opportunity, price, filled, fee FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled, id")}
+        buy_cols = {str(r[1]) for r in source.execute("PRAGMA table_info(paper_trades)")}
+        sha_sql = ", code_sha" if "code_sha" in buy_cols else ", NULL AS code_sha"
+        buys = {str(row["opportunity"]): row for row in source.execute(f"SELECT opportunity, price, filled, fee{sha_sql} FROM paper_trades WHERE UPPER(side)='BUY' ORDER BY filled, id")}
+        if "code_sha" in buy_cols:
+            from backend.services.verified_paper_execution import current_paper_code_sha
+
+            current_sha = current_paper_code_sha()
+            buys = {opp: row for opp, row in buys.items() if str(row["code_sha"] or "") == current_sha}
         pt_cols = {str(r[1]) for r in source.execute("PRAGMA table_info(paper_trades)")}
         qty_expr = "quantity" if "quantity" in pt_cols else "1.0 AS quantity"
         exr_expr = "exit_reason" if "exit_reason" in pt_cols else "'' AS exit_reason"

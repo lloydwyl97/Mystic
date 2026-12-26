@@ -636,3 +636,27 @@ def test_day_structure_learned_exit_waits_for_fifteen_minutes() -> None:
     assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 900.0, -0.01) == -0.01
     assert structure_learned_exit_terminal(LIFECYCLE_DAY_VERIFIED, 15.0, -0.01) == -0.01
     assert structure_learned_exit_terminal(LIFECYCLE_SCALP, 15.0, -0.01) == -0.01
+
+
+def test_structure_day_signals_reject_a_stale_fifteen_minute_close(tmp_path) -> None:
+    from datetime import datetime, timezone
+
+    from backend.services.paper_position_management import STRUCTURE_SIGNAL_MAX_AGE_SEC, structure_day_signals
+
+    market = tmp_path / "stale15.db"
+    start = 1_700_000_000
+    with sqlite3.connect(market) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        rows = []
+        px = 100.0
+        for i in range(40):
+            ts = start + i * 900
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "ETH-USDT", "15m", px, px + 0.4, px - 0.4, px + 0.1, 10.0))
+            px += 0.1
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
+    last_open = start + 39 * 900
+    fresh = structure_day_signals(str(market), last_open + 900, now_ts=last_open + 900 + 60)
+    stale = structure_day_signals(str(market), last_open + 900, now_ts=last_open + 900 + STRUCTURE_SIGNAL_MAX_AGE_SEC + 1)
+    assert stale == []
+    assert isinstance(fresh, list)
