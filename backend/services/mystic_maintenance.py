@@ -359,6 +359,9 @@ def harden_permissions(cfg: MaintConfig, *, dry_run: bool) -> list[dict[str, Any
     if cfg.backups_root.is_dir():
         targets.append((cfg.backups_root, 0o700))
         for root, dirs, files in os.walk(cfg.backups_root):
+            if Path(root) == cfg.backup_dir.parent:
+                # The physical backup helper manages ownership of its staging tree.
+                dirs[:] = [name for name in dirs if not name.startswith(".rolling-physical-")]
             targets += [(Path(root) / d, 0o700) for d in dirs]
             targets += [(Path(root) / f, 0o600) for f in files]
     ids = _owner_ids(cfg.owner)
