@@ -6,10 +6,10 @@ a device to format or a change to the live DB. All SQLite and gzip operations
 run as the database owner. The prior verified copy survives until the exact
 new conventional archive has passed integrity and gzip round-trip checks.
 """
+
 from __future__ import annotations
 
 import argparse
-from contextlib import closing
 import gzip
 import hashlib
 import json
@@ -22,12 +22,17 @@ import subprocess
 import sys
 import tempfile
 import time
+from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 
 GIB = 1024**3
 BLOCK = 4 * 1024**2
 PREFIX = ".rolling-physical-"
+LEGACY_PREFIX = ".physical-stage-"
+COPY_MAX_SECONDS = 3 * 3600
+PUBLISH_MAX_SECONDS = 6 * 3600
+WORKER_GRACE_SECONDS = 300
 
 
 def _utc():
@@ -67,7 +72,7 @@ def _atomic_json(path: Path, payload: dict):
             temp.unlink(missing_ok=True)
 
 
-def copy_snapshot(source: Path, target: Path, outer: Path, reserve: int, *, max_seconds: float = 2700) -> int:
+def copy_snapshot(source: Path, target: Path, outer: Path, reserve: int, *, max_seconds: float = COPY_MAX_SECONDS) -> int:
     """Copy a pinned online snapshot; check capacity on the *outer* filesystem."""
     if target.exists() or target.is_symlink():
         raise FileExistsError(target)
@@ -85,7 +90,7 @@ def copy_snapshot(source: Path, target: Path, outer: Path, reserve: int, *, max_
     return target.stat().st_size
 
 
-def publish_snapshot(source: Path, snapshot: Path, directory: Path, stamp: str, reserve: int, *, max_seconds: float = 2700) -> dict:
+def publish_snapshot(source: Path, snapshot: Path, directory: Path, stamp: str, reserve: int, *, max_seconds: float = PUBLISH_MAX_SECONDS) -> dict:
     """Integrity-check the physical file and publish its exact gzip representation."""
     deadline = time.monotonic() + max_seconds
     if not re.fullmatch(r"\d{8}T\d{6}Z", stamp):
@@ -146,10 +151,17 @@ def publish_snapshot(source: Path, snapshot: Path, directory: Path, stamp: str, 
         created = datetime.strptime(stamp, "%Y%m%dT%H%M%SZ").replace(tzinfo=timezone.utc).isoformat()
         finished = _utc().isoformat()
         record = {
-            "name": name, "source": str(source.resolve()), "created_utc": created,
-            "verified_utc": finished, "integrity": "ok", "sha256": first.hexdigest(),
-            "bytes": count, "compressed": True, "compressed_utc": finished,
-            "gz_bytes": checked_archive.stat().st_size, "reason": "verified_online_compressed_staging",
+            "name": name,
+            "source": str(source.resolve()),
+            "created_utc": created,
+            "verified_utc": finished,
+            "integrity": "ok",
+            "sha256": first.hexdigest(),
+            "bytes": count,
+            "compressed": True,
+            "compressed_utc": finished,
+            "gz_bytes": checked_archive.stat().st_size,
+            "reason": "verified_online_compressed_staging",
         }
         if manifest.exists():
             previous = json.loads(manifest.read_text())
@@ -172,17 +184,113 @@ def _command(args: list[str], **kwargs):
     return subprocess.run(args, check=True, **kwargs)
 
 
+def _phase_timeout(phase: str) -> int:
+    return PUBLISH_MAX_SECONDS if phase == "publish" else COPY_MAX_SECONDS
+
+
 def _worker(owner: str, *args: str) -> dict:
     # The worker can neither format nor mount devices. It sees the read-only
     # live source and our purpose-created mountpoint.
-    cmd = ["timeout", "--kill-after=30s", "3000s", "runuser", "-u", owner, "--", "nice", "-n", "15", "ionice", "-c3",
-           sys.executable, str(Path(__file__).resolve()), *args]
+    phase = "copy"
+    if "--phase" in args:
+        phase = args[args.index("--phase") + 1]
+    timeout = _phase_timeout(phase) + WORKER_GRACE_SECONDS
+    cmd = [
+        "timeout",
+        "--kill-after=30s",
+        f"{timeout}s",
+        "runuser",
+        "-u",
+        owner,
+        "--",
+        "nice",
+        "-n",
+        "15",
+        "ionice",
+        "-c2",
+        "-n7",
+        sys.executable,
+        str(Path(__file__).resolve()),
+        *args,
+    ]
     done = _command(cmd, capture_output=True, text=True)
     return json.loads(done.stdout.strip().splitlines()[-1])
 
 
 def _owned_stage(stage: Path) -> bool:
     return stage.is_dir() and not stage.is_symlink() and stage.stat().st_uid == 0
+
+
+def image_attached(image: Path) -> bool:
+    if not image.is_file() or image.is_symlink():
+        return False
+    try:
+        done = subprocess.run(["losetup", "-j", str(image)], capture_output=True, text=True, check=False)
+    except FileNotFoundError:
+        return False
+    return done.returncode == 0 and bool(done.stdout.strip())
+
+
+def reclaim_legacy_stages(outer: Path) -> list[str]:
+    """Drop abandoned pre-rolling physical stages that are no longer mounted."""
+    removed: list[str] = []
+    if not outer.is_dir():
+        return removed
+    for stage in sorted(outer.glob(LEGACY_PREFIX + "*")):
+        if not stage.is_dir() or stage.is_symlink():
+            continue
+        if image_attached(stage / "physical.img"):
+            continue
+        shutil.rmtree(stage)
+        removed.append(stage.name)
+    return removed
+
+
+def _stage_record(stage: Path) -> dict | None:
+    try:
+        record = json.loads((stage / "state.json").read_text())
+    except (OSError, ValueError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+def recover_stage_ownership(stage: Path) -> None:
+    """Keep helper-owned stages root-owned after a permissions sweep."""
+    if os.geteuid() != 0 or not stage.is_dir() or stage.is_symlink():
+        return
+    os.chown(stage, 0, 0)
+    stage.chmod(0o711)
+    for child in stage.iterdir():
+        if child.is_symlink() or child.name == "mount":
+            continue
+        os.chown(child, 0, 0)
+
+
+def select_resume_stage(outer: Path, source: Path) -> Path | None:
+    """Reuse one valid stage and discard extra incomplete leftovers."""
+    stages = sorted(p for p in outer.glob(PREFIX + "*") if p.is_dir() and not p.is_symlink())
+    source_name = str(source.resolve())
+    for stage in stages:
+        record = _stage_record(stage)
+        if record and record.get("source") == source_name:
+            recover_stage_ownership(stage)
+    owned = [p for p in stages if _owned_stage(p)]
+    if not owned:
+        if stages:
+            raise RuntimeError("unrecognized compressed stage retained for review")
+        return None
+    completed = [p for p in owned if (_stage_record(p) or {}).get("copied")]
+    incomplete = [p for p in owned if p not in completed]
+    if len(completed) > 1:
+        raise RuntimeError("multiple compressed backup stages need operator review")
+    keep = completed[0] if completed else max(incomplete, key=lambda p: p.stat().st_mtime)
+    for stage in incomplete:
+        if stage == keep:
+            continue
+        if image_attached(stage / "physical.img"):
+            raise RuntimeError("incomplete stage is still attached")
+        shutil.rmtree(stage)
+    return keep
 
 
 def staged_backup(source: Path, directory: Path, owner: str, reserve: int) -> dict:
@@ -194,12 +302,11 @@ def staged_backup(source: Path, directory: Path, owner: str, reserve: int) -> di
     directory.mkdir(parents=True, exist_ok=True)
     uid, gid = pwd.getpwnam(owner).pw_uid, pwd.getpwnam(owner).pw_gid
     outer = directory.parent
-    _guard(outer, reserve, time.monotonic() + 2700)
-    stages = sorted(p for p in outer.glob(PREFIX + "*") if _owned_stage(p))
-    if len(stages) > 1:
-        raise RuntimeError("multiple compressed backup stages need operator review")
-    existing = bool(stages)
-    stage = stages[0] if existing else Path(tempfile.mkdtemp(prefix=PREFIX, dir=outer))
+    reclaim_legacy_stages(outer)
+    _guard(outer, reserve, time.monotonic() + PUBLISH_MAX_SECONDS)
+    resume = select_resume_stage(outer, source)
+    existing = resume is not None
+    stage = resume if existing else Path(tempfile.mkdtemp(prefix=PREFIX, dir=outer))
     stage.chmod(0o711)  # Traversal for the unprivileged snapshot worker only.
     image, mountpoint, state = stage / "physical.img", stage / "mount", stage / "state.json"
     if existing:
@@ -236,8 +343,7 @@ def staged_backup(source: Path, directory: Path, owner: str, reserve: int) -> di
         try:
             os.chown(mountpoint, uid, gid)
             mountpoint.chmod(0o700)
-            output = _worker(owner, "--phase", "copy", "--source", str(source), "--snapshot", str(mountpoint / "snapshot.db"),
-                             "--directory", str(outer), "--reserve", str(reserve))
+            output = _worker(owner, "--phase", "copy", "--source", str(source), "--snapshot", str(mountpoint / "snapshot.db"), "--directory", str(outer), "--reserve", str(reserve))
             record["bytes"] = int(output["bytes"])
         finally:
             _command(["umount", str(mountpoint)])
@@ -270,8 +376,7 @@ def staged_backup(source: Path, directory: Path, owner: str, reserve: int) -> di
         snapshot = mountpoint / "snapshot.db"
         if snapshot.stat().st_size != record["bytes"]:
             raise OSError("completed physical stage size mismatch")
-        result = _worker(owner, "--phase", "publish", "--source", str(source), "--snapshot", str(snapshot), "--stamp", stamp,
-                         "--directory", str(directory), "--reserve", str(reserve))
+        result = _worker(owner, "--phase", "publish", "--source", str(source), "--snapshot", str(snapshot), "--stamp", stamp, "--directory", str(directory), "--reserve", str(reserve))
         if result.get("status") != "ok":
             raise OSError(str(result))
     finally:

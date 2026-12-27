@@ -80,6 +80,11 @@ def test_live_db_catalog_and_non_db_files_are_not_candidates(cfg):
     (cfg.backups_root / "archive").mkdir()
     (cfg.backups_root / "archive" / "mystic_trading.db.pre_x.gz").write_bytes(b"gz")
     (cfg.backups_root / "adaptive-state-pre-x.db").write_bytes(b"x")
+    stage = cfg.backups_root / ".rolling-physical-locked"
+    stage.mkdir()
+    (stage / "mystic_trading.db").write_bytes(b"stage")
+    (cfg.backups_root / ".physical-stage-old").mkdir()
+    ((cfg.backups_root / ".physical-stage-old") / "mystic_trading.db").write_bytes(b"legacy")
     assert m.deploy_snapshot_candidates(cfg) == []
 
 

@@ -1,4 +1,5 @@
 """Prove the full compressed physical backup worker without privileged mounts."""
+
 import gzip
 import hashlib
 import json
@@ -74,3 +75,34 @@ def test_existing_wrong_archive_is_never_overwritten(snapshot):
         physical.publish_snapshot(source, target, directory, STAMP, 0)
     assert archive.read_bytes() == wrong
     assert not (directory / f"mystic_trading_{STAMP}.db.json").exists()
+
+
+def test_publish_deadline_covers_a_large_database_pass():
+    assert physical.PUBLISH_MAX_SECONDS >= 6 * 3600
+    assert physical.COPY_MAX_SECONDS >= 3 * 3600
+    assert physical._phase_timeout("publish") > 3000
+
+
+def test_legacy_physical_stage_is_reclaimed_when_unattached(tmp_path, monkeypatch):
+    leftover = tmp_path / ".physical-stage-20261225T185320Z.opSEwD"
+    leftover.mkdir()
+    (leftover / "physical.img").write_bytes(b"abandoned")
+    monkeypatch.setattr(physical, "image_attached", lambda _image: False)
+    assert physical.reclaim_legacy_stages(tmp_path) == [leftover.name]
+    assert not leftover.exists()
+
+
+def test_resume_keeps_completed_stage_and_drops_incomplete_extras(tmp_path, monkeypatch):
+    source = tmp_path / "live.db"
+    source.write_bytes(b"sqlite")
+    completed = tmp_path / ".rolling-physical-keep"
+    extra = tmp_path / ".rolling-physical-extra"
+    for stage, copied in ((completed, True), (extra, False)):
+        stage.mkdir()
+        (stage / "state.json").write_text(json.dumps({"source": str(source.resolve()), "stamp": STAMP, "copied": copied}))
+    monkeypatch.setattr(physical, "recover_stage_ownership", lambda _stage: None)
+    monkeypatch.setattr(physical, "_owned_stage", lambda _stage: True)
+    monkeypatch.setattr(physical, "image_attached", lambda _image: False)
+    assert physical.select_resume_stage(tmp_path, source) == completed
+    assert completed.exists()
+    assert not extra.exists()

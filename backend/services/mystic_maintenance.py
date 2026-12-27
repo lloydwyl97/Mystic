@@ -361,7 +361,7 @@ def harden_permissions(cfg: MaintConfig, *, dry_run: bool) -> list[dict[str, Any
         for root, dirs, files in os.walk(cfg.backups_root):
             if Path(root) == cfg.backup_dir.parent:
                 # The physical backup helper manages ownership of its staging tree.
-                dirs[:] = [name for name in dirs if not name.startswith(".rolling-physical-")]
+                dirs[:] = [name for name in dirs if not name.startswith((".rolling-physical-", ".physical-stage-"))]
             targets += [(Path(root) / d, 0o700) for d in dirs]
             targets += [(Path(root) / f, 0o600) for f in files]
     ids = _owner_ids(cfg.owner)
@@ -598,14 +598,17 @@ def create_backup(cfg: MaintConfig, *, dry_run: bool, reason: str = "scheduled")
         )
         try:
             supplemental = scheduled_fallback(
-                db, cfg.backups_root / "logical", now=utc_now(),
-                cadence_hours=cfg.backup_interval_hours, reserve=reserve,
-                source_reserve=source_reserve, dry_run=dry_run,
+                db,
+                cfg.backups_root / "logical",
+                now=utc_now(),
+                cadence_hours=cfg.backup_interval_hours,
+                reserve=reserve,
+                source_reserve=source_reserve,
+                dry_run=dry_run,
             )
         except (OSError, ValueError, sqlite3.Error) as exc:
             supplemental = {"status": "supplemental_failed", "error": str(exc)[:250]}
-        return {"status": "skipped", "reason": "insufficient_free_space", "free_bytes": free,
-                "need_bytes": need, "supplemental_logical_backup": supplemental}
+        return {"status": "skipped", "reason": "insufficient_free_space", "free_bytes": free, "need_bytes": need, "supplemental_logical_backup": supplemental}
     ts = utc_now().replace(microsecond=0)
     final = cfg.backup_dir / backup_name(ts)
     if dry_run:
@@ -739,7 +742,15 @@ def backup_paper_ledgers(cfg: MaintConfig, *, dry_run: bool) -> dict[str, Any]:
         if result.get("status") != "ok":
             continue
         backups = catalog()
-        keep = select_retained(backups, now=now, keep_hourly=cfg.keep_hourly, keep_daily=cfg.keep_daily, keep_weekly=cfg.keep_weekly, pinned=pinned_names(folder), single_verified_backup=cfg.single_verified_backup)
+        keep = select_retained(
+            backups,
+            now=now,
+            keep_hourly=cfg.keep_hourly,
+            keep_daily=cfg.keep_daily,
+            keep_weekly=cfg.keep_weekly,
+            pinned=pinned_names(folder),
+            single_verified_backup=cfg.single_verified_backup,
+        )
         opened = open_paths()
         for b in backups:
             if b.path not in keep and b.verified and not _is_open(b.path, opened):
@@ -813,7 +824,12 @@ def deploy_snapshot_candidates(cfg: MaintConfig) -> list[Path]:
     for entry in sorted(root.iterdir()):
         if entry.is_symlink() or entry == cfg.backup_dir:
             continue
-        children = sorted(entry.iterdir()) if entry.is_dir() else [entry]
+        if entry.name.startswith((".rolling-physical-", ".physical-stage-")):
+            continue
+        try:
+            children = sorted(entry.iterdir()) if entry.is_dir() else [entry]
+        except OSError:
+            continue
         found += [p for p in children if p.is_file() and not p.is_symlink() and fnmatch.fnmatch(p.name, DEPLOY_SNAPSHOT_GLOB)]
     live = cfg.live_db.resolve()
     return [p for p in found if p.resolve() != live]
@@ -927,6 +943,18 @@ def adopt_deploy_snapshots(
         out["adopted"].append({"origin": str(path), "name": final.name, "sha256": digest, "bytes": manifest["bytes"], "compressed": wal_pending})
         logger.info("MAINT deploy_snapshot_adopted %s", json.dumps({"origin": str(path), "name": final.name, "compressed": wal_pending}))
     return out
+
+
+def reclaim_abandoned_backup_stages(cfg: MaintConfig, *, dry_run: bool) -> dict[str, Any]:
+    """Remove leftover physical staging trees that are no longer attached."""
+    if dry_run or os.geteuid() != 0 or not cfg.backups_root.is_dir():
+        return {"removed": []}
+    repo = str(cfg.repo)
+    if repo not in sys.path:
+        sys.path.insert(0, repo)
+    from scripts.mystic_compressed_physical_backup import reclaim_legacy_stages
+
+    return {"removed": reclaim_legacy_stages(cfg.backups_root)}
 
 
 def unmanaged_backups(cfg: MaintConfig) -> list[dict[str, Any]]:
@@ -1068,7 +1096,7 @@ def apply_backup_retention(
         else:
             errors.append(f"compress {b.path.name}: {res.get('error')}")
             logger.warning("BACKUP_ROTATION_FAILED compress %s: %s", b.path.name, res.get("error"))
-    for path in ([] if cfg.single_verified_backup else redundant_archive_copies(cfg, backups, now=moment, max_age=unverified_max_age)):
+    for path in [] if cfg.single_verified_backup else redundant_archive_copies(cfg, backups, now=moment, max_age=unverified_max_age):
         if _is_open(path, opened) or path.name in pinned:
             _action(actions, "skip_open_backup", path, dry_run=dry_run)
             continue
@@ -1883,8 +1911,22 @@ def _run_owner_task(cfg: MaintConfig, task: str, *args: str) -> dict[str, Any]:
         if resume_stage and not tools_ready:
             return {"status": "error", "error": "existing physical stage requires its compressed backup tools"}
         if use_staging and tools_ready:
-            cmd = ["unshare", "--mount", "--propagation", "private", sys.executable, str(helper), "--source", str(cfg.live_db),
-                   "--directory", str(cfg.backup_dir), "--owner", cfg.owner, "--reserve", str(max(cfg.backup_free_reserve_bytes, 3 * GIB))]
+            cmd = [
+                "unshare",
+                "--mount",
+                "--propagation",
+                "private",
+                sys.executable,
+                str(helper),
+                "--source",
+                str(cfg.live_db),
+                "--directory",
+                str(cfg.backup_dir),
+                "--owner",
+                cfg.owner,
+                "--reserve",
+                str(max(cfg.backup_free_reserve_bytes, 3 * GIB)),
+            ]
             res = subprocess.run(cmd, capture_output=True, text=True, cwd=str(cfg.repo), check=False)
             try:
                 return json.loads(res.stdout.strip().splitlines()[-1])
@@ -1926,6 +1968,7 @@ def run_maintenance(
                 return _finish(cfg, report, dry_run=dry_run)
             opened = open_paths()
             report["permissions"] = harden_permissions(cfg, dry_run=dry_run)
+            report["backup_stage_cleanup"] = reclaim_abandoned_backup_stages(cfg, dry_run=dry_run)
             report["temp"] = clean_temp(cfg, mode=mode, dry_run=dry_run, opened=opened)
             report["logs"] = apply_log_retention(cfg, mode=mode, dry_run=dry_run, opened=opened)
             report["errors"] += report["logs"].get("errors", [])

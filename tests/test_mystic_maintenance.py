@@ -878,6 +878,7 @@ def test_single_backup_default_is_enabled():
 
 def test_single_backup_resumes_completed_stage_even_with_free_space(cfg, monkeypatch):
     from types import SimpleNamespace
+
     cfg.single_verified_backup = True
     _live_db(cfg)
     (cfg.repo / "scripts" / "mystic_compressed_physical_backup.py").write_text("# helper fixture")
@@ -885,9 +886,11 @@ def test_single_backup_resumes_completed_stage_even_with_free_space(cfg, monkeyp
     monkeypatch.setattr(m.os, "geteuid", lambda: 0)
     monkeypatch.setattr(m.shutil, "which", lambda name: f"/usr/bin/{name}")
     calls = []
+
     def fake_run(cmd, **kwargs):
         calls.append(cmd)
         return SimpleNamespace(stdout='{"status":"ok"}', stderr="", returncode=0)
+
     monkeypatch.setattr(m.subprocess, "run", fake_run)
     assert m.backup_due(cfg)
     assert m._run_owner_task(cfg, "backup-create")["status"] == "ok"
@@ -895,3 +898,15 @@ def test_single_backup_resumes_completed_stage_even_with_free_space(cfg, monkeyp
     assert "mystic_compressed_physical_backup.py" in calls[0][5]
     assert m._run_owner_task(cfg, "backup-create", "--dry-run")["status"] == "ok"
     assert calls[1][0] != "unshare"
+
+
+def test_permissions_leave_rolling_stage_for_the_backup_helper(cfg):
+    stage = cfg.backup_dir.parent / ".rolling-physical-fixture"
+    stage.mkdir()
+    stage.chmod(0o711)
+    marker = stage / "physical.img"
+    marker.write_bytes(b"img")
+    marker.chmod(0o600)
+    m.harden_permissions(cfg, dry_run=False)
+    assert stage.stat().st_mode & 0o777 == 0o711
+    assert marker.stat().st_mode & 0o777 == 0o600
