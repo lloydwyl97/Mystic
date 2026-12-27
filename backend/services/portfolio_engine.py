@@ -28916,6 +28916,11 @@ class PortfolioEngine:
 
         loop = asyncio.get_running_loop()
         try:
+            from backend.services.verified_paper_reporting import day_scoreboard
+
+            verified = await asyncio.to_thread(day_scoreboard, self.db_path)
+            if verified is not None:
+                return verified
             row, columns = await loop.run_in_executor(None, _sync_get)
         except sqlite3.OperationalError as exc:
             if is_locked_error(exc):

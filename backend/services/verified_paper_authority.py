@@ -573,15 +573,15 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
 _LEGACY_IDLE = {"LEGACY_SETUP_DISABLED", "REJECTED:LEGACY_SETUP_DISABLED"}
 
 
-def _latest_day_paper_result(market_path: str | Path) -> str:
+def _day_scan(market_path):
     from backend.services.verified_paper_execution import _connect, ledger_path
+    from backend.services.verified_paper_reporting import completed_scan
 
-    path = ledger_path(market_path)
-    if not path.is_file():
-        return ""
-    with _connect(path, read_only=True) as db:
-        row = db.execute("SELECT result FROM paper_decisions WHERE engine_id='DAY_V2' ORDER BY decision_at DESC LIMIT 1").fetchone()
-    return str(row["result"] or "") if row else ""
+    with _connect(ledger_path(market_path), read_only=True) as db:
+        db.execute("BEGIN")
+        scan = completed_scan(db)
+        row = db.execute("SELECT result,decision_at FROM paper_decisions WHERE engine_id='DAY_V2' ORDER BY decision_at DESC LIMIT 1").fetchone()
+        return scan, (str(row[0]), row[1]) if row else ("", None)
 
 
 def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path) -> dict[str, Any]:
@@ -608,9 +608,13 @@ def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path)
         out["capital_deployable"] = False
         out["capital_idle_reason"] = "PAPER_OPERATOR_PAUSE"
     else:
-        latest = _latest_day_paper_result(market_path)
+        scan, (latest, when) = _day_scan(market_path)
+        out["last_scan_at"] = scan
+        out["latest_paper_decision_at"] = when
         out["latest_paper_decision"] = latest or None
         out["capital_deployable"] = True
+        if scan and (when is None or when < scan):
+            latest = "PAPER_POSITION_OPEN" if view["day_active_positions"] else "PAPER_NO_ENTRY"
         out["capital_idle_reason"] = latest if latest and latest not in {"PAPER_OPERATOR_PAUSE", "PAPER_ACCOUNT_BREAKER", "PAPER_ACCOUNT_FAILSAFE"} else "PAPER_ENTRIES_PERMITTED"
     return out
 

@@ -136,10 +136,15 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
     from backend.services.verified_paper_execution import enabled as _vp_enabled
     from backend.services.verified_paper_execution import ledger_path as _vp_ledger_path
 
+    last_candidate = None
     vp_active = bool(not live_armed and _vp_enabled())
     vp_path = _vp_ledger_path(db_path) if vp_active else None
     if vp_active and vp_path is not None and vp_path.is_file():
         with closing(_connect_ro(str(vp_path))) as vp_conn:
+            from backend.services.verified_paper_reporting import completed_scan
+
+            vp_conn.execute("BEGIN")
+            scan = completed_scan(vp_conn)
             r_td = vp_conn.execute(
                 "SELECT COUNT(*), COALESCE(SUM(pnl), 0), SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END), SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) "
                 "FROM paper_trades WHERE engine_id = 'SCALP_V2' AND side = 'SELL' AND substr(timestamp, 1, 10) = ?",
@@ -174,6 +179,9 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
                 cycle = {"cycle_ts": float(max_dec), "decisions": vp_decs}
             else:
                 cycle = {"cycle_ts": None, "decisions": []}
+            last_candidate = cycle if max_dec is not None else None
+            if scan and (max_dec is None or max_dec < scan):
+                cycle = {"cycle_ts": scan, "decisions": []}
         mode = "VERIFIED_PAPER"
     else:
         with closing(_connect_ro(db_path)) as conn:
@@ -250,6 +258,9 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
     else:
         op_mode, blocked = "entry_scan_active", None
     overall, top_blocker = _cycle_verdict(verdict_decisions)
+    if vp_active and cycle["cycle_ts"] and not verdict_decisions:
+        overall = "BLOCKED" if blocked else "NO_ENTRY"
+        top_blocker = blocked
     out: dict[str, Any] = {
         "runner_active": active,
         "engine": "scalp",
@@ -270,6 +281,7 @@ def live_status(db_path: str, redis_client: Any) -> dict[str, Any]:
         "operational_summary": {"operational_mode": op_mode, "entry_blocked_reason": blocked},
         "overall_decision": overall,
         "top_blocker": top_blocker,
+        "last_candidate_cycle": last_candidate,
         "latest_cycle": {
             "cycle_ts": cycle["cycle_ts"],
             "age_sec": round(time.time() - cycle["cycle_ts"], 1) if cycle["cycle_ts"] is not None else None,
