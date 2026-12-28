@@ -453,7 +453,14 @@ def load_health(db_path: str = DATABASE_PATH) -> dict[str, Any] | None:
             ).fetchone()
         if not row or not row[0]:
             return None
-        return json.loads(row[0])
+        payload = json.loads(row[0])
+        block = payload.get("last_execution_block")
+        current = current_execution_block(block if isinstance(block, dict) else None)
+        payload["last_execution_block"] = current
+        diagnosis = payload.get("capital_idle_diagnosis")
+        if isinstance(diagnosis, dict):
+            diagnosis["last_execution_block"] = (current or {}).get("reject_reason")
+        return payload
     except Exception:
         return None
 
