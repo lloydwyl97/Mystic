@@ -1,4 +1,5 @@
 """A WAL writer must not move a backup off its initially pinned snapshot."""
+
 import sqlite3
 from contextlib import closing
 from datetime import datetime, timezone
@@ -26,7 +27,12 @@ def test_backup_pins_snapshot_while_source_keeps_writing(tmp_path, monkeypatch):
 
         monkeypatch.setattr(maintenance.shutil, "disk_usage", write_during_copy)
         result = maintenance._write_verified_snapshot(
-            source, dest, owner="", reason="causal_test", ts=datetime.now(timezone.utc), reserve_bytes=0,
+            source,
+            dest,
+            owner="",
+            reason="causal_test",
+            ts=datetime.now(timezone.utc),
+            reserve_bytes=0,
         )
         assert result["status"] == "ok"
         assert after_first_page and writer.execute("SELECT count(*) FROM observations").fetchone()[0] == 601

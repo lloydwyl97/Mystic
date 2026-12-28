@@ -61,28 +61,13 @@ def parse_sample(raw, symbol, observed, last_id):
         p = json.loads(raw)
     except (TypeError, ValueError):
         return None, "missing_or_invalid_payload"
-    if (
-        not isinstance(p, dict)
-        or p.get("source") != "websocket"
-        or symbol not in SYMBOLS
-    ):
+    if not isinstance(p, dict) or p.get("source") != "websocket" or symbol not in SYMBOLS:
         return None, "wrong_source_or_symbol"
     received, published = _num(p.get("source_received_at")), _num(p.get("fetched_at"))
     update = p.get("last_update_id")
-    if (
-        not isinstance(update, int)
-        or isinstance(update, bool)
-        or update <= 0
-        or update <= last_id
-    ):
+    if not isinstance(update, int) or isinstance(update, bool) or update <= 0 or update <= last_id:
         return None, "missing_or_repeated_update_id"
-    if (
-        received is None
-        or published is None
-        or not (
-            0 < received <= published <= observed and observed - received <= MAX_AGE
-        )
-    ):
+    if received is None or published is None or not (0 < received <= published <= observed and observed - received <= MAX_AGE):
         return None, "stale_or_uncertified_receipt"
     bids = _five_levels(p.get("bids"), bids=True)
     asks = _five_levels(p.get("asks"), bids=False)
@@ -106,12 +91,8 @@ def parse_sample(raw, symbol, observed, last_id):
         "bid_qty": sum(q for _, q in bids),
         "ask_qty": sum(q for _, q in asks),
         "age": age,
-        "levels": json.dumps(
-            {"bids": bids, "asks": asks}, allow_nan=False, separators=(",", ":")
-        ),
-        "metadata": json.dumps(
-            meta, sort_keys=True, allow_nan=False, separators=(",", ":")
-        ),
+        "levels": json.dumps({"bids": bids, "asks": asks}, allow_nan=False, separators=(",", ":")),
+        "metadata": json.dumps(meta, sort_keys=True, allow_nan=False, separators=(",", ":")),
         "update": update,
     }, "valid"
 
@@ -122,16 +103,9 @@ def qualified_metadata(raw, *, symbol, observed, age, last_id):
         p = json.loads(raw)
     except (TypeError, ValueError):
         return None
-    if (
-        not isinstance(p, dict)
-        or p.get("version") != VERSION
-        or p.get("symbol") != symbol
-        or p.get("source") != SOURCE
-    ):
+    if not isinstance(p, dict) or p.get("version") != VERSION or p.get("symbol") != symbol or p.get("source") != SOURCE:
         return None
-    received, published, recorded = map(
-        _num, (p.get("received_at"), p.get("published_at"), p.get("observed_at"))
-    )
+    received, published, recorded = map(_num, (p.get("received_at"), p.get("published_at"), p.get("observed_at")))
     update = p.get("last_update_id")
     if None in (received, published, recorded) or not (
         isinstance(update, int)
@@ -149,9 +123,7 @@ def qualified_metadata(raw, *, symbol, observed, age, last_id):
 def _connect(path):
     # Existing SQLite market file only; bounded busy time, no schema or PRAGMA
     # journal changes on the live writer. A busy sample remains missing.
-    return sqlite3.connect(
-        Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=0.4
-    )
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=0.4)
 
 
 def ensure_capture_table(path):
@@ -165,9 +137,7 @@ def ensure_capture_table(path):
             bid_qty_top5 REAL, ask_qty_top5 REAL, book_source TEXT NOT NULL,
             book_age_sec REAL NOT NULL, extras_json TEXT NOT NULL, levels_json TEXT NOT NULL
         )""")
-        db.execute(
-            "CREATE INDEX IF NOT EXISTS idx_verified_ws_quote_symbol_ts ON verified_ws_quote_tape(symbol,ts_utc)"
-        )
+        db.execute("CREATE INDEX IF NOT EXISTS idx_verified_ws_quote_symbol_ts ON verified_ws_quote_tape(symbol,ts_utc)")
 
 
 def load_recent_ids(path, now):
@@ -181,11 +151,7 @@ def load_recent_ids(path, now):
             if row:
                 try:
                     value = json.loads(row[0]).get("last_update_id")
-                    if (
-                        isinstance(value, int)
-                        and not isinstance(value, bool)
-                        and value > 0
-                    ):
+                    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
                         last[symbol] = value
                 except (TypeError, ValueError):
                     pass

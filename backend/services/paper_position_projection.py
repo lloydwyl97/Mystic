@@ -4,6 +4,7 @@ The cache is not the trading ledger. DAY and SCALP lot identities, fills and
 balances remain in their existing authoritative SQLite stores. This projection
 only prevents two lots on one symbol from fighting over a single Redis key.
 """
+
 from __future__ import annotations
 
 import math
@@ -39,10 +40,7 @@ def project_paper_lots(rows) -> dict[str, PaperSymbolProjection]:
             # A malformed authoritative lot must not result in removing it
             # from the cache as if it were closed.
             raise ValueError(f"invalid paper projection lot {raw!r}")
-        grouped[symbol].append(
-            (qty, price, float(opened or 0), int(repairs or 0), float(repaired_at or 0),
-             str(strategy or "day"), str(sleeve or "ACTIVE"), str(trade_id or ""), float(fee or 0))
-        )
+        grouped[symbol].append((qty, price, float(opened or 0), int(repairs or 0), float(repaired_at or 0), str(strategy or "day"), str(sleeve or "ACTIVE"), str(trade_id or ""), float(fee or 0)))
 
     out = {}
     for symbol, lots in grouped.items():

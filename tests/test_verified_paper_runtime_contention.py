@@ -1,4 +1,5 @@
 """Regression coverage for paper runtime contention; no venue or production data."""
+
 import asyncio
 import threading
 from types import SimpleNamespace

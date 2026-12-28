@@ -191,9 +191,11 @@ async def test_live_service_order_book_carries_identity_and_timing(monkeypatch):
     # quota. Use an explicit successful fake charge; refusal is covered by
     # test_order_book_is_not_fetched_when_weight_is_refused.
     charged = []
+
     def grant(path, weight, priority):
         charged.append((path, weight, priority))
         return True
+
     monkeypatch.setattr("backend.utils.binance_weight_limiter.try_consume_sync", grant)
     monkeypatch.setattr("backend.utils.binance_weight_limiter.observe_headers_sync", lambda *_a, **_k: None)
     monkeypatch.setattr(lmd, "_PUBLIC_BOOK_CLIENT", None)

@@ -1712,10 +1712,7 @@ class PaperTradingService:
 
             if only_if_changed:
                 raw = await self.redis_client.hgetall(position_key)
-                existing = {
-                    (k.decode() if isinstance(k, bytes) else str(k)): (v.decode() if isinstance(v, bytes) else str(v))
-                    for k, v in (raw or {}).items()
-                }
+                existing = {(k.decode() if isinstance(k, bytes) else str(k)): (v.decode() if isinstance(v, bytes) else str(v)) for k, v in (raw or {}).items()}
                 same = all(existing.get(k) == v for k, v in position_data.items() if k != "last_updated")
                 if same:
                     if await self.redis_client.ttl(position_key) < 3600:

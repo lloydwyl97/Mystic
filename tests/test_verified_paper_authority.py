@@ -446,8 +446,8 @@ def test_current_display_context_uses_verified_book(tmp_path, monkeypatch):
 
 
 def test_empty_scan_supersedes_both_old_fills(tmp_path, monkeypatch):
-    from backend.services.scalp_v2.live_dashboard import live_status
     from backend.services import task_health_monitor as monitor
+    from backend.services.scalp_v2.live_dashboard import live_status
 
     _enable(monkeypatch)
     monkeypatch.setattr(monitor, "heartbeat_age", lambda _: 1)
@@ -457,8 +457,7 @@ def test_empty_scan_supersedes_both_old_fills(tmp_path, monkeypatch):
     with sqlite3.connect(path) as db:
         db.execute("UPDATE paper_account SET last_bar=60")
         for engine in ("DAY_V2", "SCALP_V2"):
-            db.execute("INSERT INTO paper_decisions VALUES (?,?, 'ETHUSDT','setup',120,120,'PAPER_FILLED')",
-                       (engine, engine))
+            db.execute("INSERT INTO paper_decisions VALUES (?,?, 'ETHUSDT','setup',120,120,'PAPER_FILLED')", (engine, engine))
     assert live_status(str(market), None)["overall_decision"] == "FILLED"
     assert apply_day_health_authority({}, market)["capital_idle_reason"] == "PAPER_FILLED"
     with sqlite3.connect(path) as db:
@@ -475,18 +474,27 @@ def test_empty_scan_supersedes_both_old_fills(tmp_path, monkeypatch):
 
 def test_day_summary_partial_fills_and_utc_boundary(tmp_path, monkeypatch):
     from datetime import datetime, timezone
+
     from backend.services.verified_paper_reporting import day_scoreboard
 
     _enable(monkeypatch)
     market = _ledger(tmp_path)
     with sqlite3.connect(market.with_name("verified_paper_execution.db")) as db:
-        db.executemany("""INSERT INTO paper_trades
+        db.executemany(
+            """INSERT INTO paper_trades
             (engine_id,opportunity,side,filled,pnl,fee,is_synthetic,counts_toward_realized)
-            VALUES (?,?,'SELL',?,?,0.01,?,?)""", [
-                ("DAY_V2","a",86399,-2,0,1), ("DAY_V2","a",86400,1,0,1),
-                ("DAY_V2","b",86450,2,0,1), ("DAY_V2","b",86451,-0.5,0,1),
-                ("SCALP_V2","c",86400,55,0,1), ("DAY_V2","d",86400,55,1,1),
-                ("DAY_V2","e",86400,55,0,0), ("DAY_V2","f",172800,55,0,1)])
+            VALUES (?,?,'SELL',?,?,0.01,?,?)""",
+            [
+                ("DAY_V2", "a", 86399, -2, 0, 1),
+                ("DAY_V2", "a", 86400, 1, 0, 1),
+                ("DAY_V2", "b", 86450, 2, 0, 1),
+                ("DAY_V2", "b", 86451, -0.5, 0, 1),
+                ("SCALP_V2", "c", 86400, 55, 0, 1),
+                ("DAY_V2", "d", 86400, 55, 1, 1),
+                ("DAY_V2", "e", 86400, 55, 0, 0),
+                ("DAY_V2", "f", 172800, 55, 0, 1),
+            ],
+        )
     result = day_scoreboard(market, datetime.fromtimestamp(86500, timezone.utc))
     assert result["sell_fills"] == 3
     assert result["trades"] == 2
@@ -496,8 +504,9 @@ def test_day_summary_partial_fills_and_utc_boundary(tmp_path, monkeypatch):
 
 @pytest.mark.asyncio
 async def test_engine_today_reads_paper_even_without_legacy_rows(tmp_path, monkeypatch):
-    from backend.services.portfolio_engine import PortfolioEngine
     from types import SimpleNamespace
+
+    from backend.services.portfolio_engine import PortfolioEngine
 
     _enable(monkeypatch)
     market = _ledger(tmp_path)

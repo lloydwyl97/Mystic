@@ -3,6 +3,7 @@
 The report is an economic evaluation artifact, not a model/order authority.
 It uses only matured receipts and never blocks the training/portfolio loops.
 """
+
 from __future__ import annotations
 
 import json
@@ -80,9 +81,20 @@ def run_due(paper_db: Path, market_db: Path, report_path: Path, now: float) -> d
         return {"status": "unchanged"}
     # Separate low-priority single-thread process, minimal environment, no order credentials.
     command = [
-        "nice", "-n", "10", sys.executable, "-m", "backend.services.autonomous_research.verified_action_economics",
-        "--paper-db", str(paper_db.resolve()), "--market-db", str(market_db.resolve()),
-        "--as-of", _iso(now), "--prospective-since", PROSPECTIVE_SINCE,
+        "nice",
+        "-n",
+        "10",
+        sys.executable,
+        "-m",
+        "backend.services.autonomous_research.verified_action_economics",
+        "--paper-db",
+        str(paper_db.resolve()),
+        "--market-db",
+        str(market_db.resolve()),
+        "--as-of",
+        _iso(now),
+        "--prospective-since",
+        PROSPECTIVE_SINCE,
     ]
     env = {"PATH": os.defpath, "OPENBLAS_NUM_THREADS": "1", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1", "PYTHONNOUSERSITE": "1"}
     # No shell, no inherited auth environment, no network use in evaluator.
@@ -106,10 +118,7 @@ def run_due(paper_db: Path, market_db: Path, report_path: Path, now: float) -> d
     if followthrough.get("promotion_supported") is not False or followthrough.get("authority_changed") is not False or set(followthrough.get("per_engine", {})) != {"DAY_V2", "SCALP_V2"}:
         raise ValueError("incomplete or unauthorized exit followthrough report")
     exit_summary = {
-        engine: {
-            cohort: {k: data[cohort][k] for k in ("observed", "complete_sampled_paths", "terminal_only", "mean_incremental_net_bps")}
-            for cohort in ("development", "prospective")
-        }
+        engine: {cohort: {k: data[cohort][k] for k in ("observed", "complete_sampled_paths", "terminal_only", "mean_incremental_net_bps")} for cohort in ("development", "prospective")}
         for engine, data in followthrough["per_engine"].items()
     }
     report["schedule"] = {"version": REPORT_VERSION, "completed_as_of_epoch": now, "receipt": receipt, "interval_sec": REPORT_INTERVAL_SEC}

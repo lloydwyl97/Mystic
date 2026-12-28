@@ -329,7 +329,9 @@ def simulate_executable_policy(
                         )
                     )
                     protective = adverse >= _catastrophic_pct(engine)
-                    research_exit = policy == "calibrated" and now >= position["opened"] + horizon / 2 and not position.get("continuation_evaluated") and values is not None and values["SELL"] > values["HOLD"]
+                    research_exit = (
+                        policy == "calibrated" and now >= position["opened"] + horizon / 2 and not position.get("continuation_evaluated") and values is not None and values["SELL"] > values["HOLD"]
+                    )
                     if now >= position["opened"] + horizon / 2 and values is not None:
                         position["continuation_evaluated"] = True
                     exit_now = protective or now - float(position["opened"]) >= horizon or research_exit

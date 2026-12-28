@@ -177,6 +177,7 @@ def _usable(samples: list[dict], *, engine: str, action_head: str, before_epoch:
         kept.append(sample)
     return kept
 
+
 def _solve(matrix: list[list[float]], target: list[float]) -> list[float] | None:
     size = len(target)
     aug = [[*row, target[i]] for i, row in enumerate(matrix)]

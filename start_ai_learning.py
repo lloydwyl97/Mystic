@@ -226,7 +226,6 @@ async def _autonomous_strategy_research_loop() -> None:
         await asyncio.sleep(_MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC)
 
 
-
 def _verified_action_economics_loop() -> None:
     """Dedicated scheduler: training fits must not delay new-evidence evaluation."""
     from pathlib import Path
@@ -250,6 +249,7 @@ def _verified_action_economics_loop() -> None:
             # Failed research does not stop training, trading, or its next scheduled retry.
             logger.warning("VERIFIED_ACTION_ECONOMICS_RETRY %s", type(exc).__name__)
         time.sleep(_MULTI_TARGET_ML_RETRAIN_INTERVAL_SEC)
+
 
 async def main() -> None:
     from backend.utils.process_singleton import AI_LEARNING_PIDFILE, ProcessAlreadyRunning, acquire_process_singleton

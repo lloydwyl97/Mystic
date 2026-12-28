@@ -25513,9 +25513,7 @@ class PortfolioEngine:
             except (TypeError, ValueError):
                 pass
         if live_dust_value <= 0:
-            live_dust_value = sum(
-                float(getattr(p, "quantity", 0) or 0) * float(getattr(p, "entry_price", 0) or 0) for p in positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING"
-            )
+            live_dust_value = sum(float(getattr(p, "quantity", 0) or 0) * float(getattr(p, "entry_price", 0) or 0) for p in positions.values() if getattr(p, "status", "ACTIVE") == "DUST_PENDING")
 
         # Account equity: cash + MTM positions (matches engine._total_equity / persisted ledger row)
         account_equity = self._total_equity
@@ -26867,9 +26865,14 @@ class PortfolioEngine:
                     except (TypeError, ValueError, OSError, OverflowError):
                         entry_dt = getattr(existing, "created_at", now)
                     pos = existing or PaperPosition(
-                        symbol=symbol, quantity=row.quantity, average_price=row.average_price,
-                        current_price=mark, unrealized_pnl=0.0, realized_pnl=0.0,
-                        created_at=entry_dt, last_updated=now,
+                        symbol=symbol,
+                        quantity=row.quantity,
+                        average_price=row.average_price,
+                        current_price=mark,
+                        unrealized_pnl=0.0,
+                        realized_pnl=0.0,
+                        created_at=entry_dt,
+                        last_updated=now,
                     )
                     pos.symbol = symbol
                     pos.quantity = row.quantity

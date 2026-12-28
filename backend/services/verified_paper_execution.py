@@ -2481,4 +2481,5 @@ def status(market_path):
             "positions": [dict(p) for p in VerifiedPaper._positions(db)],
             "decision_identity": chain_summary,
             "policy_comparison": comparison_status(path),
+            "engine_scans": authority.get("engine_scans") or {},
         }

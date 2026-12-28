@@ -44,7 +44,7 @@ def test_a_learned_deterioration_can_prefer_selling():
         samples.extend(
             {
                 "action_head": "HOLD",
-            "forward_return": forward,
+                "forward_return": forward,
                 "spread": 0.001,
                 "momentum": momentum,
                 "available_at": 5.0,
@@ -199,7 +199,7 @@ def test_a_research_sell_does_not_close_the_adaptive_position():
         samples.extend(
             {
                 "action_head": "HOLD",
-            "forward_return": forward,
+                "forward_return": forward,
                 "spread": 0.001,
                 "momentum": momentum,
                 "available_at": 5.0,
@@ -287,7 +287,7 @@ def test_a_miss_does_not_take_a_real_buy_and_current_features_can_sell():
         samples.extend(
             {
                 "action_head": "BUY",
-            "forward_return": forward,
+                "forward_return": forward,
                 "spread": 0.001,
                 "momentum": momentum,
                 "available_at": 5.0,
@@ -307,10 +307,26 @@ def test_a_miss_does_not_take_a_real_buy_and_current_features_can_sell():
     flat = {"bids": [(100.0, 5.0)], "asks": [(100.1, 5.0)], "spread": 0.001}
     opened = {"ts": 10.0, "received_at": 11.0, "books": {"BTCUSDT": flat}, "features": {"BTCUSDT": {"momentum": 0.02}}, "adaptive": {"DAY_V2": {"BTCUSDT": True}}}
     deteriorated = {"ts": 1810.0, "received_at": 1811.0, "books": {"BTCUSDT": flat}, "features": {"BTCUSDT": {"momentum": -0.02}}}
-    held = simulate_executable_policy([opened, deteriorated], policy="calibrated", starting_cash=1000.0, notional=50.0, calibrations={"DAY_V2": model}, continuation_calibrations={"DAY_V2": continuation}, freeze=True)
+    held = simulate_executable_policy(
+        [opened, deteriorated],
+        policy="calibrated",
+        starting_cash=1000.0,
+        notional=50.0,
+        calibrations={"DAY_V2": model},
+        continuation_calibrations={"DAY_V2": continuation},
+        freeze=True,
+    )
     assert any(trade["side"] == "SELL" and trade["ts"] == 1811.0 for trade in held["trades"])
     same = {"ts": 1810.0, "received_at": 1811.0, "books": {"BTCUSDT": flat}, "features": {"BTCUSDT": {"momentum": 0.02}}}
-    kept = simulate_executable_policy([opened, same], policy="calibrated", starting_cash=1000.0, notional=50.0, calibrations={"DAY_V2": model}, continuation_calibrations={"DAY_V2": continuation}, freeze=True)
+    kept = simulate_executable_policy(
+        [opened, same],
+        policy="calibrated",
+        starting_cash=1000.0,
+        notional=50.0,
+        calibrations={"DAY_V2": model},
+        continuation_calibrations={"DAY_V2": continuation},
+        freeze=True,
+    )
     assert not any(trade["side"] == "SELL" for trade in kept["trades"])
     values = action_values(round_trip_cost=0.0004, spread=0.001, open_net=0.01, momentum=-0.02, calibration=continuation, engine="DAY_V2")
     assert values is not None
@@ -318,27 +334,44 @@ def test_a_miss_does_not_take_a_real_buy_and_current_features_can_sell():
     assert values["HOLD"] < values["SELL"]
 
 
-
 def test_calibration_rejects_invalid_and_not_yet_available_evidence():
     import math
 
-    valid = {"action_head": "BUY", "engine": "DAY_V2", "symbol": "BTCUSDT", "horizon_sec": 3600, "complete": True, "decision_at": 1.0,
-             "label_at": 3601.0, "available_at": 3602.0, "outcome_revision": 1, "outcome_revision_current": 1,
-             "spread": 0.001, "forward_return": 0.002, "momentum": 0.01}
+    valid = {
+        "action_head": "BUY",
+        "engine": "DAY_V2",
+        "symbol": "BTCUSDT",
+        "horizon_sec": 3600,
+        "complete": True,
+        "decision_at": 1.0,
+        "label_at": 3601.0,
+        "available_at": 3602.0,
+        "outcome_revision": 1,
+        "outcome_revision_current": 1,
+        "spread": 0.001,
+        "forward_return": 0.002,
+        "momentum": 0.01,
+    }
     rows = [dict(valid) for _ in range(24)]
     for invalid in (
-        {"available_at": float("nan")}, {"label_at": float("inf")}, {"decision_at": float("nan")},
-        {"horizon_sec": "bad"}, {"spread": -0.001}, {"complete": None}, {"outcome_revision": 1.5},
-        {"available_at": 4000.0}, {"available_at": 5000.0},
+        {"available_at": float("nan")},
+        {"label_at": float("inf")},
+        {"decision_at": float("nan")},
+        {"horizon_sec": "bad"},
+        {"spread": -0.001},
+        {"complete": None},
+        {"outcome_revision": 1.5},
+        {"available_at": 4000.0},
+        {"available_at": 5000.0},
     ):
         rows.append(dict(valid, **invalid))
     assert fit_horizon_calibration(rows, engine="DAY_V2", before_epoch=3602.0)["n"] == 0
     model = fit_horizon_calibration(rows, engine="DAY_V2", before_epoch=4000.0)
     assert model["ready"] and model["n"] == 24
-    assert math.isfinite(action_values(round_trip_cost=0.0, spread=0.001, momentum=float("nan"),
-                                       calibration=model, engine="DAY_V2")["BUY"])
+    assert math.isfinite(action_values(round_trip_cost=0.0, spread=0.001, momentum=float("nan"), calibration=model, engine="DAY_V2")["BUY"])
     assert action_values(round_trip_cost=0.0, spread=float("nan"), calibration=model, engine="DAY_V2") is None
     assert action_values(round_trip_cost=0.0, spread=0.001, calibration=model, engine="SCALP_V2") is None
+
 
 def test_action_heads_do_not_mix_and_continuation_does_not_charge_spread_again():
     buy = _samples(0.0, 0.02)
@@ -347,11 +380,11 @@ def test_action_heads_do_not_mix_and_continuation_does_not_charge_spread_again()
     entry_model = fit_horizon_calibration(buy + hold + legacy, engine="SCALP_V2")
     held_model = fit_horizon_calibration(buy + hold + legacy, engine="SCALP_V2", action_head="HOLD")
     assert entry_model["n"] == held_model["n"] == 24
-    assert abs(entry_model["intercept"] - .02) < 1e-10
-    assert abs(held_model["intercept"] + .01) < 1e-10
-    for spread in (.001, .009):
-        values = action_values(round_trip_cost=.0004, spread=spread, open_net=.03, calibration=held_model, engine="SCALP_V2")
-        assert abs(values["HOLD"] - .02) < 1e-10
-        assert values["SELL"] == .03
-    neutral = action_values(round_trip_cost=.0004, spread=.001, open_net=.03, calibration=entry_model, engine="SCALP_V2")
+    assert abs(entry_model["intercept"] - 0.02) < 1e-10
+    assert abs(held_model["intercept"] + 0.01) < 1e-10
+    for spread in (0.001, 0.009):
+        values = action_values(round_trip_cost=0.0004, spread=spread, open_net=0.03, calibration=held_model, engine="SCALP_V2")
+        assert abs(values["HOLD"] - 0.02) < 1e-10
+        assert values["SELL"] == 0.03
+    neutral = action_values(round_trip_cost=0.0004, spread=0.001, open_net=0.03, calibration=entry_model, engine="SCALP_V2")
     assert neutral["HOLD"] == neutral["SELL"]

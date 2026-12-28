@@ -26,6 +26,7 @@ logger = logging.getLogger(__name__)
 
 OPERATIONAL_KEY = "day_position_health"
 LAST_EXEC_BLOCK_KEY = "day_last_execution_block"
+LAST_EXEC_BLOCK_MAX_AGE_SEC = 900.0
 OBS_COOLDOWN_PREFIX = "day_health_obs:"
 MIN_NOTIONAL_DEFAULT = 11.0
 OBS_EMIT_COOLDOWN_SEC = 600
@@ -234,6 +235,23 @@ def persist_last_execution_block(
         logger.debug("persist_last_execution_block failed: %s", exc)
 
 
+def current_execution_block(block: dict[str, Any] | None, *, now: float | None = None) -> dict[str, Any] | None:
+    """Drop a persisted reject once it is too old to describe the current book."""
+    if not block:
+        return None
+    stamp = str(block.get("updated_at_utc") or "")
+    if not stamp:
+        return None
+    try:
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00")).timestamp()
+    except ValueError:
+        return None
+    age = float(now if now is not None else time.time()) - when
+    if age < 0 or age > LAST_EXEC_BLOCK_MAX_AGE_SEC:
+        return None
+    return block
+
+
 def load_last_execution_block(db_path: str = DATABASE_PATH) -> dict[str, Any] | None:
     try:
         with sqlite3.connect(db_path) as conn:
@@ -243,7 +261,7 @@ def load_last_execution_block(db_path: str = DATABASE_PATH) -> dict[str, Any] | 
             ).fetchone()
         if not row or not row[0]:
             return None
-        return json.loads(row[0])
+        return current_execution_block(json.loads(row[0]))
     except Exception:
         return None
 

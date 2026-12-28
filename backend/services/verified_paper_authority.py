@@ -640,6 +640,7 @@ def apply_day_health_authority(payload: dict[str, Any], market_path: str | Path)
         out["last_scan_at"] = scan
         out["latest_paper_decision_at"] = when
         out["latest_paper_decision"] = latest or None
+        out["engine_scans"] = view.get("engine_scans") or {}
         out["capital_deployable"] = True
         if scan and (when is None or when < scan):
             latest = "PAPER_POSITION_OPEN" if view["day_active_positions"] else "PAPER_NO_ENTRY"

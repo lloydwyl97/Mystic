@@ -12,6 +12,7 @@ from backend.services.day_intraday_context import (
     day_multihour_hold_terminal,
     read_day_intraday_context,
 )
+from backend.services.day_position_health import current_execution_block
 from backend.services.day_v2.config import DAY_V2_MAX_HOLD_MINUTES
 from backend.services.verified_alpha_signals import _make_opportunity_id, evaluate_scalp_scan
 
@@ -73,6 +74,13 @@ def test_scalp_opportunity_ids_are_minute_scoped():
     day_b = _make_opportunity_id("DAY_V2", "ETHUSDT", "EARLY_TREND_CONTINUATION", 1_767_000_060)
     assert first != later
     assert day_a == day_b
+
+
+def test_stale_execution_block_is_not_reported_as_current():
+    stale = {"updated_at_utc": "2026-12-03T21:20:05.391544+00:00", "reject_reason": "SPREAD_TOO_WIDE"}
+    fresh = {"updated_at_utc": datetime.now(timezone.utc).isoformat(), "reject_reason": "SPREAD_TOO_WIDE"}
+    assert current_execution_block(stale, now=datetime(2026, 12, 28, tzinfo=timezone.utc).timestamp()) is None
+    assert current_execution_block(fresh)["reject_reason"] == "SPREAD_TOO_WIDE"
 
 
 def test_scalp_scan_records_no_opportunity_without_inventing_a_trade(tmp_path):

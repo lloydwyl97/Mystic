@@ -223,8 +223,7 @@ class OrderBookCollector:
             with contextlib.suppress(Exception):
                 from backend.services.binance_scalp.market_reader import publish_ws_depth
 
-                publish_ws_depth(symbol, top_bids, top_asks, last_update_id=last_update_id,
-                                 source_received_at=source_received_at)
+                publish_ws_depth(symbol, top_bids, top_asks, last_update_id=last_update_id, source_received_at=source_received_at)
 
             self.stats["order_books_processed"] += 1
             await self._heartbeat_throttled(symbol)
