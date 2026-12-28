@@ -17,6 +17,12 @@ from backend.services.portfolio_engine import PortfolioEngine
 from backend.utils.sqlite_runtime import connect_ro, is_locked_error
 
 
+def test_dashboard_canonical_does_not_block_on_live_mtm() -> None:
+    source = inspect.getsource(PortfolioEngine.build_dashboard_canonical_snapshot)
+    assert "allow_network_mtm=False" in source
+    assert "await self._fetch_mtm_prices_for_open_positions" not in source
+
+
 def test_scoreboard_today_route_source_has_no_update_scoreboard() -> None:
     source = inspect.getsource(portfolio_engine_endpoints.get_scoreboard_today)
     assert "await engine.update_scoreboard" not in source

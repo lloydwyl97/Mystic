@@ -766,7 +766,7 @@ async function fetchEndpoint(path, timeoutOverride) {
             || (isScalpStatus ? SCALP_STATUS_TIMEOUT_MS
                 : isCanonical ? CANONICAL_TIMEOUT_MS
                 : isSlow ? SLOW_ENDPOINT_TIMEOUT_MS
-                : 15000);
+                : 30000);
         const t = setTimeout(() => controller.abort(), timeoutMs);
         const res = await fetch(path, { method: "GET", signal: controller.signal, cache: "no-cache" });
         clearTimeout(t);

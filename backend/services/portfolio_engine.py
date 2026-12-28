@@ -29386,7 +29386,8 @@ class PortfolioEngine:
             violations.append(f"positions_load:{type(e).__name__}")
             logger.warning("DASHBOARD_SNAPSHOT: positions load failed: %s", e)
 
-        await self._recompute_positions_values(await self._fetch_mtm_prices_for_open_positions() or None)
+        # Dashboard reads must not block on live Binance marks. The writer owns MTM persist.
+        await self._recompute_positions_values(None, allow_network_mtm=False)
 
         positions_rows: list[dict[str, Any]] = []
         for symbol, pos in sorted(self.open_positions.items(), key=lambda x: x[0]):
@@ -29632,7 +29633,7 @@ class PortfolioEngine:
         try:
             from backend.services.day_position_health import load_health, update_telemetry
 
-            prices = await self._fetch_mtm_prices_for_open_positions() or {}
+            prices = self._resolve_mtm_prices(None) or {}
             update_telemetry(self, prices)
             day_position_health = await loop.run_in_executor(None, load_health)
         except Exception:
