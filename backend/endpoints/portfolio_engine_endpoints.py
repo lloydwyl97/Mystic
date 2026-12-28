@@ -38,6 +38,9 @@ from backend.services.portfolio_engine_integration import get_portfolio_integrat
 from backend.utils.sqlite_runtime import connect_ro, is_locked_error
 
 _sleeve_cutover_epoch_cache: int | None = None
+_DASHBOARD_CANONICAL_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
+_DASHBOARD_CANONICAL_TTL_SEC = 15.0
+_DASHBOARD_CANONICAL_LOCK = asyncio.Lock()
 
 
 def _get_sleeve_cutover_epoch() -> int | None:
@@ -1777,33 +1780,47 @@ async def get_dashboard_canonical() -> dict[str, Any]:
     Single coherent snapshot for the dashboard: positions, sleeves, PnL, risk, trades, scoreboard, daily stats.
     All panels should use this path to avoid split-brain between SQLite rows and empty engine memory.
     """
-    try:
-        from backend.services.portfolio_engine import ensure_portfolio_engine_readable
+    cached = _DASHBOARD_CANONICAL_CACHE.get("payload")
+    if cached and (time.time() - float(_DASHBOARD_CANONICAL_CACHE.get("at") or 0.0)) < _DASHBOARD_CANONICAL_TTL_SEC:
+        return cached
+    if _DASHBOARD_CANONICAL_LOCK.locked() and cached:
+        return cached
+    async with _DASHBOARD_CANONICAL_LOCK:
+        cached = _DASHBOARD_CANONICAL_CACHE.get("payload")
+        if cached and (time.time() - float(_DASHBOARD_CANONICAL_CACHE.get("at") or 0.0)) < _DASHBOARD_CANONICAL_TTL_SEC:
+            return cached
+        try:
+            from backend.services.portfolio_engine import ensure_portfolio_engine_readable
 
-        engine = await ensure_portfolio_engine_readable()
+            engine = await ensure_portfolio_engine_readable()
 
-        await _ensure_engine_positions_match_sqlite(engine, allow_mutations=False)
-        payload = await engine.build_dashboard_canonical_snapshot()
-        from backend.services.market_data_readiness_probe import market_data_dashboard_meta_async
+            await _ensure_engine_positions_match_sqlite(engine, allow_mutations=False)
+            payload = await engine.build_dashboard_canonical_snapshot()
+            from backend.services.market_data_readiness_probe import market_data_dashboard_meta_async
 
-        md_meta = await market_data_dashboard_meta_async()
-        md_meta_readiness_fields = md_meta.copy()
-        md_meta_readiness_fields["ai_can_act"] = None  # Lite meta only; probe endpoint authorizes counts
-        md_meta_readiness_fields["dashboard_note"] = "Call GET /api/portfolio-engine/market-data-readiness for full live Binance checks."
+            md_meta = await market_data_dashboard_meta_async()
+            md_meta_readiness_fields = md_meta.copy()
+            md_meta_readiness_fields["ai_can_act"] = None  # Lite meta only; probe endpoint authorizes counts
+            md_meta_readiness_fields["dashboard_note"] = "Call GET /api/portfolio-engine/market-data-readiness for full live Binance checks."
 
-        from backend.services.verified_paper_authority import apply_dashboard_authority
+            from backend.services.verified_paper_authority import apply_dashboard_authority
 
-        merged = apply_dashboard_authority(dict(payload), DATABASE_PATH)
-        merged["market_data_readiness_dashboard"] = md_meta_readiness_fields
+            merged = apply_dashboard_authority(dict(payload), DATABASE_PATH)
+            merged["market_data_readiness_dashboard"] = md_meta_readiness_fields
 
-        return {
-            "success": True,
-            "data": merged,
-            "timestamp": datetime.now(timezone.utc).isoformat(),
-        }
-    except Exception as e:
-        logger.exception("Error building dashboard canonical snapshot: %s", e)
-        raise HTTPException(status_code=500, detail=str(e)) from e
+            response = {
+                "success": True,
+                "data": merged,
+                "timestamp": datetime.now(timezone.utc).isoformat(),
+            }
+            _DASHBOARD_CANONICAL_CACHE["at"] = time.time()
+            _DASHBOARD_CANONICAL_CACHE["payload"] = response
+            return response
+        except Exception as e:
+            if cached:
+                return cached
+            logger.exception("Error building dashboard canonical snapshot: %s", e)
+            raise HTTPException(status_code=500, detail=str(e)) from e
 
 
 @router.get("/market-data-readiness")

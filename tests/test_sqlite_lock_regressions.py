@@ -17,6 +17,12 @@ from backend.services.portfolio_engine import PortfolioEngine
 from backend.utils.sqlite_runtime import connect_ro, is_locked_error
 
 
+def test_dashboard_canonical_route_caches_recent_snapshots() -> None:
+    source = inspect.getsource(portfolio_engine_endpoints.get_dashboard_canonical)
+    assert "_DASHBOARD_CANONICAL_TTL_SEC" in source
+    assert "_DASHBOARD_CANONICAL_LOCK" in source
+
+
 def test_dashboard_canonical_does_not_block_on_live_mtm() -> None:
     source = inspect.getsource(PortfolioEngine.build_dashboard_canonical_snapshot)
     assert "allow_network_mtm=False" in source
