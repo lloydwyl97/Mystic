@@ -734,7 +734,11 @@ async def test_prospective_execution_chain_active_mtf_and_continuous_paper_learn
     assert aud_next["opp-sol-2"]["role_learned_samples"] == 1
     assert aud_next["opp-sol-2"]["expected_net"] > 0.0
     assert ord_next[0].symbol == "SOLUSDT"
-    assert market.read_bytes() == b""
+    with sqlite3.connect(market) as db:
+        learned = db.execute("SELECT event_key FROM trade_learning_outcomes").fetchall()
+        legacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert learned == [("paper-close:opp-sol",)]
+    assert "paper_trades" not in legacy_tables
 
 
 def test_active_paper_role_adjustment_isolates_verified_paper_from_legacy_corrupt_rows(tmp_path):
@@ -922,9 +926,34 @@ async def test_completed_partial_exit_training_uses_whole_lot(tmp_path, monkeypa
     assert row["net_profit_pct"] == pytest.approx(-1.04 / 20.02)
     assert row["exit_price"] == pytest.approx(9.5)
     assert row["gross_pnl_pct"] == pytest.approx(-0.05)
+    with sqlite3.connect(market) as db:
+        learned = db.execute("SELECT symbol, close_reason, event_key FROM trade_learning_outcomes").fetchall()
+    assert learned == [(symbol, "STOP", "paper-close:lot")]
 
 
-@pytest.mark.asyncio
+def test_scalp_learning_reads_verified_paper_even_when_legacy_sells_exist(tmp_path, paper_mode):
+    from backend.services.scalp_v2.live_dashboard import live_closed_sell_count, live_trades
+
+    market = tmp_path / "market.db"
+    with sqlite3.connect(market) as db:
+        db.execute(
+            """CREATE TABLE paper_trades (
+                id INTEGER PRIMARY KEY, trade_id TEXT, engine_id TEXT, symbol TEXT, side TEXT,
+                quantity REAL, price REAL, fees_paid REAL, pnl REAL, pnl_pct REAL, exit_reason TEXT,
+                created_at TEXT, timestamp TEXT, counts_toward_realized INTEGER, is_synthetic INTEGER
+            )"""
+        )
+        db.execute("INSERT INTO paper_trades VALUES (1,'legacy','SCALP_V2','SOL/USDT','SELL',1,1,0,-1,0,'OLD','2026-12-04','2026-12-04',1,0)")
+    runner = paper.VerifiedPaper(market, cash=100, latency={})
+    with paper._connect(runner.path) as db, db:
+        runner._trade(db, paper.SCALP, "ETHUSDT", "BTC_LEAD_LAG_SCALP", "BUY", "lot", (1.0, 10.0, 0.01, 10.0, 10.0))
+        runner._trade(db, paper.SCALP, "ETHUSDT", "BTC_LEAD_LAG_SCALP", "SELL", "lot", (1.0, 11.0, 0.01, 20.0, 20.0), reason="STOP", pnl=0.9)
+    trades = live_trades(str(market), limit=10)
+    assert trades["count"] == 2
+    assert {row["trade_id"] for row in trades["trades"]} == {"vpaper-1", "vpaper-2"}
+    assert live_closed_sell_count(str(market)) == 1
+
+
 async def test_order_boundary_blocks_entry_when_continuation_already_commands_exit(tmp_path, paper_mode, monkeypatch):
     """Regression: never buy a candidate whose own exit controller already evaluates 'exit' on the arrival book."""
     from backend.services import paper_position_management as ppm

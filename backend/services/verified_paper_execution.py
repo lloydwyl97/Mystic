@@ -2266,6 +2266,25 @@ class VerifiedPaper:
 
         fully_closed, tot_pnl_pct, tot_pnl_usd, tot_gross_pct, avg_exit_price, ctx_snap = await _paper_transaction(self.path, _settle)
         if fully_closed and not self.structural and tot_pnl_pct is not None:
+            _record_paper_close_learning(
+                market_path=self.market,
+                engine=engine,
+                symbol=symbol,
+                setup=setup,
+                opportunity=str(p["opportunity"]),
+                opened=float(p["opened"] or exit_filled),
+                closed=float(exit_filled),
+                entry_price=float(price),
+                exit_price=float(avg_exit_price),
+                quantity=float(p["quantity"] or 0.0),
+                net_usd=float(tot_pnl_usd),
+                net_pct=float(tot_pnl_pct),
+                reason=str(reason or ""),
+                context=ctx_snap,
+                mfe=float(state["mfe"]) if (managed and state and state.get("mfe") is not None) else None,
+                mae=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
+            )
+        if fully_closed and not self.structural and tot_pnl_pct is not None:
             try:
                 from datetime import datetime, timezone
                 from pathlib import Path
@@ -2355,6 +2374,147 @@ class VerifiedPaper:
                     )
             except Exception:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
+
+
+def _record_paper_close_learning(
+    *,
+    market_path: str | Path,
+    engine: str,
+    symbol: str,
+    setup: str,
+    opportunity: str,
+    opened: float,
+    closed: float,
+    entry_price: float,
+    exit_price: float,
+    quantity: float,
+    net_usd: float,
+    net_pct: float,
+    reason: str,
+    context: str | None,
+    mfe: float | None,
+    mae: float | None,
+) -> None:
+    """Write the shared learning sink and adaptive close update for a verified-paper exit."""
+    try:
+        from backend.services.strategy_version import DAY_STRATEGY_VERSION, SCALP_STRATEGY_VERSION
+        from backend.services.trade_learning_writer import TradeLearningRecord, record_trade_outcome
+
+        parsed = json.loads(context) if context else {}
+        regime = str(parsed.get("regime_primary") or parsed.get("mtf_state") or parsed.get("market_regime") or "")
+        good = float(net_usd) > 0.0
+        record_trade_outcome(
+            TradeLearningRecord(
+                symbol=symbol,
+                entry_timestamp=float(opened),
+                exit_timestamp=float(closed),
+                entry_price=float(entry_price),
+                exit_price=float(exit_price),
+                quantity=float(quantity),
+                net_profit_usd=float(net_usd),
+                net_profit_pct=float(net_pct),
+                hold_seconds=max(0.0, float(closed) - float(opened)),
+                close_reason=str(reason or ""),
+                event_key=f"paper-close:{opportunity}",
+                extra={
+                    "good_trade": good,
+                    "bad_trade": not good,
+                    "lesson": "ai_captured_net_profit" if good else "ai_sell_did_not_realize_net_profit",
+                    "source": str(reason or ""),
+                    "setup": setup,
+                    "engine_id": engine,
+                },
+            ),
+            db_path=str(market_path),
+            mode_override=TradingMode.PAPER,
+        )
+        from backend.services.adaptive_learning import learn_from_close
+
+        learn_from_close(
+            str(market_path),
+            engine=engine,
+            symbol=symbol,
+            setup=setup,
+            regime=regime,
+            strategy_version=DAY_STRATEGY_VERSION if engine == DAY else SCALP_STRATEGY_VERSION,
+            net_pct=float(net_pct),
+            mfe_pct=mfe,
+            mae_pct=mae,
+            hold_min=max(0.0, float(closed) - float(opened)) / 60.0,
+            continuation=None,
+            version_current=True,
+            is_dust=False,
+            entered_at=float(opened),
+            now=float(closed),
+            opportunity_id=opportunity,
+            exit_reason=str(reason or ""),
+            close_key=f"paper-close:{opportunity}",
+        )
+    except Exception:
+        logger.warning("PAPER_CLOSE_LEARNING_SKIPPED opportunity=%s", opportunity, exc_info=True)
+
+
+def backfill_paper_learning_outcomes(market_path: str | Path) -> int:
+    """Write missing trade_learning_outcomes rows for verified-paper sells already closed."""
+    path = ledger_path(market_path)
+    if not path.is_file():
+        return 0
+    written = 0
+    with _connect(path, read_only=True) as db:
+        sells = db.execute(
+            """
+            SELECT s.engine_id, s.symbol, s.setup, s.opportunity, s.quantity, s.price, s.filled, s.pnl, s.exit_reason,
+                   b.price AS entry_price, b.filled AS opened
+            FROM paper_trades s
+            LEFT JOIN paper_trades b ON b.opportunity=s.opportunity AND b.side='BUY'
+            WHERE s.side='SELL' AND COALESCE(s.counts_toward_realized,1)=1 AND COALESCE(s.is_synthetic,0)=0
+            ORDER BY s.filled
+            """
+        ).fetchall()
+        contexts = {}
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_execution_chain'").fetchone():
+            for row in db.execute("SELECT opportunity, entry_context_json FROM paper_execution_chain"):
+                contexts[str(row["opportunity"] or "")] = row["entry_context_json"]
+    from backend.services.trade_learning_writer import TABLE_NAME
+
+    existing: set[str] = set()
+    market = Path(market_path)
+    if market.is_file():
+        with sqlite3.connect(f"file:{market}?mode=ro", uri=True, timeout=5) as conn:
+            if conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name=?", (TABLE_NAME,)).fetchone():
+                cols = {str(r[1]) for r in conn.execute(f"PRAGMA table_info({TABLE_NAME})")}
+                if "event_key" in cols:
+                    existing = {str(r[0]) for r in conn.execute(f"SELECT event_key FROM {TABLE_NAME} WHERE event_key IS NOT NULL")}
+    for row in sells:
+        opportunity = str(row["opportunity"] or "")
+        key = f"paper-close:{opportunity}"
+        if not opportunity or key in existing:
+            continue
+        entry = float(row["entry_price"] or 0.0)
+        qty = float(row["quantity"] or 0.0)
+        pnl = float(row["pnl"] or 0.0)
+        notional = qty * entry
+        _record_paper_close_learning(
+            market_path=market_path,
+            engine=str(row["engine_id"]),
+            symbol=str(row["symbol"]),
+            setup=str(row["setup"] or ""),
+            opportunity=opportunity,
+            opened=float(row["opened"] or row["filled"] or 0.0),
+            closed=float(row["filled"] or 0.0),
+            entry_price=entry,
+            exit_price=float(row["price"] or 0.0),
+            quantity=qty,
+            net_usd=pnl,
+            net_pct=(pnl / notional) if notional > 0 else 0.0,
+            reason=str(row["exit_reason"] or ""),
+            context=contexts.get(opportunity),
+            mfe=None,
+            mae=None,
+        )
+        written += 1
+        existing.add(key)
+    return written
 
 
 def status(market_path):

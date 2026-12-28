@@ -1,4 +1,5 @@
 import asyncio
+import sqlite3
 import time
 from types import SimpleNamespace
 
@@ -104,7 +105,11 @@ async def test_forward_comparison_preserves_state_and_only_resolves_quantity_mat
     assert report["by_engine"][paper.DAY]["closed_batch_net_delta_usd"] == pytest.approx(1.50)
     assert report["marked_net_delta_usd"] == pytest.approx(1.50)
     assert report["structural"]["engines"][paper.DAY]["max_drawdown_usd"] > 0
-    assert market.read_bytes() == b""
+    with sqlite3.connect(market) as db:
+        learned = db.execute("SELECT COUNT(*) FROM trade_learning_outcomes").fetchone()[0]
+        legacy_tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    assert learned >= 1
+    assert "paper_trades" not in legacy_tables
 
 
 def test_resolved_net_reconciles_completed_sub_step_dust_lot_and_blocks_active_partial(tmp_path):

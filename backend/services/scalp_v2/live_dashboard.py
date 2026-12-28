@@ -420,10 +420,12 @@ def live_trades(db_path: str, *, limit: int, days: int | None = None) -> dict[st
         params.append(f"-{int(days)} days")
     sql += " ORDER BY id DESC LIMIT ?"
     params.append(int(limit))
-    with closing(_connect_ro(db_path)) as conn:
-        rows = conn.execute(sql, params).fetchall()
+    vp_db = _verified_paper_scalp_db(db_path)
+    rows = []
+    if not vp_db:
+        with closing(_connect_ro(db_path)) as conn:
+            rows = conn.execute(sql, params).fetchall()
     if not rows:
-        vp_db = _verified_paper_scalp_db(db_path)
         if vp_db:
             vp_sql = "SELECT id, symbol, setup, side, quantity, price, fee, pnl, exit_reason, timestamp, counts_toward_realized FROM paper_trades WHERE engine_id = ? AND COALESCE(is_synthetic, 0) = 0"
             vp_params: list[Any] = [ENGINE_ID]
@@ -479,15 +481,17 @@ def live_trades(db_path: str, *, limit: int, days: int | None = None) -> dict[st
 
 
 def live_scoreboard(db_path: str, *, days: int) -> dict[str, Any]:
-    with closing(_connect_ro(db_path)) as conn:
-        rows = conn.execute(
-            "SELECT date(timestamp) AS day, COUNT(*) AS trades, SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins, "
-            f"SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) AS losses, ROUND(SUM(pnl), 6) AS net_pnl {_CLOSED_SELLS} "
-            "GROUP BY date(timestamp) ORDER BY day DESC LIMIT ?",
-            (int(days),),
-        ).fetchall()
+    vp_db = _verified_paper_scalp_db(db_path)
+    rows = []
+    if not vp_db:
+        with closing(_connect_ro(db_path)) as conn:
+            rows = conn.execute(
+                "SELECT date(timestamp) AS day, COUNT(*) AS trades, SUM(CASE WHEN pnl > 0 THEN 1 ELSE 0 END) AS wins, "
+                f"SUM(CASE WHEN pnl < 0 THEN 1 ELSE 0 END) AS losses, ROUND(SUM(pnl), 6) AS net_pnl {_CLOSED_SELLS} "
+                "GROUP BY date(timestamp) ORDER BY day DESC LIMIT ?",
+                (int(days),),
+            ).fetchall()
     if not rows:
-        vp_db = _verified_paper_scalp_db(db_path)
         if vp_db:
             with closing(_connect_ro(vp_db)) as vconn:
                 rows = vconn.execute(
@@ -501,10 +505,12 @@ def live_scoreboard(db_path: str, *, days: int) -> dict[str, Any]:
 
 
 def live_closed_sell_count(db_path: str) -> int:
-    with closing(_connect_ro(db_path)) as conn:
-        cnt = int(conn.execute(f"SELECT COUNT(*) {_CLOSED_SELLS}").fetchone()[0])
+    vp_db = _verified_paper_scalp_db(db_path)
+    cnt = 0
+    if not vp_db:
+        with closing(_connect_ro(db_path)) as conn:
+            cnt = int(conn.execute(f"SELECT COUNT(*) {_CLOSED_SELLS}").fetchone()[0])
     if cnt == 0:
-        vp_db = _verified_paper_scalp_db(db_path)
         if vp_db:
             with closing(_connect_ro(vp_db)) as vconn:
                 cnt = int(
@@ -518,20 +524,23 @@ def live_closed_sell_count(db_path: str) -> int:
 
 def live_attribution(db_path: str, *, days: int | None = None) -> dict[str, Any]:
     window_sql, params = ("AND julianday(timestamp) >= julianday('now', ?)", (f"-{int(days)} days",)) if days is not None else ("", ())
-    with closing(_connect_ro(db_path)) as conn:
-        sells = conn.execute(
-            f"SELECT trade_id, symbol, pnl, exit_reason, regime, hold_time_seconds, fees_paid, scalp_opportunity_id {_CLOSED_SELLS} {window_sql} ORDER BY id DESC",
-            params,
-        ).fetchall()
-        buys: dict[str, list[float]] = {}
-        for r in conn.execute("SELECT scalp_opportunity_id, fees_paid, quantity, price FROM paper_trades WHERE engine_id = ? AND upper(side) = 'BUY'", (ENGINE_ID,)):
-            acc = buys.setdefault(str(r[0] or ""), [0.0, 0.0])
-            acc[0] += float(r[1] or 0.0)
-            acc[1] += float(r[2] or 0.0) * float(r[3] or 0.0)
-        setups = _setup_by_opportunity(conn)
+    vp_db = _verified_paper_scalp_db(db_path)
+    sells = []
+    buys: dict[str, list[float]] = {}
+    setups = {}
+    if not vp_db:
+        with closing(_connect_ro(db_path)) as conn:
+            sells = conn.execute(
+                f"SELECT trade_id, symbol, pnl, exit_reason, regime, hold_time_seconds, fees_paid, scalp_opportunity_id {_CLOSED_SELLS} {window_sql} ORDER BY id DESC",
+                params,
+            ).fetchall()
+            for r in conn.execute("SELECT scalp_opportunity_id, fees_paid, quantity, price FROM paper_trades WHERE engine_id = ? AND upper(side) = 'BUY'", (ENGINE_ID,)):
+                acc = buys.setdefault(str(r[0] or ""), [0.0, 0.0])
+                acc[0] += float(r[1] or 0.0)
+                acc[1] += float(r[2] or 0.0) * float(r[3] or 0.0)
+            setups = _setup_by_opportunity(conn)
     rows = []
     if not sells:
-        vp_db = _verified_paper_scalp_db(db_path)
         if vp_db:
             with closing(_connect_ro(vp_db)) as vconn:
                 vp_sells = vconn.execute(
