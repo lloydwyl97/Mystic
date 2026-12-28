@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 66;
+const DASHBOARD_VERSION = 67;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -55,17 +55,17 @@ const BACKGROUND_ENDPOINTS = [
     { path: "/api/system/health/quick", key: "systemHealth" },
     { path: "/api/system/health/comprehensive", key: "systemHealthFull" },
     { path: "/api/system/process-health", key: "processHealth" },
-    { path: "/api/portfolio-engine/latency", key: "latency" },
-    { path: "/api/portfolio-engine/invariants-detail", key: "invariantsDetail" },
-    { path: "/api/portfolio-engine/learning-status?limit=20", key: "learningStatus" },
-    { path: "/api/portfolio-engine/live-readiness", key: "liveReadiness" },
+    { path: "/api/portfolio-engine/latency", key: "latency", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/portfolio-engine/invariants-detail", key: "invariantsDetail", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/portfolio-engine/learning-status?limit=20", key: "learningStatus", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/portfolio-engine/live-readiness", key: "liveReadiness", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/portfolio-engine/model-panel", key: "modelPanel", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/ai-diagnostics/missed-opportunities?limit=30", key: "missedOpportunities" },
     { path: "/api/portfolio-engine/trading-economics", key: "tradingEconomics" },
     { path: "/api/portfolio-engine/pnl-reconciliation?cached_only=true", key: "pnlReconciliation" },
     { path: "/api/portfolio-engine/scoreboard?days=7", key: "scoreboard7d" },
     { path: "/api/scalp/status", key: "scalpStatus", timeoutMs: SCALP_STATUS_TIMEOUT_MS },
-    { path: "/api/context/market-role/summary", key: "marketRoleSummary" },
+    { path: "/api/context/market-role/summary", key: "marketRoleSummary", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
 ];
 // Legacy alias — refresh button iterates this list
 const ENDPOINTS = BACKGROUND_ENDPOINTS.concat(
