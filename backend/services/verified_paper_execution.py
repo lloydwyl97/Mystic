@@ -1111,12 +1111,19 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             if paper_path is not None:
                 calibration_adj = forecast_calibration_adjustment(str(paper_path), sig.setup, before=float(decision))
             expected_net = float(expected_net) + float(context_tilt) + float(calibration_adj)
+            from backend.services.adaptive_learning import day_size_mult
+
+            risk = max(float(getattr(sig, "atr_15m", 0.0) or 0.0) / max(float(getattr(sig, "close_price", 0.0) or 0.0), 1e-12), 0.00066)
+            size_mult = day_size_mult(expected_net, risk)
+        else:
+            size_mult = 1.0
 
         entry_audit = {
             "prediction_id": pred_id,
             "expected_net": expected_net,
             "day_context_tilt": context_tilt,
             "forecast_calibration_adjustment": calibration_adj,
+            "day_size_mult": size_mult,
             "day_intraday_context": day_context,
             "posterior_estimate": posterior_est,
             "mtf_live_adjustment": mtf_live_adj,
@@ -1693,6 +1700,19 @@ class VerifiedPaper:
                         return self._budget(db, positions, engine, sig.symbol, ask, sig.atr_15m, filters, cfg)
 
                 qty, budget = await asyncio.to_thread(_read_budget)
+                if engine == DAY and not self.structural:
+                    expected_net = _stored_adaptive_expected_net(self.path, engine, sig)
+                    if expected_net is not None and ask > 0:
+                        from backend.services.adaptive_learning import day_size_mult
+
+                        risk = max(float(sig.atr_15m or 0.0) / ask, 0.00066)
+                        sized = _floor(qty * day_size_mult(expected_net, risk), filters.step_size)
+                        min_notional = max(10.0, float(filters.min_notional or 0.0))
+                        if qty * ask >= min_notional and sized * ask < min_notional:
+                            sized = _floor(min_notional / ask, filters.step_size)
+                            if sized * ask < min_notional:
+                                sized = qty
+                        qty = sized
                 if qty * ask < max(10, filters.min_notional):
                     result = "PAPER_BELOW_MINIMUM"
                 else:
@@ -1777,6 +1797,9 @@ class VerifiedPaper:
                             "counterfactual_adjustment",
                             "forecast_source",
                             "active_arm",
+                            "day_context_tilt",
+                            "forecast_calibration_adjustment",
+                            "day_size_mult",
                         ):
                             if f_key in pr_meta and f_key not in entry_ctx_dict:
                                 entry_ctx_dict[f_key] = pr_meta[f_key]
@@ -2078,7 +2101,13 @@ class VerifiedPaper:
                 from backend.services.day_intraday_context import day_multihour_hold_terminal, read_day_intraday_context
 
                 context = await asyncio.to_thread(read_day_intraday_context, str(self.market), symbol, as_of=now)
-                terminal = day_multihour_hold_terminal(context, unrealized_net=unrealized, terminal=terminal)
+                terminal = day_multihour_hold_terminal(
+                    context,
+                    unrealized_net=unrealized,
+                    terminal=terminal,
+                    mfe=float(state["mfe"] or 0.0),
+                    roundtrip_cost=cost,
+                )
             await _paper_transaction(
                 self.path,
                 lambda db, terminal=terminal, opportunity=p["opportunity"]: db.execute(

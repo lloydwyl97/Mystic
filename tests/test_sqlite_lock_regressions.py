@@ -154,6 +154,28 @@ async def test_locked_db_scoreboard_fails_fast(tmp_path: Path, monkeypatch: pyte
 
 
 @pytest.mark.asyncio
+async def test_scoreboard_lock_survives_verified_paper_enabled_patch(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from backend.services import verified_paper_execution as vpe
+    from backend.services.verified_paper_reporting import day_scoreboard
+
+    monkeypatch.setattr(vpe, "enabled", lambda: True)
+    assert day_scoreboard(tmp_path / "mystic_trading.db") == {"status": "UNAVAILABLE", "source": "verified_paper"}
+    monkeypatch.setattr(vpe, "enabled", lambda: False)
+    assert day_scoreboard(tmp_path / "mystic_trading.db") is None
+
+    db_path = tmp_path / "lock.db"
+    engine = PortfolioEngine(db_path=str(db_path), principal=10_000.0, test_mode=True)
+    engine._ensure_db_schema()
+
+    def _locked(*_a, **_k):
+        raise sqlite3.OperationalError("database is locked")
+
+    monkeypatch.setattr("backend.services.portfolio_engine.connect_ro", _locked)
+    data = await asyncio.wait_for(engine.get_scoreboard_today(), timeout=2.0)
+    assert data.get("status") == "SQLITE_BUSY"
+
+
+@pytest.mark.asyncio
 async def test_locked_db_status_endpoint_bounded(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     db_path = tmp_path / "lock_status.db"
     engine = PortfolioEngine(db_path=str(db_path), principal=10_000.0, test_mode=True)

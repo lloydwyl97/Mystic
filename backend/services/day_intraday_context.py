@@ -115,19 +115,26 @@ def day_multihour_hold_terminal(
     *,
     unrealized_net: float,
     terminal: float | None,
+    mfe: float = 0.0,
+    roundtrip_cost: float = 0.00066,
 ) -> float | None:
-    """Keep a profitable DAY hold when multi-hour structure is still intact.
+    """Keep a developed DAY hold through noise and intact multi-hour pullbacks.
 
-    Losing positions are not extended. A missing terminal still holds.
+    A failed entry that never cleared costs is not extended. A missing terminal
+    still holds. Catastrophic and structural exits stay outside this function.
     """
-    if terminal is None or context is None:
+    if terminal is None:
         return terminal
-    if float(unrealized_net) <= 0.0:
+    cost = max(0.0, float(roundtrip_cost or 0.0))
+    net = float(unrealized_net)
+    developed = float(mfe or 0.0) > cost
+    if net <= 0.0 and not developed:
         return terminal
-    if context.get("reversal") or context.get("trend_exhaustion"):
-        return terminal
-    if context.get("established_trend") or context.get("developing_trend"):
-        return max(float(terminal), float(unrealized_net))
+    intact = bool(context) and not context.get("reversal") and not context.get("trend_exhaustion") and bool(context.get("established_trend") or context.get("developing_trend"))
+    if intact and (net > 0.0 or (developed and net > -cost)):
+        return max(float(terminal), net)
+    if developed and float(terminal) >= net - cost:
+        return max(float(terminal), net)
     return terminal
 
 
