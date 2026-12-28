@@ -36,6 +36,7 @@ import logging
 import math
 import os
 import sqlite3
+import threading
 import time
 from collections.abc import Callable, Sequence
 from datetime import datetime, timezone
@@ -428,6 +429,8 @@ def _mark_fresh_calibration_target(conn: sqlite3.Connection, db_path: str) -> No
 _schema_initialized_dbs: set[tuple[str, int]] = set()
 _STATE_ROWS_CACHE: dict[tuple[str, str, str], tuple[float, dict[str, list[sqlite3.Row]]]] = {}
 _REPORT_CACHE: dict[tuple[str, str, float], tuple[float, dict[str, Any]]] = {}
+_REPORT_LOCK = threading.Lock()
+_REPORT_CACHE_TTL_SEC = 60.0
 
 
 def _invalidate_adaptive_caches(db_path: str | None = None) -> None:
@@ -3524,8 +3527,23 @@ def adaptive_state_report(db_path: str) -> dict[str, Any]:
     ckey = (*_db_stamp(db_path), "state", 0.0)
     now_mono = time.monotonic()
     hit = _REPORT_CACHE.get(ckey)
-    if hit is not None and (now_mono - hit[0]) < 30.0:
+    if hit is not None and (now_mono - hit[0]) < _REPORT_CACHE_TTL_SEC:
         return hit[1]
+    if not _REPORT_LOCK.acquire(blocking=False):
+        if hit is not None:
+            return hit[1]
+        _REPORT_LOCK.acquire()
+    try:
+        hit = _REPORT_CACHE.get(ckey)
+        if hit is not None and (time.monotonic() - hit[0]) < _REPORT_CACHE_TTL_SEC:
+            return hit[1]
+        return _adaptive_state_report_uncached(db_path, ckey)
+    finally:
+        _REPORT_LOCK.release()
+
+
+def _adaptive_state_report_uncached(db_path: str, ckey: tuple[str, str, float]) -> dict[str, Any]:
+    now_mono = time.monotonic()
     out: dict[str, Any] = {
         "adaptive_state_version": ADAPTIVE_STATE_VERSION,
         "adaptive_state_versions": {DAY_ENGINE: adaptive_format(DAY_ENGINE), SCALP_ENGINE: adaptive_format(SCALP_ENGINE)},
@@ -3727,7 +3745,7 @@ def abstention_report(db_path: str, window_days: float = 7.0) -> dict[str, Any]:
     ckey = (*_db_stamp(db_path), "abstention", float(window_days))
     now_mono = time.monotonic()
     hit = _REPORT_CACHE.get(ckey)
-    if hit is not None and (now_mono - hit[0]) < 30.0:
+    if hit is not None and (now_mono - hit[0]) < _REPORT_CACHE_TTL_SEC:
         return hit[1]
     since = time.time() - float(window_days) * 86400.0
     out: dict[str, Any] = {

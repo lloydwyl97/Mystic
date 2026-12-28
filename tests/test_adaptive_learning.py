@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from backend.services import adaptive_learning as al
 from backend.services.adaptive_learning import (
     MICRO_MODEL_TILT_MAX,
     SCALP_MICRO_FEATURES,
@@ -444,6 +445,18 @@ def test_day_longest_markout_horizon_is_six_hours():
 
     assert DAY_HORIZONS_MIN == (15, 30, 60, 120, 240, 360)
     assert DAY_HORIZONS_MIN[-1] == 360
+
+
+def test_adaptive_state_report_returns_cached_snapshot_while_rebuild_runs(tmp_path, monkeypatch):
+    db = str(tmp_path / "adaptive.db")
+    cached = {"engines": {"DAY_V2": []}, "cached": True}
+    monkeypatch.setattr(al, "_REPORT_CACHE", {(*al._db_stamp(db), "state", 0.0): (0.0, cached)})
+    held = al._REPORT_LOCK.acquire(blocking=False)
+    assert held
+    try:
+        assert al.adaptive_state_report(db) is cached
+    finally:
+        al._REPORT_LOCK.release()
 
 
 def test_adaptive_state_report_lists_current_keys(tmp_path):

@@ -17,6 +17,8 @@ import asyncio
 import json
 import logging
 import os
+import queue
+import threading
 import time
 from typing import Any
 
@@ -33,6 +35,28 @@ logger = logging.getLogger(__name__)
 _IDLE_RECONNECT_SEC = float(os.getenv("AGGTRADE_IDLE_RECONNECT_SEC", "120") or "120")
 _RECONNECT_MIN_SEC = 5.0
 _RECONNECT_MAX_SEC = 60.0
+_TAPE_PUBLISH_Q: queue.Queue[Any] = queue.Queue(maxsize=20000)
+_TAPE_PUBLISH_THREAD: threading.Thread | None = None
+
+
+def _tape_publish_worker() -> None:
+    from backend.config.redis_config import get_shared_redis_sync
+    from backend.services.binance_scalp.structural_tape import publish_trade_event
+
+    while True:
+        event = _TAPE_PUBLISH_Q.get()
+        try:
+            publish_trade_event(get_shared_redis_sync(), event)
+        except Exception:
+            logger.warning("AggTrade Redis tape publish failed", exc_info=True)
+
+
+def _ensure_tape_publisher() -> None:
+    global _TAPE_PUBLISH_THREAD
+    if _TAPE_PUBLISH_THREAD is not None and _TAPE_PUBLISH_THREAD.is_alive():
+        return
+    _TAPE_PUBLISH_THREAD = threading.Thread(target=_tape_publish_worker, name="aggtrade-tape-publish", daemon=True)
+    _TAPE_PUBLISH_THREAD.start()
 
 
 class AggTradeCollector:
@@ -73,6 +97,7 @@ class AggTradeCollector:
 
     async def start(self) -> None:
         self.is_running = True
+        _ensure_tape_publisher()
         self._ws_task = await task_manager.create_task(self._run_websocket(), name="agg_trade_collector:run_websocket")
         self._supervise_task = await task_manager.create_task(self._supervise_websocket_task(), name="agg_trade_collector:supervise")
         logger.info("AggTradeCollector started - connecting to Binance WebSocket")
@@ -177,13 +202,15 @@ class AggTradeCollector:
             if with_import_ok:
                 record_agg_trade(symbol, qty=qty, is_buyer_maker=is_buyer_maker, ts=ts)
             try:
-                from backend.services.binance_scalp.structural_tape import parse_agg_payload, publish_trade_event
+                from backend.services.binance_scalp.structural_tape import parse_agg_payload
 
                 ev = parse_agg_payload(payload, recv_ts=recv_ts)
                 if ev is not None:
-                    from backend.config.redis_config import get_shared_redis_sync
-
-                    publish_trade_event(get_shared_redis_sync(), ev)
+                    _ensure_tape_publisher()
+                    try:
+                        _TAPE_PUBLISH_Q.put_nowait(ev)
+                    except queue.Full:
+                        logger.warning("AggTrade Redis tape publish queue full")
             except Exception:
                 logger.warning("AggTrade Redis tape publish failed", exc_info=True)
 
