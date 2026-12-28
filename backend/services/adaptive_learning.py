@@ -150,7 +150,7 @@ _PRIORS: dict[str, dict[str, float]] = {
 
 # Continuation horizons, in seconds. Priors are 0: no hold and no exit is assumed.
 # These metrics are not read by entry ranking or sizing.
-HOLD_ADVANTAGE_HORIZONS = (30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200, 14400, 21600, 43200)
+HOLD_ADVANTAGE_HORIZONS = (30, 60, 120, 300, 600, 900, 1200, 1800, 3600, 7200, 14400, 21600, 43200, 86400)
 for _engine_priors in _PRIORS.values():
     for _horizon in HOLD_ADVANTAGE_HORIZONS:
         _engine_priors[f"hold_adv_{_horizon}"] = 0.0

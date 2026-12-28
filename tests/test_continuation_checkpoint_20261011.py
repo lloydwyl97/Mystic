@@ -893,7 +893,7 @@ def test_day_term_structure_and_scalp_policy_calibration_deadlock_repairs_202611
     assert tr_overlap["advantage"] < cost
 
     # 4. Previous ERA_3 low-conviction losing cohort (e.g. h900=+2.35, h1800=+0.90, h3600=+3.52, h7200=-0.50, h14400=+9.00, h21600=+30.63) remains rejected
-    era3_vals = {900: 0.000235, 1800: 0.000090, 3600: 0.000352, 7200: -0.000050, 14400: 0.000900, 21600: 0.003063, 43200: 0.002442}
+    era3_vals = {900: 0.000235, 1800: 0.000090, 3600: 0.000352, 7200: -0.000050, 14400: 0.000900, 21600: 0.003063, 43200: 0.002442, 86400: 0.002442}
     for h in DAY_ADVANTAGE_HORIZONS:
         record_advantage(
             db_up,

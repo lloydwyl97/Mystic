@@ -63,7 +63,7 @@ def test_default_regime_bar_is_14400():
 
 
 def test_default_max_hold_minutes():
-    assert DAY_V2_MAX_HOLD_MINUTES == 300
+    assert DAY_V2_MAX_HOLD_MINUTES == 1440
 
 
 def test_invalid_env_var_raises_value_error(monkeypatch):

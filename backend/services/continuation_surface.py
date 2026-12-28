@@ -34,9 +34,17 @@ from backend.services.adaptive_learning import (
 FEATURE_NAMES = ("net", "mfe", "mae", "giveback", "dist_high", "slope", "age_min")
 ADVANTAGE_VERSION = "CONTINUATION_ADVANTAGE_V1"
 SURFACE_MODEL = "continuation_surface"
-DAY_ADVANTAGE_HORIZONS = (900, 1800, 3600, 7200, 14400, 21600, 43200)
-DAY_TACTICAL_MAX_HORIZON_SEC = 7200
-DAY_TREND_SETUPS = frozenset({"BREAKOUT_CONTINUATION", "HTF_TREND_PULLBACK"})
+DAY_ADVANTAGE_HORIZONS = (900, 1800, 3600, 7200, 14400, 21600, 43200, 86400)
+DAY_TACTICAL_MAX_HORIZON_SEC = 86400
+DAY_LEGACY_TACTICAL_MAX_HORIZON_SEC = 7200
+DAY_TREND_SETUPS = frozenset(
+    {
+        "BREAKOUT_CONTINUATION",
+        "HTF_TREND_PULLBACK",
+        "EARLY_TREND_CONTINUATION",
+        "STRUCTURED_PULLBACK_RECLAIM",
+    }
+)
 SCALP_ADVANTAGE_HORIZONS = (30, 60, 120, 300, 600, 1200, 1800, 3600)
 VALID_AGGREGATORS = frozenset({"best", "blended", "tactical"})
 
@@ -395,7 +403,7 @@ class ContinuationMemory:
             if is_mkt:
                 weight = sum(item[2] for item in informed)
                 return sum(item[1] * item[2] for item in informed) / weight, max(informed, key=lambda item: item[2])[0]
-            max_h = 43200 if (engine_id == "DAY_V2" and stp_u in DAY_TREND_SETUPS) else DAY_TACTICAL_MAX_HORIZON_SEC
+            max_h = DAY_TACTICAL_MAX_HORIZON_SEC if (engine_id == "DAY_V2" and stp_u in DAY_TREND_SETUPS) else DAY_LEGACY_TACTICAL_MAX_HORIZON_SEC
             tact_pool = [it for it in informed if int(it[0]) <= max_h] or informed
             chosen = max(tact_pool, key=lambda item: item[1])
             return chosen[1], chosen[0]
@@ -591,7 +599,7 @@ def _aggregate_informed(
             intact_trend = is_trend and not (mae_now >= 0.0110 and net_now < 0.0)
             intact_winner = age_sec > 0.0 and mfe_now >= 0.0030 and net_now > 0.0 and gb_now < ro_frac * mfe_now
             if intact_winner or intact_trend:
-                max_h = 43200 if is_trend else 21600
+                max_h = DAY_TACTICAL_MAX_HORIZON_SEC if is_trend else 21600
                 floor_fade = 0.55 if intact_winner else 0.30
                 pool = [item for item in informed if int(item["horizon"]) <= max_h] or informed
                 adv = max(float(item["value"]) * max(float(item.get("rem_fade", 1.0)), floor_fade) for item in pool)

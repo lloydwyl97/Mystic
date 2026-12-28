@@ -58,7 +58,7 @@ DAY_V2_CONTEXT_BAR_SECONDS: int = _read_int("DAY_V2_CONTEXT_BAR_SECONDS", defaul
 DAY_V2_REGIME_BAR_SECONDS: int = _read_int("DAY_V2_REGIME_BAR_SECONDS", default=14400)  # 4H
 
 # Hold ceiling
-DAY_V2_MAX_HOLD_MINUTES: int = _read_int("DAY_V2_MAX_HOLD_MINUTES", default=300)  # 5H initial ceiling
+DAY_V2_MAX_HOLD_MINUTES: int = _read_int("DAY_V2_MAX_HOLD_MINUTES", default=1440)  # 24H opportunity ceiling; exits still fire earlier
 
 # Structural invalidation — require N closed 15m bars before firing
 DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED: int = _read_int("DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED", default=3)

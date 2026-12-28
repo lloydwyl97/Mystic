@@ -6,6 +6,7 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+from backend.services.day_v2.config import DAY_V2_MAX_HOLD_MINUTES
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 from backend.services.day_v2.live_signal import ENABLED_SETUPS, SETUP_REVERSAL_BREAKOUT
 from backend.services.paper_position_management import (
@@ -66,7 +67,7 @@ def test_structure_day_holds_past_sixty_minutes_and_sells_at_ceiling() -> None:
         atr_at_entry=0.4,
         structural_anchor=0.0,
         target_price=104.0,
-        entry_time=now - 301 * 60,
+        entry_time=now - (DAY_V2_MAX_HOLD_MINUTES + 1) * 60,
         estimated_roundtrip_cost=0.00066,
         setup="BREAKOUT_CONTINUATION",
         atr_1h_at_entry=1.0,

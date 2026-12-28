@@ -1,0 +1,83 @@
+"""DAY multi-hour context and SCALP evaluation evidence stay independent."""
+
+from __future__ import annotations
+
+import sqlite3
+from datetime import datetime, timezone
+from pathlib import Path
+
+from backend.services.continuation_surface import DAY_ADVANTAGE_HORIZONS, DAY_TACTICAL_MAX_HORIZON_SEC, horizons_for
+from backend.services.day_intraday_context import (
+    day_context_rank_tilt,
+    day_multihour_hold_terminal,
+    read_day_intraday_context,
+)
+from backend.services.day_v2.config import DAY_V2_MAX_HOLD_MINUTES
+from backend.services.verified_alpha_signals import _make_opportunity_id, evaluate_scalp_scan
+
+
+def _market(tmp_path: Path) -> Path:
+    db = tmp_path / "market.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE feature_ohlcv (symbol TEXT, interval TEXT, ts TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+    start = 1_767_000_000
+    price = {"BTC-USDT": 49000.0, "ETH-USDT": 1570.0, "SOL-USDT": 60.0, "XRP-USDT": 0.80}
+    for i in range(1500):
+        ts = start + i * 60
+        stamp = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+        for symbol, base in price.items():
+            close = base * (1.0 + 0.00001 * i)
+            conn.execute(
+                "INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)",
+                (symbol, "1m", stamp, close, close, close, close, 10.0),
+            )
+    conn.commit()
+    conn.close()
+    return db
+
+
+def test_day_horizons_include_twenty_four_hours():
+    assert 86400 in DAY_ADVANTAGE_HORIZONS
+    assert 86400 in horizons_for("DAY_V2")
+    assert 86400 not in horizons_for("SCALP_V2")
+    assert DAY_TACTICAL_MAX_HORIZON_SEC == 86400
+    assert DAY_V2_MAX_HOLD_MINUTES == 1440
+
+
+def test_day_context_reads_closed_multihour_returns(tmp_path):
+    db = _market(tmp_path)
+    as_of = 1_767_000_000 + 1499 * 60 + 60
+    ctx = read_day_intraday_context(str(db), "ETHUSDT", as_of=as_of)
+    assert ctx["bars"] >= 1440
+    assert ctx["horizons"]["1h"] is not None
+    assert ctx["horizons"]["4h"] is not None
+    assert ctx["horizons"]["12h"] is not None
+    assert ctx["horizons"]["24h"] is not None
+    assert ctx["developing_trend"] is True
+    assert abs(day_context_rank_tilt(ctx)) <= 0.003
+
+
+def test_profitable_multihour_hold_is_not_cut_by_weaker_terminal():
+    context = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
+    assert day_multihour_hold_terminal(context, unrealized_net=0.004, terminal=0.001) == 0.004
+    losing = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
+    assert day_multihour_hold_terminal(losing, unrealized_net=-0.003, terminal=-0.001) == -0.001
+
+
+def test_scalp_opportunity_ids_are_minute_scoped():
+    first = _make_opportunity_id("SCALP_V2", "ETHUSDT", "BTC_LEAD_LAG_SCALP", 1_767_000_000)
+    later = _make_opportunity_id("SCALP_V2", "ETHUSDT", "BTC_LEAD_LAG_SCALP", 1_767_000_060)
+    day_a = _make_opportunity_id("DAY_V2", "ETHUSDT", "EARLY_TREND_CONTINUATION", 1_767_000_000)
+    day_b = _make_opportunity_id("DAY_V2", "ETHUSDT", "EARLY_TREND_CONTINUATION", 1_767_000_060)
+    assert first != later
+    assert day_a == day_b
+
+
+def test_scalp_scan_records_no_opportunity_without_inventing_a_trade(tmp_path):
+    db = _market(tmp_path)
+    as_of = 1_767_000_000 + 1499 * 60 + 65
+    scan = evaluate_scalp_scan(str(db), now_ts=as_of)
+    assert scan["signals"] == []
+    assert scan["evidence"]["reason"] in {"NO_QUALIFYING_OPPORTUNITY", "BTC_MARKET_UNHEALTHY_OR_STALE"}
+    assert scan["evidence"]["engine_id"] == "SCALP_V2"
+    assert set(scan["evidence"]["symbols"]) == {"ETHUSDT", "SOLUSDT", "XRPUSDT"}

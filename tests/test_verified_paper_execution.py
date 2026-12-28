@@ -420,6 +420,7 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
     monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_a, **_k: btc)
     monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: [])
     monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_scan", lambda *_a, **_k: {"signals": [], "evidence": {"reason": "NO_QUALIFYING_OPPORTUNITY", "qualified": []}})
     monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     runner = paper.VerifiedPaper(market, cash=960, latency={})
@@ -470,6 +471,7 @@ async def test_a_late_bar_is_evaluated_without_submitting_an_order(tmp_path, pap
     monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_a, **_k: btc)
     monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: [])
     monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_scan", lambda *_a, **_k: {"signals": [], "evidence": {"reason": "NO_QUALIFYING_OPPORTUNITY", "qualified": []}})
     monkeypatch.setattr(config, "DAY_V2_ENABLED", True)
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     runner = paper.VerifiedPaper(market, cash=960, latency={})
@@ -622,6 +624,7 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
     }
     monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: signals[paper.DAY])
     monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: signals[paper.SCALP])
+    monkeypatch.setattr(paper, "evaluate_scalp_scan", lambda *_a, **_k: {"signals": signals[paper.SCALP], "evidence": {"reason": "QUALIFIED", "qualified": ["ETHUSDT"]}})
     monkeypatch.setattr(paper, "_operator_blocks", lambda _: False)
     seen = []
 

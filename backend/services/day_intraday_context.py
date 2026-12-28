@@ -1,0 +1,158 @@
+"""Causal multi-hour DAY context from closed candles only.
+
+DAY entries still refine on the 15-minute clock. Ranking, hold and sell read
+1h, 4h, 12h and 24h development so short-term noise does not dominate the
+intraday thesis. Missing history stays missing; it is never filled from a
+future bar.
+"""
+
+from __future__ import annotations
+
+import math
+import sqlite3
+from typing import Any
+
+HORIZONS_MIN: tuple[tuple[str, int], ...] = (
+    ("15m", 15),
+    ("1h", 60),
+    ("2h", 120),
+    ("4h", 240),
+    ("6h", 360),
+    ("12h", 720),
+    ("24h", 1440),
+)
+UNIVERSE: tuple[str, ...] = ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT")
+
+
+def _finite(value: Any) -> float | None:
+    try:
+        out = float(value)
+    except (TypeError, ValueError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _closed_1m(db_path: str, symbol: str, *, as_of: float, limit: int) -> list[tuple[float, float, float]]:
+    from backend.services.verified_alpha_signals import _load_closed_1m_bars
+
+    bars = _load_closed_1m_bars(db_path, symbol, limit=limit, as_of=as_of)
+    return [(float(bar[0]), float(bar[4]), float(bar[5])) for bar in bars]
+
+
+def _horizon_return(closes: list[float], minutes: int) -> float | None:
+    if len(closes) <= minutes or closes[-1 - minutes] <= 0 or closes[-1] <= 0:
+        return None
+    return (closes[-1] - closes[-1 - minutes]) / closes[-1 - minutes]
+
+
+def read_day_intraday_context(db_path: str, symbol: str, *, as_of: float) -> dict[str, Any]:
+    """Return closed-bar multi-hour context for one DAY symbol."""
+    bars = _closed_1m(db_path, symbol, as_of=as_of, limit=1500)
+    btc = bars if symbol == "BTCUSDT" else _closed_1m(db_path, "BTCUSDT", as_of=as_of, limit=1500)
+    closes = [row[1] for row in bars]
+    volumes = [row[2] for row in bars]
+    btc_closes = [row[1] for row in btc]
+    horizons = {name: _horizon_return(closes, minutes) for name, minutes in HORIZONS_MIN}
+    btc_horizons = {name: _horizon_return(btc_closes, minutes) for name, minutes in HORIZONS_MIN}
+    rel = {}
+    for name, _minutes in HORIZONS_MIN:
+        if horizons[name] is None or btc_horizons[name] is None:
+            rel[name] = None
+        else:
+            rel[name] = float(horizons[name]) - float(btc_horizons[name])
+    vol_recent = sum(volumes[-60:]) if len(volumes) >= 60 else None
+    vol_day = (sum(volumes[-1440:]) / 24.0) if len(volumes) >= 1440 else None
+    participation = None if not vol_recent or not vol_day else vol_recent / vol_day
+    ret_1h = horizons["1h"]
+    ret_4h = horizons["4h"]
+    ret_12h = horizons["12h"]
+    developing = bool(ret_1h is not None and ret_4h is not None and ret_1h > 0 and ret_4h > 0)
+    established = bool(developing and ret_12h is not None and ret_12h > 0)
+    exhausted = bool(ret_1h is not None and ret_4h is not None and ret_4h > 0 and ret_1h < 0)
+    reversal = bool(ret_4h is not None and ret_12h is not None and ret_4h < 0 and ret_12h < 0 and (ret_1h or 0) < 0)
+    return {
+        "symbol": symbol,
+        "as_of": float(as_of),
+        "bars": len(bars),
+        "horizons": horizons,
+        "btc_horizons": btc_horizons,
+        "relative_strength": rel,
+        "volume_participation": participation,
+        "developing_trend": developing,
+        "established_trend": established,
+        "trend_exhaustion": exhausted,
+        "reversal": reversal,
+        "btc_leadership": bool(symbol != "BTCUSDT" and (btc_horizons.get("1h") or 0) > 0 and (rel.get("1h") or 0) < 0),
+    }
+
+
+def day_context_rank_tilt(context: dict[str, Any] | None) -> float:
+    """Bounded ranking tilt from multi-hour context. Never a fill veto."""
+    if not context:
+        return 0.0
+    tilt = 0.0
+    horizons = context.get("horizons") or {}
+    rel = context.get("relative_strength") or {}
+    for name, weight in (("1h", 0.15), ("4h", 0.25), ("12h", 0.30), ("24h", 0.30)):
+        value = _finite(horizons.get(name))
+        if value is not None:
+            tilt += weight * max(-0.02, min(0.02, value))
+        rs = _finite(rel.get(name))
+        if rs is not None:
+            tilt += 0.10 * weight * max(-0.02, min(0.02, rs))
+    if context.get("established_trend"):
+        tilt += 0.0004
+    if context.get("trend_exhaustion") or context.get("reversal"):
+        tilt -= 0.0004
+    part = _finite(context.get("volume_participation"))
+    if part is not None:
+        tilt += 0.0002 * max(-1.0, min(1.0, part - 1.0))
+    return max(-0.003, min(0.003, tilt))
+
+
+def day_multihour_hold_terminal(
+    context: dict[str, Any] | None,
+    *,
+    unrealized_net: float,
+    terminal: float | None,
+) -> float | None:
+    """Keep a profitable DAY hold when multi-hour structure is still intact.
+
+    Losing positions are not extended. A missing terminal still holds.
+    """
+    if terminal is None or context is None:
+        return terminal
+    if float(unrealized_net) <= 0.0:
+        return terminal
+    if context.get("reversal") or context.get("trend_exhaustion"):
+        return terminal
+    if context.get("established_trend") or context.get("developing_trend"):
+        return max(float(terminal), float(unrealized_net))
+    return terminal
+
+
+def forecast_calibration_adjustment(paper_path: str, setup: str, *, before: float, limit: int = 20) -> float:
+    """Mean matured forecast error for this setup, bounded and causal."""
+    try:
+        conn = sqlite3.connect(f"file:{paper_path}?mode=ro", uri=True, timeout=5.0)
+    except sqlite3.Error:
+        return 0.0
+    try:
+        rows = conn.execute(
+            """
+            SELECT forecast_error FROM paper_forecast_error_log
+            WHERE setup=? AND closed_at<? AND forecast_error IS NOT NULL
+            ORDER BY closed_at DESC LIMIT ?
+            """,
+            (str(setup), float(before), int(limit)),
+        ).fetchall()
+    except sqlite3.Error:
+        return 0.0
+    finally:
+        conn.close()
+    vals = [_finite(row[0]) for row in rows]
+    nums = [v for v in vals if v is not None]
+    if len(nums) < 5:
+        return 0.0
+    mean = sum(nums) / len(nums)
+    return max(-0.002, min(0.002, mean))

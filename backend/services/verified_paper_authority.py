@@ -87,6 +87,33 @@ def _current_code_reading(db) -> dict[str, Any]:
     }
 
 
+def _latest_engine_scans(path: str | Path) -> dict[str, Any]:
+    """Latest DAY and SCALP evaluation evidence, including no-opportunity scans."""
+    from backend.services.verified_paper_execution import _connect
+
+    out: dict[str, Any] = {}
+    try:
+        with _connect(path, read_only=True) as db:
+            exists = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_engine_scans'").fetchone()
+            if not exists:
+                return out
+            for engine in ("DAY_V2", "SCALP_V2"):
+                row = db.execute(
+                    "SELECT bar_open, evaluated_at, reason, qualified_json FROM paper_engine_scans WHERE engine_id=? ORDER BY bar_open DESC LIMIT 1",
+                    (engine,),
+                ).fetchone()
+                if row:
+                    out[engine] = {
+                        "bar_open": row[0],
+                        "evaluated_at": row[1],
+                        "reason": row[2],
+                        "qualified": json.loads(row[3] or "[]"),
+                    }
+    except Exception:
+        return out
+    return out
+
+
 def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
     """Read-only view of the verified paper book. None when the ledger is absent."""
     from backend.config.trading_economics import taker_fee_for
@@ -201,6 +228,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         "position_rows": rows,
         "recent_trades": recent,
         "today_by_engine": today,
+        "engine_scans": _latest_engine_scans(path),
         "today_start": now.replace(hour=0, minute=0, second=0, microsecond=0).isoformat(),
         "last_updated": datetime.fromtimestamp(float(account["heartbeat"]), timezone.utc).isoformat() if account["heartbeat"] else None,
         "read_at": now.isoformat(),

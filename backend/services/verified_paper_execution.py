@@ -43,6 +43,7 @@ from backend.services.verified_alpha_signals import (
     _parse_ts_epoch,
     evaluate_day_verified_signals,
     evaluate_paper_btc_signals,
+    evaluate_scalp_scan,
     evaluate_scalp_verified_signals,
     is_symbol_on_verified_cooldown,
     verified_alpha_only_enabled,
@@ -88,6 +89,15 @@ CREATE TABLE IF NOT EXISTS paper_entry_priority(
     engine_id TEXT NOT NULL, decision_at INTEGER NOT NULL, recorded_at REAL NOT NULL, policy TEXT NOT NULL,
     structural_json TEXT NOT NULL, chosen_json TEXT NOT NULL, forecasts_json TEXT NOT NULL,
     PRIMARY KEY(engine_id,decision_at)
+);
+CREATE TABLE IF NOT EXISTS paper_engine_scans(
+    engine_id TEXT NOT NULL,
+    bar_open INTEGER NOT NULL,
+    evaluated_at REAL NOT NULL,
+    reason TEXT NOT NULL,
+    qualified_json TEXT NOT NULL,
+    evidence_json TEXT NOT NULL,
+    PRIMARY KEY(engine_id, bar_open)
 );
 CREATE TABLE IF NOT EXISTS paper_execution_chain(
     opportunity TEXT PRIMARY KEY,
@@ -1086,10 +1096,28 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         if continuation_adv is not None:
             continuation_pull = min(0.0, float(continuation_adv) - float(posterior_est))
         expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + float(regime_adj) + float(cf_adj) + continuation_pull
+        day_context = None
+        context_tilt = 0.0
+        calibration_adj = 0.0
+        if eng_id == DAY and market_path is not None:
+            from backend.services.day_intraday_context import (
+                day_context_rank_tilt,
+                forecast_calibration_adjustment,
+                read_day_intraday_context,
+            )
+
+            day_context = read_day_intraday_context(str(market_path), sig.symbol, as_of=float(decision))
+            context_tilt = day_context_rank_tilt(day_context)
+            if paper_path is not None:
+                calibration_adj = forecast_calibration_adjustment(str(paper_path), sig.setup, before=float(decision))
+            expected_net = float(expected_net) + float(context_tilt) + float(calibration_adj)
 
         entry_audit = {
             "prediction_id": pred_id,
             "expected_net": expected_net,
+            "day_context_tilt": context_tilt,
+            "forecast_calibration_adjustment": calibration_adj,
+            "day_intraday_context": day_context,
             "posterior_estimate": posterior_est,
             "mtf_live_adjustment": mtf_live_adj,
             "role_learned_adjustment": role_learned_adj,
@@ -1454,14 +1482,27 @@ class VerifiedPaper:
         as_of = float(bar) + 60.0
         btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar, now_ts=as_of)
         candidates = {}
+        scan_rows: dict[str, dict] = {}
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
-            signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=as_of)
+            if engine == SCALP:
+                scanned = await asyncio.to_thread(evaluate_scalp_scan, str(self.market), now_ts=as_of)
+                signals = list(scanned.get("signals") or [])
+                scan_rows[engine] = dict(scanned.get("evidence") or {})
+            else:
+                signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=as_of)
+                scan_rows[engine] = {
+                    "engine_id": engine,
+                    "reason": "QUALIFIED" if signals else "NO_QUALIFYING_OPPORTUNITY",
+                    "qualified": [getattr(sig, "symbol", "") for sig in signals],
+                }
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
             if engine in btc:
                 signals.append(btc[engine])
             candidates[engine] = signals
+        self._pending_scan_rows = scan_rows
+        self._pending_scan_bar = int(bar)
         if DAY in candidates:
             from backend.services.paper_position_management import discovery_day_signals, structure_day_signals
 
@@ -1472,6 +1513,10 @@ class VerifiedPaper:
                 if extra.opportunity_id not in present:
                     candidates[DAY].append(extra)
                     present.add(extra.opportunity_id)
+            day_scan = scan_rows.setdefault(DAY, {"engine_id": DAY})
+            day_scan["qualified"] = [getattr(sig, "symbol", "") for sig in candidates[DAY]]
+            day_scan["reason"] = "QUALIFIED" if candidates[DAY] else "NO_QUALIFYING_OPPORTUNITY"
+            day_scan["horizons"] = ["15m", "1h", "2h", "4h", "6h", "12h", "24h"]
         if self.market.is_file() and self.market.stat().st_size > 0:
             from backend.services.autonomous_research.discovery_and_evolution import evaluate_active_autonomous_signals
 
@@ -1488,6 +1533,36 @@ class VerifiedPaper:
                         candidates[eng_key].append(auto_sig)
                         present_ids.add(auto_sig.opportunity_id)
         return blocked, candidates
+
+    def _record_engine_scans(self, bar: int) -> None:
+        rows = getattr(self, "_pending_scan_rows", None) or {}
+        if not rows:
+            return
+        now = time.time()
+
+        def _write(db):
+            for engine, evidence in rows.items():
+                db.execute(
+                    """
+                    INSERT OR REPLACE INTO paper_engine_scans
+                    (engine_id, bar_open, evaluated_at, reason, qualified_json, evidence_json)
+                    VALUES (?,?,?,?,?,?)
+                    """,
+                    (
+                        str(engine),
+                        int(bar),
+                        now,
+                        str((evidence or {}).get("reason") or "NO_QUALIFYING_OPPORTUNITY"),
+                        json.dumps((evidence or {}).get("qualified") or []),
+                        json.dumps(evidence or {}, default=str),
+                    ),
+                )
+
+        try:
+            with _connect(self.path) as db, db:
+                _write(db)
+        except sqlite3.Error:
+            logger.debug("PAPER_ENGINE_SCAN_WRITE_FAILED bar=%s", bar, exc_info=True)
 
     def _bar_due(self, bar):
         with _connect(self.path, read_only=True) as db:
@@ -1509,6 +1584,7 @@ class VerifiedPaper:
         if not self.structural and not self.background_quote_capture:
             await self._record_universe_quotes()
         blocked, candidates = await self._entry_inputs(bar) if inputs is None else inputs
+        await asyncio.to_thread(self._record_engine_scans, int(bar))
         for engine, structural in candidates.items():
             signals = await asyncio.to_thread(self._undecided_signals, structural)
             if len(signals) >= 1 and not self.structural:
@@ -1998,6 +2074,11 @@ class VerifiedPaper:
                 now=now,
                 prev_net=prior_net,
             )
+            if engine == DAY:
+                from backend.services.day_intraday_context import day_multihour_hold_terminal, read_day_intraday_context
+
+                context = await asyncio.to_thread(read_day_intraday_context, str(self.market), symbol, as_of=now)
+                terminal = day_multihour_hold_terminal(context, unrealized_net=unrealized, terminal=terminal)
             await _paper_transaction(
                 self.path,
                 lambda db, terminal=terminal, opportunity=p["opportunity"]: db.execute(

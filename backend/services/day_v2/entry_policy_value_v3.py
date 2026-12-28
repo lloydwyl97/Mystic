@@ -1709,7 +1709,7 @@ def apply_resolved_entry_policy_v3_labels(
                                     )
                                     if base_setup_name(c_ep["stp_full"]) in DAY_TREND_SETUPS:
                                         pos_trend_hz = max(
-                                            (float(hz_q) for hz_q, p_m, _ in h_posts_ep if p_m > 0.0 and int(hz_q) <= 43200),
+                                            (float(hz_q) for hz_q, p_m, _ in h_posts_ep if p_m > 0.0 and int(hz_q) <= 86400),
                                             default=float(DAY_TACTICAL_MAX_HORIZON_SEC),
                                         )
                                         ep_max_h = max(float(DAY_TACTICAL_MAX_HORIZON_SEC), pos_trend_hz)

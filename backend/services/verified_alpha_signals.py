@@ -196,7 +196,10 @@ def _estimate_atr_15m(bars_1m: list[tuple[float, float, float, float, float, flo
 
 
 def _make_opportunity_id(engine_id: str, symbol: str, setup: str, bar_open_ts: int) -> str:
-    bucket = int(bar_open_ts // 900)
+    # SCALP is a minute-scale engine. A 15-minute identity hid later same-setup
+    # opportunities inside the same bucket after the first evaluation.
+    bucket_sec = 60 if str(engine_id or "").upper() == "SCALP_V2" else 900
+    bucket = int(bar_open_ts // bucket_sec)
     raw = f"{engine_id}:{symbol}:{setup}:{bucket}"
     return hashlib.sha1(raw.encode()).hexdigest()[:16].upper()
 
@@ -526,34 +529,60 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
     return signals
 
 
-def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
-    """Evaluate verified SCALP_V2 capitulation-flush and BTC 5m lead-lag signals."""
+def evaluate_scalp_scan(db_path: str, *, now_ts: float | None = None) -> dict[str, Any]:
+    """Evaluate SCALP and return both qualifying signals and the reject evidence."""
     moment = float(now_ts if now_ts is not None else time.time())
+    evidence: dict[str, Any] = {
+        "engine_id": "SCALP_V2",
+        "evaluated_at": moment,
+        "btc_healthy": False,
+        "btc_5m_ret": None,
+        "symbols": {},
+        "qualified": [],
+        "reason": "NO_QUALIFYING_OPPORTUNITY",
+    }
     btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=80, as_of=moment)
     if not _btc_market_healthy(btc_bars, moment):
-        return []
+        evidence["reason"] = "BTC_MARKET_UNHEALTHY_OR_STALE"
+        evidence["btc_bars"] = len(btc_bars)
+        return {"signals": [], "evidence": evidence}
+    evidence["btc_healthy"] = True
+    evidence["btc_5m_ret"] = _aligned_return(btc_bars, 5)
     btc_open_ts = round(btc_bars[-1][0])
+    evidence["bar_open_ts"] = btc_open_ts
 
     signals: list[VerifiedAlphaSignal] = []
     for sym in ALT_UNIVERSE:
+        row: dict[str, Any] = {"symbol": sym, "qualified": False, "reason": "NO_SETUP"}
         alt_bars = _load_closed_1m_bars(db_path, sym, limit=80, as_of=moment)
         if len(alt_bars) < 20:
+            row["reason"] = "INSUFFICIENT_BARS"
+            evidence["symbols"][sym] = row
             continue
         latest = alt_bars[-1]
         if abs(latest[0] - btc_open_ts) > 120.0:
+            row["reason"] = "BAR_NOT_SYNCHRONIZED"
+            evidence["symbols"][sym] = row
             continue
         if (moment - (latest[0] + 60.0)) > MAX_BAR_CLOSE_STALE_SEC:
+            row["reason"] = "STALE_CLOSED_BAR"
+            evidence["symbols"][sym] = row
             continue
         if latest[5] <= 0.0:
+            row["reason"] = "ZERO_VOLUME"
+            evidence["symbols"][sym] = row
             continue
 
         bar_open = round(latest[0])
         atr_val = _estimate_atr_15m(alt_bars)
         frozen_feats = _compute_frozen_spec_features(btc_bars, alt_bars, bar_open)
         cand_list: list[VerifiedAlphaSignal] = []
-
-        # Signal 1: 60m capitulation flush rebound
         alt_ret60 = _aligned_return(alt_bars, 60)
+        alt_ret5 = _aligned_return(alt_bars, 5)
+        row["alt_60m_ret"] = alt_ret60
+        row["alt_5m_ret"] = alt_ret5
+        row["btc_5m_ret"] = evidence["btc_5m_ret"]
+
         if alt_ret60 is not None and alt_ret60 <= SCALP_CRASH_60M_MAX_RET:
             cand_list.append(
                 VerifiedAlphaSignal(
@@ -570,8 +599,11 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
                     frozen_features=frozen_feats,
                 )
             )
+        elif alt_ret60 is None:
+            row["reason"] = "MISSING_60M_RETURN"
+        else:
+            row["reason"] = "NO_60M_CAPITULATION"
 
-        # Signal 2: BTC 5m impulse lead-lag catch-up
         snap = _lead_lag_catchup(
             btc_bars,
             alt_bars,
@@ -601,13 +633,30 @@ def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None
                     frozen_features=frozen_feats,
                 )
             )
+            row["lag"] = snap["lag"]
+        elif evidence["btc_5m_ret"] is None or float(evidence["btc_5m_ret"]) < SCALP_BTC_5M_MIN_RET:
+            if row["reason"] == "NO_60M_CAPITULATION":
+                row["reason"] = "NO_BTC_5M_IMPULSE"
+        elif row["reason"] == "NO_60M_CAPITULATION":
+            row["reason"] = "LEAD_LAG_NOT_EXECUTABLE"
 
         if cand_list:
             cand_list.sort(key=lambda s: s.score, reverse=True)
             signals.append(cand_list[0])
+            row["qualified"] = True
+            row["reason"] = cand_list[0].setup
+            evidence["qualified"].append(sym)
+        evidence["symbols"][sym] = row
 
     signals.sort(key=lambda s: s.score, reverse=True)
-    return signals
+    if signals:
+        evidence["reason"] = "QUALIFIED"
+    return {"signals": signals, "evidence": evidence}
+
+
+def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
+    """Evaluate verified SCALP_V2 capitulation-flush and BTC 5m lead-lag signals."""
+    return list(evaluate_scalp_scan(db_path, now_ts=now_ts)["signals"])
 
 
 def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | None = None) -> dict[str, VerifiedAlphaSignal]:
@@ -763,6 +812,7 @@ __all__ = [
     "VERIFIED_SIGNAL_COOLDOWN_SEC",
     "VerifiedAlphaSignal",
     "evaluate_day_verified_signals",
+    "evaluate_scalp_scan",
     "evaluate_scalp_verified_signals",
     "is_symbol_on_verified_cooldown",
     "latest_synchronized_closed_1m_bar_open",
