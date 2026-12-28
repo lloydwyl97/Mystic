@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 67;
+const DASHBOARD_VERSION = 68;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -50,21 +50,21 @@ const LAZY_TAB_ENDPOINTS = {
     ],
 };
 const BACKGROUND_ENDPOINTS = [
-    { path: "/api/portfolio-engine/verified-paper", key: "verifiedPaper" },
-    { path: "/api/performance/display-context", key: "perfDisplayContext" },
-    { path: "/api/system/health/quick", key: "systemHealth" },
-    { path: "/api/system/health/comprehensive", key: "systemHealthFull" },
-    { path: "/api/system/process-health", key: "processHealth" },
+    { path: "/api/portfolio-engine/verified-paper", key: "verifiedPaper", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/performance/display-context", key: "perfDisplayContext", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/system/health/quick", key: "systemHealth", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/system/health/comprehensive", key: "systemHealthFull", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/system/process-health", key: "processHealth", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/portfolio-engine/latency", key: "latency", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/portfolio-engine/invariants-detail", key: "invariantsDetail", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/portfolio-engine/learning-status?limit=20", key: "learningStatus", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/portfolio-engine/live-readiness", key: "liveReadiness", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/portfolio-engine/model-panel", key: "modelPanel", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
-    { path: "/api/ai-diagnostics/missed-opportunities?limit=30", key: "missedOpportunities" },
-    { path: "/api/portfolio-engine/trading-economics", key: "tradingEconomics" },
-    { path: "/api/portfolio-engine/pnl-reconciliation?cached_only=true", key: "pnlReconciliation" },
-    { path: "/api/portfolio-engine/scoreboard?days=7", key: "scoreboard7d" },
-    { path: "/api/scalp/status", key: "scalpStatus", timeoutMs: SCALP_STATUS_TIMEOUT_MS },
+    { path: "/api/ai-diagnostics/missed-opportunities?limit=30", key: "missedOpportunities", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/portfolio-engine/trading-economics", key: "tradingEconomics", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/portfolio-engine/pnl-reconciliation?cached_only=true", key: "pnlReconciliation", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/portfolio-engine/scoreboard?days=7", key: "scoreboard7d", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
+    { path: "/api/scalp/status", key: "scalpStatus", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
     { path: "/api/context/market-role/summary", key: "marketRoleSummary", timeoutMs: SLOW_ENDPOINT_TIMEOUT_MS },
 ];
 // Legacy alias — refresh button iterates this list
@@ -816,7 +816,21 @@ function startPolling() {
 
 let lastUpdateTime = null;
 
+const ENDPOINT_IN_FLIGHT = {};
+
 async function pollOne(ep) {
+    if (ENDPOINT_IN_FLIGHT[ep.key]) {
+        return;
+    }
+    ENDPOINT_IN_FLIGHT[ep.key] = true;
+    try {
+        await pollOneNow(ep);
+    } finally {
+        ENDPOINT_IN_FLIGHT[ep.key] = false;
+    }
+}
+
+async function pollOneNow(ep) {
     const result = await fetchEndpoint(ep.path, ep.timeoutMs);
     if (!result.ok) {
         // Generic freshness tracking for every polled endpoint (was previously only
