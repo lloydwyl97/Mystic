@@ -1,4 +1,4 @@
-"""Forward-only verified-alpha paper execution. No authenticated order transport."""
+"""Verified-alpha decision engine. Paper simulates fills. Live uses the same decisions and sends the exchange order only when live flags are armed."""
 
 from __future__ import annotations
 
@@ -123,18 +123,52 @@ CREATE TABLE IF NOT EXISTS paper_execution_chain(
 """
 
 
-def enabled() -> bool:
+def _flag_on(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"true", "1", "yes", "on"}
+
+
+def _flag_off(name: str) -> bool:
+    return os.getenv(name, "").strip().lower() in {"", "false", "0", "no", "off"}
+
+
+def _learning_mode() -> TradingMode:
+    try:
+        return resolve_trading_mode()
+    except TradingModeError:
+        return TradingMode.PAPER
+
+
+def decision_engine_enabled() -> bool:
+    """Same verified decision engine for paper and live. Execution mode is separate."""
     if os.getenv("MYSTIC_VERIFIED_PAPER_ENABLED", "").lower() not in {"true", "1"}:
+        return False
+    return verified_alpha_only_enabled()
+
+
+def live_orders_allowed(engine: str | None = None) -> bool:
+    """Exchange orders stay off unless live mode and the matching live flags are armed."""
+    try:
+        mode = resolve_trading_mode()
+    except TradingModeError:
+        return False
+    if mode is not TradingMode.LIVE:
+        return False
+    if not (_flag_on("LIVE_EXECUTION") and _flag_on("LIVE_TRADES_ALLOWED") and _flag_on("FULL_LIVE_CONFIRMED")):
+        return False
+    if str(engine or "").upper() == "SCALP_V2":
+        return _flag_on("SCALP_LIVE") and _flag_on("SCALP_LIVE_ARMED")
+    return True
+
+
+def enabled() -> bool:
+    """Paper-ledger authority for the dashboard. Live mode does not use this book."""
+    if not decision_engine_enabled():
         return False
     try:
         mode = resolve_trading_mode()
     except TradingModeError:
         return False
-    return (
-        mode is TradingMode.PAPER
-        and verified_alpha_only_enabled()
-        and all(os.getenv(k, "").strip().lower() in {"", "false", "0", "no", "off"} for k in ("LIVE_EXECUTION", "LIVE_TRADES_ALLOWED", "FULL_LIVE_CONFIRMED", "SCALP_LIVE", "SCALP_LIVE_ARMED"))
-    )
+    return mode is TradingMode.PAPER and all(_flag_off(k) for k in ("LIVE_EXECUTION", "LIVE_TRADES_ALLOWED", "FULL_LIVE_CONFIRMED", "SCALP_LIVE", "SCALP_LIVE_ARMED"))
 
 
 def ledger_path(market_path) -> Path:
@@ -1190,6 +1224,7 @@ class VerifiedPaper:
         self.exit_lock = asyncio.Lock()
         self.comparison_init_lock = asyncio.Lock()
         self.background_quote_capture = False
+        self.engine = None
         self._receipt_queue: asyncio.Queue | None = None
         self._receipt_worker: asyncio.Task | None = None
         self.used = {}
@@ -1316,7 +1351,17 @@ class VerifiedPaper:
         """Paper SCALP is never halted by the loss breaker."""
         return False
 
-    async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None, submit_deadline=None):
+    async def _live_fill(self, symbol, side, qty, limit, filters):
+        """Live orders stay closed until the live position book is the writer.
+
+        The decision, preflight, and learning path are already shared. Sending an
+        exchange order while this ledger is still the paper book would record a
+        real fill as a simulated position.
+        """
+        del symbol, side, qty, limit, filters
+        return None, "LIVE_BOOK_NOT_WIRED"
+
+    async def _try_fill(self, symbol, side, qty, reference, filters, *, budget=math.inf, boundary=None, submit_deadline=None, engine_id=None):
         buy = side == "BUY"
         preflight_kwargs = {"fetch_book": self._shared_book} if self._shared_inputs is not None else {}
         pre = await run_protected_preflight(
@@ -1359,6 +1404,8 @@ class VerifiedPaper:
             return None, "NO_OBSERVED_VENUE_LATENCY"
         if submit_deadline is not None and time.time() > float(submit_deadline):
             return None, "EVALUATED_AFTER_ORDER_WINDOW"
+        if live_orders_allowed(engine_id):
+            return await self._live_fill(symbol, side, qty, limit, filters)
         submitted = time.time()
         await asyncio.sleep(self.latency[side])
         book = await self._shared_book(symbol, priority="entry" if buy else "exit")
@@ -1745,6 +1792,7 @@ class VerifiedPaper:
                         budget=budget,
                         boundary=use_boundary,
                         submit_deadline=submit_deadline,
+                        engine_id=engine,
                     )
 
         # A missing or stale book is a transient market-data miss. Sealing it
@@ -2192,7 +2240,7 @@ class VerifiedPaper:
         )
         if not _valid_amount(qty, mark, filters):
             return
-        fill, _ = await self._try_fill(symbol, "SELL", qty, mark, filters)
+        fill, _ = await self._try_fill(symbol, "SELL", qty, mark, filters, engine_id=engine)
         if not fill:
             return
         sold, px, fee, _, exit_filled = fill
@@ -2445,7 +2493,7 @@ def _record_paper_close_learning(
                 },
             ),
             db_path=str(market_path),
-            mode_override=TradingMode.PAPER,
+            mode_override=_learning_mode(),
         )
         from backend.services.adaptive_learning import learn_from_close
 

@@ -26,11 +26,24 @@ def paper_mode(monkeypatch):
 
 def test_paper_only_interlock(paper_mode, monkeypatch):
     assert paper.enabled()
+    assert paper.decision_engine_enabled()
+    assert not paper.live_orders_allowed("DAY_V2")
     monkeypatch.setenv("LIVE_TRADES_ALLOWED", "true")
     assert not paper.enabled()
+    assert paper.decision_engine_enabled()
+    assert not paper.live_orders_allowed("DAY_V2")
     monkeypatch.setenv("LIVE_TRADES_ALLOWED", "false")
     monkeypatch.setenv("MYSTIC_TRADING_MODE", "live")
+    monkeypatch.setenv("TRADING_MODE", "live")
+    monkeypatch.setenv("EXECUTION_MODE", "live")
     assert not paper.enabled()
+    assert paper.decision_engine_enabled()
+    assert not paper.live_orders_allowed("DAY_V2")
+    monkeypatch.setenv("LIVE_EXECUTION", "true")
+    monkeypatch.setenv("LIVE_TRADES_ALLOWED", "true")
+    monkeypatch.setenv("FULL_LIVE_CONFIRMED", "true")
+    assert paper.live_orders_allowed("DAY_V2")
+    assert not paper.live_orders_allowed("SCALP_V2")
 
 
 def test_depth_consumption_and_price_limit(monkeypatch):

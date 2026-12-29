@@ -2472,13 +2472,14 @@ class PortfolioEngineIntegration:
             return processed
 
     def _verified_paper_account(self):
-        from backend.services.verified_paper_execution import VerifiedPaper, enabled
+        from backend.services.verified_paper_execution import VerifiedPaper, decision_engine_enabled
 
-        if not enabled() or getattr(self.engine, "_live_execution_enabled", False):
+        if not decision_engine_enabled():
             return None
         if getattr(self, "_verified_paper", None) is None:
             self._verified_paper = VerifiedPaper(self.engine.db_path, compare=True)
             self._verified_paper.background_quote_capture = True
+            self._verified_paper.engine = self.engine
             from backend.services.verified_paper_authority import record_deployed_provenance
 
             record_deployed_provenance(self.engine.db_path)
@@ -2487,6 +2488,7 @@ class PortfolioEngineIntegration:
     async def _get_verified_paper_account(self):
         """One lazy initialization; schema work must not block the event loop."""
         if getattr(self, "_verified_paper", None) is not None:
+            self._verified_paper.engine = self.engine
             return self._verified_paper_account()
         lock = getattr(self, "_verified_account_init_lock", None)
         if lock is None:
