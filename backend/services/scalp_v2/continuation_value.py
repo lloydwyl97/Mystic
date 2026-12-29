@@ -583,19 +583,32 @@ def load_model(db_path: str, *, fresh: bool = False) -> ValueModel | None:
 
 
 def save_model(db_path: str, model: ValueModel) -> None:
-    conn = _connect(db_path)
-    try:
-        conn.execute(
-            """
-            INSERT INTO adaptive_linear_model (engine_id, model, payload, updated_at)
-            VALUES (?, ?, ?, ?)
-            ON CONFLICT(engine_id, model) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
-            """,
-            (SCALP_ENGINE, model_key(), json.dumps(model.to_payload(), separators=(",", ":")), f"{model.clock:.3f}"),
-        )
-        conn.commit()
-    finally:
-        conn.close()
+    payload = json.dumps(model.to_payload(), separators=(",", ":"))
+    stamp = f"{model.clock:.3f}"
+    last_error: Exception | None = None
+    for attempt in range(6):
+        conn = _connect(db_path)
+        try:
+            conn.execute(
+                """
+                INSERT INTO adaptive_linear_model (engine_id, model, payload, updated_at)
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(engine_id, model) DO UPDATE SET payload=excluded.payload, updated_at=excluded.updated_at
+                """,
+                (SCALP_ENGINE, model_key(), payload, stamp),
+            )
+            conn.commit()
+            last_error = None
+            break
+        except sqlite3.OperationalError as exc:
+            last_error = exc
+            if "locked" not in str(exc).lower() or attempt == 5:
+                raise
+            time.sleep(0.05 * (attempt + 1))
+        finally:
+            conn.close()
+    if last_error is not None:
+        raise last_error
     _CACHE.pop(db_path, None)
 
 

@@ -32,6 +32,7 @@ async def test_entry_preparation_does_not_delay_protection(tmp_path, monkeypatch
     runner = paper.VerifiedPaper(tmp_path / "market.db", cash=100, latency={})
     runner.background_quote_capture = True
     monkeypatch.setattr(paper, "enabled", lambda: True)
+    monkeypatch.setattr(paper, "decision_engine_enabled", lambda: True)
     monkeypatch.setattr(signals, "synchronized_bar_ready", lambda *_: True)
     monkeypatch.setattr(runner, "_bar_due", lambda _: True)
     preparing = asyncio.Event()

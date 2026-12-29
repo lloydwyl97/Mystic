@@ -1403,6 +1403,11 @@ class PortfolioEngineIntegration:
                         except Exception as _f:
                             logger.debug("ML_FINAL_STAMP_SKIP %s: %s", ccxt_symbol, _f)
 
+                    from backend.services.verified_paper_execution import decision_engine_enabled
+
+                    if decision_engine_enabled():
+                        logger.info("SIGNAL_CONSUMER: verified decision engine owns entries; ML candidate not enqueued symbol=%s", ccxt_symbol)
+                        continue
                     enqueued, superseded_id = self.engine.add_buy_candidate(
                         symbol=ccxt_symbol,
                         confidence=confidence,

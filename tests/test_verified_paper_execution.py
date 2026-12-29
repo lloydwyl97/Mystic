@@ -935,6 +935,11 @@ async def test_completed_partial_exit_training_uses_whole_lot(tmp_path, monkeypa
     assert row["symbol"] == symbol
     assert row["strategy_id"] == ("day" if engine == paper.DAY else "scalp")
     assert row["explainability"]["setup_type"] == setup
+    assert row["explainability"]["mfe_pct"] is not None or row["explainability"]["mae_pct"] is not None
+    if engine == paper.SCALP:
+        assert row["features_json"] is None
+    else:
+        assert row["strategy_id"] == "day"
     assert row["net_profit_usd"] == pytest.approx(-1.04)
     assert row["net_profit_pct"] == pytest.approx(-1.04 / 20.02)
     assert row["exit_price"] == pytest.approx(9.5)

@@ -320,7 +320,7 @@ def _infer_outcome_feature_version(row: dict[str, Any]) -> int:
 
 def _live_strategy_from_outcome_row(strategy_id_val: str | None, context_json_val: str | None) -> str | None:
     """Parse live strategy from explicit column first, then context_json."""
-    if strategy_id_val and str(strategy_id_val).strip().lower() in ("day", "day"):
+    if strategy_id_val and str(strategy_id_val).strip().lower() in ("day", "scalp"):
         return str(strategy_id_val).strip().lower()
     if not context_json_val:
         return None

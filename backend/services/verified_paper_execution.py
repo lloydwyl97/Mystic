@@ -1514,7 +1514,7 @@ class VerifiedPaper:
 
     async def entries(self, bar, resolve_ask, cfg, *, evaluated_at: float | None = None):
         async with self.entry_lock:
-            if not enabled() or not await asyncio.to_thread(self._bar_due, bar):
+            if not decision_engine_enabled() or not await asyncio.to_thread(self._bar_due, bar):
                 return True
             from backend.services.verified_alpha_signals import synchronized_bar_ready
 
@@ -1633,7 +1633,7 @@ class VerifiedPaper:
         return [s for s in signals if not hasattr(s, "opportunity_id") or s.opportunity_id not in decided]
 
     async def _entries(self, bar, resolve_ask, cfg, *, inputs=None, evaluated_at: float | None = None):
-        if not enabled() or not await asyncio.to_thread(self._bar_due, bar):
+        if not decision_engine_enabled() or not await asyncio.to_thread(self._bar_due, bar):
             return
         if not self.structural and not self.background_quote_capture:
             await self._record_universe_quotes()
@@ -1856,6 +1856,14 @@ class VerifiedPaper:
                         entry_ctx_dict["model_digest"] = model_digest
                     if pred_id and "prediction_id" not in entry_ctx_dict:
                         entry_ctx_dict["prediction_id"] = pred_id
+            frozen = getattr(sig, "frozen_features", None)
+            if isinstance(frozen, dict) and frozen:
+                entry_ctx_dict["frozen_features"] = dict(frozen)
+            entry_ctx_dict["setup"] = sig.setup
+            entry_ctx_dict["atr_15m"] = float(getattr(sig, "atr_15m", 0.0) or 0.0)
+            flow = _entry_flow_bar(self.market, sig.symbol, float(sig.bar_close_ts or now))
+            if flow:
+                entry_ctx_dict["order_flow_bar"] = flow
             entry_ctx_json = json.dumps(entry_ctx_dict, separators=(",", ":"), default=str) if entry_ctx_dict else None
             db.execute(
                 "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
@@ -1939,7 +1947,7 @@ class VerifiedPaper:
 
     async def exits(self, intervals):
         async with self.exit_lock:
-            if not enabled():
+            if not decision_engine_enabled():
                 return
             comparison = await self._comparison_runner()
             if comparison is None:
@@ -2016,7 +2024,7 @@ class VerifiedPaper:
             self._receipt_worker = None
 
     async def _exits_locked(self, intervals, receipts):
-        if not enabled():
+        if not decision_engine_enabled():
             return
 
         def _read_positions():
@@ -2334,7 +2342,7 @@ class VerifiedPaper:
                 reason=str(reason or ""),
                 context=ctx_snap,
                 mfe=float(state["mfe"]) if (managed and state and state.get("mfe") is not None) else None,
-                mae=max(0.0, (price - low) / price) if price > 0 and low > 0 else None,
+                mae=(float(state["mae"]) if (managed and state and state.get("mae") is not None) else (max(0.0, (price - low) / price) if price > 0 and low > 0 else None)),
             )
         if fully_closed and not self.structural and tot_pnl_pct is not None:
             try:
@@ -2347,7 +2355,12 @@ class VerifiedPaper:
                 if not market_file.is_file() or market_file.stat().st_size <= 0:
                     raise RuntimeError("market ledger is not ready")
                 opened_iso = datetime.fromtimestamp(float(p["opened"]), timezone.utc).isoformat()
-                entry_feats = entry_features_at_open(str(self.market), symbol, opened_iso)
+                parsed_ctx = json.loads(ctx_snap) if ctx_snap else {}
+                close_mfe = float(state["mfe"]) if (managed and state and state.get("mfe") is not None) else None
+                close_mae = float(state["mae"]) if (managed and state and state.get("mae") is not None) else (max(0.0, (price - low) / price) if price > 0 and low > 0 else None)
+                strategy_id = "day" if engine == DAY else "scalp"
+                entry_feats = entry_features_at_open(str(self.market), symbol, opened_iso, strategy_id="day") if strategy_id == "day" else None
+                trade_features = _trade_learning_features(parsed_ctx, entry_feats)
                 record_outcome_training_row(
                     symbol=symbol,
                     opened_at_utc=opened_iso,
@@ -2359,21 +2372,30 @@ class VerifiedPaper:
                     net_profit_pct=float(tot_pnl_pct),
                     gross_pnl_pct=float(tot_gross_pct),
                     close_reason=str(reason or ""),
-                    strategy_id="day" if engine == DAY else "scalp",
+                    strategy_id=strategy_id,
                     features_json=None if not entry_feats else str(entry_feats["features_json"]),
-                    context_json=None
-                    if not entry_feats
-                    else json.dumps(
+                    context_json=json.dumps(
                         {
-                            "_feature_version": int(entry_feats["feature_version"] or 5),
-                            "feature_version": int(entry_feats["feature_version"] or 5),
-                            "feature_dim": int(entry_feats["feature_dim"] or 0) or None,
-                            "decision_id": entry_feats.get("decision_id"),
-                            "entry_features_from_inference": True,
+                            "_feature_version": int(entry_feats["feature_version"] or 5) if entry_feats else None,
+                            "feature_version": int(entry_feats["feature_version"] or 5) if entry_feats else None,
+                            "feature_dim": int(entry_feats["feature_dim"] or 0) or None if entry_feats else None,
+                            "decision_id": entry_feats.get("decision_id") if entry_feats else None,
+                            "entry_features_from_inference": bool(entry_feats),
+                            "setup": setup,
+                            "engine_id": engine,
+                            "mfe_pct": close_mfe,
+                            "mae_pct": close_mae,
+                            "trade_features": trade_features,
                         },
                         separators=(",", ":"),
                     ),
-                    explainability={"setup_type": setup, "entry_thesis": setup},
+                    explainability={
+                        "setup_type": setup,
+                        "entry_thesis": setup,
+                        "mfe_pct": close_mfe,
+                        "mae_pct": close_mae,
+                        "day_route_regime": parsed_ctx.get("regime_primary") or parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime"),
+                    },
                     db_path=str(self.market),
                 )
             except Exception:
@@ -2443,6 +2465,54 @@ class VerifiedPaper:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
 
 
+def _entry_flow_bar(market_path, symbol: str, as_of: float) -> dict | None:
+    """Latest closed 15m flow bar at or before the decision. Learning context only."""
+    path = Path(market_path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        return None
+    bus = str(symbol or "").replace("/", "").upper()
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5) as conn:
+            conn.row_factory = sqlite3.Row
+            row = conn.execute(
+                """
+                SELECT bar_open_epoch, trade_count, imbalance, notional_imbalance, cvd_qty, coverage_sec, flow_version
+                FROM day_order_flow_bars
+                WHERE symbol=? AND bar_sec=900 AND bar_open_epoch<=?
+                ORDER BY bar_open_epoch DESC
+                LIMIT 1
+                """,
+                (bus, int(as_of) - 900),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    return {key: row[key] for key in row}
+
+
+def _trade_learning_features(parsed: dict | None, entry_feats: dict | None) -> dict:
+    """Indicators the verified engine actually used, plus the DAY 145 vector when present."""
+    ctx = parsed if isinstance(parsed, dict) else {}
+    out = {
+        "setup": ctx.get("setup"),
+        "atr_15m": ctx.get("atr_15m"),
+        "frozen_features": ctx.get("frozen_features"),
+        "mtf_state": ctx.get("mtf_state") or ctx.get("market_regime") or ctx.get("regime_primary"),
+        "day_intraday_context": ctx.get("day_intraday_context"),
+        "order_flow_bar": ctx.get("order_flow_bar"),
+        "expected_net": ctx.get("expected_net"),
+        "rs_1h": ctx.get("rs_1h"),
+        "rs_4h": ctx.get("rs_4h"),
+        "rs_24h": ctx.get("rs_24h"),
+        "htf_trend_score": ctx.get("htf_trend_score"),
+    }
+    if entry_feats and entry_feats.get("features_json"):
+        out["day_feature_dim"] = entry_feats.get("feature_dim")
+        out["day_feature_version"] = entry_feats.get("feature_version")
+    return {key: value for key, value in out.items() if value is not None}
+
+
 def _record_paper_close_learning(
     *,
     market_path: str | Path,
@@ -2490,6 +2560,16 @@ def _record_paper_close_learning(
                     "source": str(reason or ""),
                     "setup": setup,
                     "engine_id": engine,
+                    "mfe_pct": mfe,
+                    "mae_pct": mae,
+                    "regime": regime,
+                },
+                indicators_at_entry=_trade_learning_features(parsed, None),
+                rank_data={
+                    "setup": setup,
+                    "engine_id": engine,
+                    "expected_net": parsed.get("expected_net"),
+                    "day_intraday_context": parsed.get("day_intraday_context"),
                 },
             ),
             db_path=str(market_path),

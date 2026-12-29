@@ -106,6 +106,54 @@ def test_backfill_ignores_inference_stamped_after_the_open():
         assert updated == 0
 
 
+def test_backfill_does_not_attach_day_features_to_scalp_rows():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "scalp.db"
+        _make_db(db_path)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO ai_outcome_training_rows (symbol, opened_at_utc, closed_at_utc, strategy_id, features_json, outcome_label, good_bad_memory_class, net_pnl_pct) "
+                "VALUES ('ETH/USDT', '2026-07-01T00:00:00+00:00', '2026-07-01T00:30:00+00:00', 'scalp', NULL, 1, 'GOOD', 0.01)"
+            )
+            conn.execute(
+                "INSERT INTO ai_inference_log (decision_id, symbol, ts_utc, feature_version, feature_dim, features_json, strategy_id) "
+                "VALUES ('d1', 'ETHUSDT', '2026-07-01T00:00:00+00:00', 5, 145, ?, 'day')",
+                (json.dumps([0.1] * 145),),
+            )
+            conn.commit()
+        import backend.services.ai_outcome_training_writer as w
+
+        orig_ensure = w.ensure_ai_canonical_tables
+        w.ensure_ai_canonical_tables = lambda *_a, **_k: None
+        try:
+            updated = backfill_outcome_features_from_inference(str(db_path))
+        finally:
+            w.ensure_ai_canonical_tables = orig_ensure
+        assert updated == 0
+        with sqlite3.connect(str(db_path)) as conn:
+            row = conn.execute("SELECT features_json FROM ai_outcome_training_rows WHERE strategy_id='scalp'").fetchone()
+        assert row[0] is None
+
+
+def test_outcome_xy_filter_skips_scalp_rows_for_day_training():
+    feats = [0.2] * 145
+    outcome_rows = [
+        {
+            "symbol": "ETH/USDT",
+            "strategy_id": "scalp",
+            "features_json": json.dumps(feats),
+            "context_json": json.dumps({"feature_version": 5}),
+            "outcome_label": 1,
+            "good_bad_memory_class": "GOOD",
+            "net_pnl_pct": 0.01,
+            "selected_net_expected_value": None,
+            "rank_snapshot_id": None,
+        }
+    ]
+    X, _y, _syms, _w = _outcome_rows_to_xy_for_strategy(outcome_rows, "day", 145)
+    assert len(X) == 0
+
+
 def test_outcome_xy_filter_accepts_backfilled_rows():
     """After backfill, OUTCOME_XY_FILTER must count these rows as eligible, not skipped_feature_version."""
     feats = [0.2] * 145

@@ -3351,8 +3351,8 @@ def resolve_markouts(
                     (json.dumps(marks), 1 if done else 0, row["id"]),
                 )
                 conn.commit()
-            except sqlite3.Error:
-                logger.warning("MARKOUT_RESOLVE_ROW_FAILED id=%s", row["id"])
+            except sqlite3.Error as exc:
+                logger.warning("MARKOUT_RESOLVE_ROW_FAILED id=%s err=%s", row["id"], exc)
                 continue
     finally:
         conn.close()

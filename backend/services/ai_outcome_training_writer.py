@@ -278,7 +278,8 @@ def record_outcome_training_row(
             "net_expected_value_entry": _as_float(ex.get("selected_net_expected_value")),
         }
 
-        with sqlite3.connect(db_path) as conn:
+        with sqlite3.connect(db_path, timeout=15) as conn:
+            conn.execute("PRAGMA busy_timeout=15000")
             cols = {r[1] for r in conn.execute("PRAGMA table_info(ai_outcome_training_rows)").fetchall()}
             insert_cols = [c for c in values if c in cols]
             placeholders = ", ".join("?" for _ in insert_cols)
@@ -513,6 +514,7 @@ def entry_features_at_open(
     opened_at_utc: str,
     *,
     window_sec: int = 900,
+    strategy_id: str = "day",
 ) -> dict[str, Any] | None:
     """Latest inference feature vector at or before the open, within ``window_sec``.
 
@@ -545,10 +547,11 @@ def entry_features_at_open(
                   AND ts_utc <= ?
                   AND ts_utc >= ?
                   AND features_json IS NOT NULL AND length(features_json) > 2
+                  AND LOWER(COALESCE(strategy_id, 'day')) = ?
                 ORDER BY ts_utc DESC
                 LIMIT 1
                 """,
-                (bus, ccxt, opened_iso, earliest_iso),
+                (bus, ccxt, opened_iso, earliest_iso, str(strategy_id or "day").strip().lower()),
             ).fetchone()
     except sqlite3.Error:
         return None
@@ -585,7 +588,16 @@ def backfill_outcome_features_from_inference(db_path: str = DATABASE_PATH, *, wi
                 """
             ).fetchall()
             for row in rows:
-                found = entry_features_at_open(db_path, str(row["symbol"] or ""), str(row["opened_at_utc"] or ""), window_sec=window_sec)
+                row_strategy = str(row["strategy_id"] or "day").strip().lower()
+                if row_strategy != "day":
+                    continue
+                found = entry_features_at_open(
+                    db_path,
+                    str(row["symbol"] or ""),
+                    str(row["opened_at_utc"] or ""),
+                    window_sec=window_sec,
+                    strategy_id="day",
+                )
                 if not found:
                     continue
                 ctx = json.dumps(
