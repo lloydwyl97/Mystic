@@ -521,8 +521,19 @@ def entry_features_at_open(
     opened = str(opened_at_utc or "").strip()
     if not opened:
         return None
+    opened_dt = None
+    try:
+        opened_dt = datetime.fromisoformat(opened.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if opened_dt.tzinfo is None:
+        opened_dt = opened_dt.replace(tzinfo=timezone.utc)
+    earliest = opened_dt.timestamp() - float(window_sec)
+    earliest_iso = datetime.fromtimestamp(earliest, timezone.utc).isoformat()
+    opened_iso = opened_dt.astimezone(timezone.utc).isoformat()
     sym = str(symbol or "").strip()
     bus = sym.replace("/", "").upper()
+    ccxt = f"{bus[:-4]}/USDT" if bus.endswith("USDT") else sym.upper()
     try:
         with sqlite3.connect(db_path) as conn:
             conn.row_factory = sqlite3.Row
@@ -530,22 +541,14 @@ def entry_features_at_open(
                 """
                 SELECT features_json, feature_version, feature_dim, decision_id, strategy_id, ts_utc
                 FROM ai_inference_log
-                WHERE features_json IS NOT NULL AND length(features_json) > 2
-                  AND (
-                    UPPER(REPLACE(symbol, '/', '')) = ?
-                    OR UPPER(symbol) = ?
-                    OR UPPER(symbol) = ?
-                  )
-                  AND julianday(REPLACE(SUBSTR(ts_utc, 1, 19), 'T', ' '))
-                      <= julianday(REPLACE(SUBSTR(?, 1, 19), 'T', ' '))
-                  AND (
-                    julianday(REPLACE(SUBSTR(?, 1, 19), 'T', ' '))
-                    - julianday(REPLACE(SUBSTR(ts_utc, 1, 19), 'T', ' '))
-                  ) * 86400.0 <= ?
+                WHERE symbol IN (?, ?)
+                  AND ts_utc <= ?
+                  AND ts_utc >= ?
+                  AND features_json IS NOT NULL AND length(features_json) > 2
                 ORDER BY ts_utc DESC
                 LIMIT 1
                 """,
-                (bus, bus, sym.upper(), opened, opened, float(window_sec)),
+                (bus, ccxt, opened_iso, earliest_iso),
             ).fetchone()
     except sqlite3.Error:
         return None
