@@ -122,8 +122,16 @@ def classify_outcome_reason(
     pnl = float(net_profit_pct or 0.0)
     setup_score = float(ex.get("setup_score") or 0.5)
     exec_q = float(ex.get("execution_quality_score") or 0.5)
-    fh = float(ex.get("feature_health_score") or 0.0)
-    if not entry_feature_health_pass(ex) or fh < 0.55:
+    fh_raw = ex.get("feature_health_score")
+    fh = None
+    if fh_raw is not None and fh_raw != "":
+        try:
+            fh = float(fh_raw)
+        except (TypeError, ValueError):
+            fh = None
+    # Missing health was never evaluated. Treating it as 0.0 marked every
+    # verified-paper close FEATURE_HEALTH_WEAK and down-weighted the learner.
+    if not entry_feature_health_pass(ex) or (fh is not None and fh < 0.55):
         return "FEATURE_HEALTH_WEAK"
     spread = abs(float(ex.get("entry_spread_pct") or ex.get("signal_spread_pct") or 0.0))
     slip = abs(float(ex.get("entry_slippage_pct") or 0.0))

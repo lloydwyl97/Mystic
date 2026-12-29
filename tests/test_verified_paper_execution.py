@@ -938,6 +938,8 @@ async def test_completed_partial_exit_training_uses_whole_lot(tmp_path, monkeypa
     assert row["symbol"] == symbol
     assert row["strategy_id"] == ("day" if engine == paper.DAY else "scalp")
     assert row["explainability"]["setup_type"] == setup
+    assert row["explainability"]["raw_exit_reason"] == "STOP"
+    assert row["explainability"]["canonical_exit_reason"] == "STOP"
     assert row["explainability"]["mfe_pct"] is not None or row["explainability"]["mae_pct"] is not None
     if engine == paper.SCALP:
         assert row["features_json"] is None
@@ -1157,3 +1159,111 @@ async def test_missing_orderbook_does_not_seal_paper_opportunity(tmp_path, paper
     with closing(sqlite3.connect(runner.path)) as db:
         assert db.execute("SELECT result FROM paper_decisions WHERE opportunity='book-miss-1'").fetchone()[0] == "PAPER_FILLED"
         assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 1
+
+
+def test_missing_feature_health_is_not_treated_as_weak():
+    from backend.services.day_outcome_attribution import classify_outcome_reason
+
+    missing = classify_outcome_reason(
+        explainability={"setup_type": "STRUCTURED_PULLBACK_RECLAIM"},
+        net_profit_pct=-0.01,
+        close_reason="DAY_V2_STRUCTURAL_INVALIDATION",
+    )
+    weak = classify_outcome_reason(
+        explainability={"feature_health_score": 0.2},
+        net_profit_pct=-0.01,
+        close_reason="DAY_V2_STRUCTURAL_INVALIDATION",
+    )
+    failed = classify_outcome_reason(
+        explainability={"feature_health_pass": False, "feature_health_score": 0.9},
+        net_profit_pct=-0.01,
+        close_reason="DAY_V2_STRUCTURAL_INVALIDATION",
+    )
+    assert missing != "FEATURE_HEALTH_WEAK"
+    assert weak == "FEATURE_HEALTH_WEAK"
+    assert failed == "FEATURE_HEALTH_WEAK"
+
+
+def test_paper_training_backfill_restores_exit_labels(tmp_path, paper_mode):
+    from backend.services.ai_canonical_storage import ensure_ai_canonical_tables
+
+    market = tmp_path / "market.db"
+    ensure_ai_canonical_tables(market, force=True)
+    runner = paper.VerifiedPaper(market, cash=100, latency={})
+    opened = time.time() - 120.0
+    closed = time.time()
+    stamp = datetime.fromtimestamp(closed, timezone.utc).isoformat()
+    with paper._connect(runner.path) as db, db:
+        runner._trade(db, paper.DAY, "SOLUSDT", "STRUCTURED_PULLBACK_RECLAIM", "BUY", "opp-label", (1.0, 60.0, 0.02, opened, opened))
+        runner._trade(
+            db,
+            paper.DAY,
+            "SOLUSDT",
+            "STRUCTURED_PULLBACK_RECLAIM",
+            "SELL",
+            "opp-label",
+            (1.0, 59.4, 0.02, closed, closed),
+            reason="DAY_V2_STRUCTURAL_INVALIDATION",
+            pnl=-0.64,
+        )
+        db.execute(
+            """
+            INSERT INTO paper_execution_chain (
+                opportunity, prediction_id, decision_id, engine_id, strategy, symbol, setup,
+                decision_at, decision_result, chain_status, entry_context_json
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "opp-label",
+                "pred-label",
+                "pred-label",
+                paper.DAY,
+                "DAY_V2",
+                "SOLUSDT",
+                "STRUCTURED_PULLBACK_RECLAIM",
+                int(opened),
+                "PAPER_FILLED",
+                "ROUND_TRIP_CLOSED",
+                json.dumps({"setup": "STRUCTURED_PULLBACK_RECLAIM", "frozen_features": {"pm_anchor": 59.9}, "order_flow_bar": {"imbalance": -0.1}}),
+            ),
+        )
+    with sqlite3.connect(market) as db:
+        db.execute(
+            """
+            INSERT INTO ai_outcome_training_rows (
+                symbol, opened_at_utc, closed_at_utc, hold_seconds, strategy_id,
+                context_json, score_components_json, net_pnl_pct, outcome_label, good_bad_memory_class,
+                ingested_at_utc
+            ) VALUES (?,?,?,?,?,?,?,?,?,?,?)
+            """,
+            (
+                "SOL/USDT",
+                datetime.fromtimestamp(opened, timezone.utc).isoformat(),
+                stamp,
+                120.0,
+                "day",
+                json.dumps({"setup": "STRUCTURED_PULLBACK_RECLAIM", "mfe_pct": 0.004, "mae_pct": 0.01}),
+                json.dumps(
+                    {
+                        "close_reason": "DAY_V2_STRUCTURAL_INVALIDATION",
+                        "canonical_exit_reason": "NET_PROFIT_EXIT",
+                        "raw_exit_reason": "DAY_V2_STRUCTURAL_INVALIDATION",
+                        "outcome_attribution_reason": "FEATURE_HEALTH_WEAK",
+                    }
+                ),
+                -0.01,
+                0,
+                "BAD",
+                stamp,
+            ),
+        )
+        db.commit()
+    with paper._connect(runner.path) as db:
+        paper._backfill_training_trade_features(market, db)
+    with sqlite3.connect(market) as db:
+        ctx = json.loads(db.execute("SELECT context_json FROM ai_outcome_training_rows").fetchone()[0])
+        score = json.loads(db.execute("SELECT score_components_json FROM ai_outcome_training_rows").fetchone()[0])
+    assert ctx["trade_features"]["frozen_features"]["pm_anchor"] == 59.9
+    assert score["canonical_exit_reason"] == "THESIS_INVALIDATION_EXIT"
+    assert score["raw_exit_reason"] == "DAY_V2_STRUCTURAL_INVALIDATION"
+    assert score["outcome_attribution_reason"] != "FEATURE_HEALTH_WEAK"

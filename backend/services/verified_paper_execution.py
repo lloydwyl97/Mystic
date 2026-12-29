@@ -2411,11 +2411,14 @@ class VerifiedPaper:
                         "mfe_pct": close_mfe,
                         "mae_pct": close_mae,
                         "day_route_regime": parsed_ctx.get("regime_primary") or parsed_ctx.get("mtf_state") or parsed_ctx.get("market_regime"),
+                        "raw_exit_reason": str(reason or ""),
+                        "exit_trigger": str(reason or ""),
+                        "canonical_exit_reason": _paper_recorded_exit_reason(str(reason or "")),
                     },
                     db_path=str(self.market),
                 )
             except Exception:
-                pass
+                logger.warning("PAPER_TRAINING_ROW_WRITE_FAILED opportunity=%s", p.get("opportunity"), exc_info=True)
         if fully_closed and not self.structural and managed and tot_pnl_pct is not None:
             from backend.services.paper_position_management import record_managed_outcome
 
@@ -2583,7 +2586,7 @@ def _backfill_training_trade_features(market_path, paper_db) -> None:
     try:
         for row in paper_db.execute(
             """
-            SELECT t.opportunity, t.symbol, t.engine_id, t.timestamp, c.entry_context_json
+            SELECT t.opportunity, t.symbol, t.engine_id, t.timestamp, t.exit_reason, c.entry_context_json
             FROM paper_trades t
             JOIN paper_execution_chain c ON c.opportunity = t.opportunity
             WHERE UPPER(t.side)='SELL'
@@ -2644,6 +2647,7 @@ def _backfill_training_trade_features(market_path, paper_db) -> None:
                         "UPDATE ai_outcome_training_rows SET context_json=? WHERE id=?",
                         (json.dumps(ctx, separators=(",", ":"), default=str), int(row["id"])),
                     )
+                _repair_paper_training_exit_labels(market, closes)
                 market.commit()
             return
         except sqlite3.Error as exc:
@@ -2651,6 +2655,92 @@ def _backfill_training_trade_features(market_path, paper_db) -> None:
             time.sleep(0.4 * (attempt + 1))
     if last_error is not None:
         logger.warning("PAPER_TRAINING_FEATURE_BACKFILL_FAILED err=%s", last_error)
+
+
+def _paper_recorded_exit_reason(reason: str) -> str:
+    """Map a verified-paper engine trigger to the shared learning/reporting label."""
+    from backend.services.day_v2.live_exit_evaluator import day_v2_recorded_exit_reason
+    from backend.services.scalp_v2.exit_evaluator import scalp_v2_recorded_exit_reason
+
+    trigger = str(reason or "").strip()
+    return scalp_v2_recorded_exit_reason(trigger) or day_v2_recorded_exit_reason(trigger) or trigger
+
+
+def _repair_paper_training_exit_labels(market, closes) -> None:
+    """Restore DAY/SCALP training labels that defaulted to NET_PROFIT_EXIT / FEATURE_HEALTH_WEAK."""
+    from backend.services.day_outcome_attribution import classify_outcome_reason
+
+    cols = {str(r[1]) for r in market.execute("PRAGMA table_info(ai_outcome_training_rows)")}
+    if "score_components_json" not in cols:
+        return
+    for row in market.execute(
+        """
+        SELECT id, symbol, closed_at_utc, strategy_id, context_json, score_components_json, net_pnl_pct, hold_seconds
+        FROM ai_outcome_training_rows
+        """
+    ):
+        strategy = str(row["strategy_id"] or "").strip().lower()
+        if strategy not in {"day", "scalp"}:
+            continue
+        symbol = str(row["symbol"] or "").replace("/", "").replace("-", "")
+        stamp = str(row["closed_at_utc"] or "")
+        match = None
+        for (close_symbol, close_stamp), close in closes.items():
+            if close_symbol.replace("/", "").replace("-", "") != symbol:
+                continue
+            if close_stamp == stamp or close_stamp[:19] == stamp[:19]:
+                match = close
+                break
+        if match is None:
+            continue
+        sell_reason = ""
+        try:
+            sell_reason = str(match["exit_reason"] or "")
+        except (IndexError, KeyError):
+            sell_reason = ""
+        if not sell_reason:
+            continue
+        try:
+            score = json.loads(row["score_components_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            score = {}
+        if not isinstance(score, dict):
+            score = {}
+        canonical = _paper_recorded_exit_reason(sell_reason)
+        try:
+            ctx = json.loads(row["context_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            ctx = {}
+        if not isinstance(ctx, dict):
+            ctx = {}
+        explain = {
+            "setup_type": ctx.get("setup") or score.get("setup_type"),
+            "entry_thesis": ctx.get("setup") or score.get("entry_thesis"),
+            "mfe_pct": ctx.get("mfe_pct"),
+            "mae_pct": ctx.get("mae_pct"),
+            "raw_exit_reason": sell_reason,
+            "canonical_exit_reason": canonical,
+            "day_route_regime": score.get("day_route_regime"),
+        }
+        attribution = classify_outcome_reason(
+            explainability=explain,
+            net_profit_pct=row["net_pnl_pct"],
+            close_reason=sell_reason,
+            hold_seconds=row["hold_seconds"],
+        )
+        already = score.get("canonical_exit_reason") == canonical and score.get("raw_exit_reason") == sell_reason and score.get("outcome_attribution_reason") == attribution
+        if already:
+            continue
+        score["close_reason"] = sell_reason
+        score["exit_reason_raw"] = sell_reason
+        score["raw_exit_reason"] = sell_reason
+        score["exit_reason_canonical"] = canonical
+        score["canonical_exit_reason"] = canonical
+        score["outcome_attribution_reason"] = attribution
+        market.execute(
+            "UPDATE ai_outcome_training_rows SET score_components_json=? WHERE id=?",
+            (json.dumps(score, separators=(",", ":"), default=str), int(row["id"])),
+        )
 
 
 def _entry_flow_bar(market_path, symbol: str, as_of: float) -> dict | None:
