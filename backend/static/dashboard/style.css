@@ -388,10 +388,10 @@ body {
     letter-spacing: -0.02em;
     font-variant-numeric: tabular-nums;
     text-shadow: 0 1px 2px rgba(0, 0, 0, 0.3);
-    white-space: nowrap;
-    overflow: hidden;
-    text-overflow: ellipsis;
-    max-width: 16ch;
+    white-space: normal;
+    overflow: visible;
+    overflow-wrap: anywhere;
+    max-width: none;
 }
 
 .main { padding: 20px; max-width: 100%; }
@@ -851,7 +851,7 @@ body {
     .status-item {
         padding: 10px 12px;
     }
-    .status-value { font-size: 0.88rem; max-width: 12ch; }
+    .status-value { font-size: 0.88rem; max-width: none; }
     .main { padding: 12px; }
     .widget { padding: 12px; }
     .widget__chart-wrap { height: 180px; min-height: 180px; }
