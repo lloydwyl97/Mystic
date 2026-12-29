@@ -1255,7 +1255,10 @@ class VerifiedPaper:
 
             reconcile_execution_chains(db)
             if not self.structural:
-                _backfill_paper_entry_learning_context(db, self.market)
+                try:
+                    _backfill_paper_entry_learning_context(db, self.market)
+                except Exception:
+                    logger.warning("PAPER_ENTRY_LEARNING_BACKFILL_FAILED", exc_info=True)
 
     @property
     def _shared_inputs(self):
@@ -2665,7 +2668,7 @@ def _entry_flow_bar(market_path, symbol: str, as_of: float) -> dict | None:
         return None
     if row is None:
         return None
-    return {key: row[key] for key in row}
+    return dict(row)
 
 
 def _trade_learning_features(parsed: dict | None, entry_feats: dict | None) -> dict:
