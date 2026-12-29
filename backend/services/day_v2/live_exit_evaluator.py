@@ -279,7 +279,15 @@ def _managed_day_sell(
             "detail": f"unrealized={unrealized_net:.6f} terminal={float(expected_terminal_net):.6f}",
         }
     bars_held = int(hold_minutes / 15.0)
-    terminal_still_holds = expected_terminal_net is not None and learned == "hold"
+    # Learned continuation holds on an equal terminal. Structural invalidation
+    # still sells a broken thesis unless the terminal is strictly better than
+    # cashing out now.
+    terminal_still_holds = False
+    if expected_terminal_net is not None:
+        try:
+            terminal_still_holds = float(expected_terminal_net) > unrealized_net
+        except (TypeError, ValueError):
+            terminal_still_holds = False
     if structural_anchor > 0 and current_price < structural_anchor and bars_held >= DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED and not terminal_still_holds:
         return {
             "action": "sell",

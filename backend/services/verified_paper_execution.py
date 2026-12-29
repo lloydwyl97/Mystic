@@ -1254,6 +1254,8 @@ class VerifiedPaper:
             from backend.services.verified_paper_authority import reconcile_execution_chains
 
             reconcile_execution_chains(db)
+            if not self.structural:
+                _backfill_paper_entry_learning_context(db, self.market)
 
     @property
     def _shared_inputs(self):
@@ -1519,6 +1521,12 @@ class VerifiedPaper:
             from backend.services.verified_alpha_signals import synchronized_bar_ready
 
             ready = await asyncio.to_thread(synchronized_bar_ready, str(self.market), int(bar))
+            if ready is False:
+                for _ in range(6):
+                    await asyncio.sleep(0.4)
+                    ready = await asyncio.to_thread(synchronized_bar_ready, str(self.market), int(bar))
+                    if ready is not False:
+                        break
             if ready is False:
                 return False
             comparison = await self._comparison_runner()
@@ -1849,6 +1857,11 @@ class VerifiedPaper:
                             "forecast_calibration_adjustment",
                             "day_size_mult",
                             "day_intraday_context",
+                            "mtf_state",
+                            "htf_trend_score",
+                            "rs_short_1h",
+                            "rs_medium_4h",
+                            "rs_long_24h",
                         ):
                             if f_key in pr_meta and f_key not in entry_ctx_dict:
                                 entry_ctx_dict[f_key] = pr_meta[f_key]
@@ -2463,6 +2476,170 @@ class VerifiedPaper:
                     )
             except Exception:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
+
+
+def _backfill_paper_entry_learning_context(paper_db, market_path) -> int:
+    """Restore causal entry features onto historical paper chains and training rows."""
+    updated = 0
+    try:
+        rows = list(
+            paper_db.execute(
+                """
+                SELECT opportunity, symbol, setup, decision_at, entry_context_json
+                FROM paper_execution_chain
+                """
+            )
+        )
+    except sqlite3.Error:
+        return 0
+    states = {}
+    try:
+        for state in paper_db.execute("SELECT opportunity, setup, lifecycle, thesis, anchor, objective, atr_15m, atr_1h, feature_ts FROM paper_position_state"):
+            states[str(state["opportunity"])] = state
+    except sqlite3.Error:
+        states = {}
+    forecasts: dict[str, dict] = {}
+    try:
+        for row in paper_db.execute("SELECT forecasts_json FROM paper_entry_priority"):
+            try:
+                payload = json.loads(row["forecasts_json"] or "{}")
+            except (TypeError, ValueError, json.JSONDecodeError):
+                continue
+            if isinstance(payload, dict):
+                for opportunity, meta in payload.items():
+                    if isinstance(meta, dict):
+                        forecasts[str(opportunity)] = meta
+    except sqlite3.Error:
+        forecasts = {}
+    for row in rows:
+        opportunity = str(row["opportunity"] or "")
+        try:
+            ctx = json.loads(row["entry_context_json"] or "{}")
+        except (TypeError, ValueError, json.JSONDecodeError):
+            ctx = {}
+        if not isinstance(ctx, dict):
+            ctx = {}
+        changed = False
+        setup = str(row["setup"] or ctx.get("setup") or "")
+        if setup and ctx.get("setup") != setup:
+            ctx["setup"] = setup
+            changed = True
+        meta = forecasts.get(opportunity) or {}
+        for key in (
+            "day_intraday_context",
+            "mtf_state",
+            "htf_trend_score",
+            "expected_net",
+            "rs_short_1h",
+            "rs_medium_4h",
+            "rs_long_24h",
+        ):
+            if ctx.get(key) is None and meta.get(key) is not None:
+                ctx[key] = meta[key]
+                changed = True
+        state = states.get(opportunity)
+        if state is not None:
+            if not ctx.get("atr_15m") and state["atr_15m"]:
+                ctx["atr_15m"] = float(state["atr_15m"])
+                changed = True
+            if not ctx.get("frozen_features"):
+                frozen = {
+                    "pm_lifecycle": state["lifecycle"],
+                    "pm_anchor": state["anchor"],
+                    "pm_objective": state["objective"],
+                    "pm_atr": state["atr_15m"],
+                    "pm_atr_1h": state["atr_1h"],
+                    "pm_feature_ts": state["feature_ts"],
+                    "pm_thesis": state["thesis"] or setup,
+                }
+                if any(frozen[key] not in (None, "", 0, 0.0) for key in ("pm_anchor", "pm_objective", "pm_atr")):
+                    ctx["frozen_features"] = frozen
+                    changed = True
+        if not ctx.get("order_flow_bar"):
+            flow = _entry_flow_bar(market_path, str(row["symbol"] or ""), float(row["decision_at"] or 0.0))
+            if flow:
+                ctx["order_flow_bar"] = flow
+                changed = True
+        if not changed:
+            continue
+        paper_db.execute(
+            "UPDATE paper_execution_chain SET entry_context_json=? WHERE opportunity=?",
+            (json.dumps(ctx, separators=(",", ":"), default=str), opportunity),
+        )
+        updated += 1
+    _backfill_training_trade_features(market_path, paper_db)
+    return updated
+
+
+def _backfill_training_trade_features(market_path, paper_db) -> None:
+    """Copy restored paper entry features onto DAY/SCALP training rows."""
+    path = Path(market_path)
+    if not path.is_file() or path.stat().st_size <= 0:
+        return
+    closes = {}
+    try:
+        for row in paper_db.execute(
+            """
+            SELECT t.opportunity, t.symbol, t.engine_id, t.timestamp, c.entry_context_json
+            FROM paper_trades t
+            JOIN paper_execution_chain c ON c.opportunity = t.opportunity
+            WHERE UPPER(t.side)='SELL'
+            """
+        ):
+            closes[(str(row["symbol"]), str(row["timestamp"]))] = row
+    except sqlite3.Error:
+        return
+    if not closes:
+        return
+    try:
+        with sqlite3.connect(str(path), timeout=5) as market:
+            market.row_factory = sqlite3.Row
+            exists = market.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_outcome_training_rows'").fetchone()
+            if exists is None:
+                return
+            for row in market.execute("SELECT id, symbol, closed_at_utc, strategy_id, context_json FROM ai_outcome_training_rows"):
+                strategy = str(row["strategy_id"] or "").strip().lower()
+                if strategy not in {"day", "scalp"}:
+                    continue
+                symbol = str(row["symbol"] or "").replace("/", "").replace("-", "")
+                stamp = str(row["closed_at_utc"] or "")
+                match = None
+                for (close_symbol, close_stamp), close in closes.items():
+                    if close_symbol.replace("/", "").replace("-", "") != symbol:
+                        continue
+                    if close_stamp == stamp or close_stamp[:19] == stamp[:19]:
+                        match = close
+                        break
+                if match is None:
+                    continue
+                try:
+                    ctx = json.loads(row["context_json"] or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    ctx = {}
+                if not isinstance(ctx, dict):
+                    ctx = {}
+                existing = ctx.get("trade_features") if isinstance(ctx.get("trade_features"), dict) else {}
+                if existing.get("frozen_features") and existing.get("order_flow_bar") and existing.get("setup"):
+                    continue
+                try:
+                    parsed = json.loads(match["entry_context_json"] or "{}")
+                except (TypeError, ValueError, json.JSONDecodeError):
+                    parsed = {}
+                features = _trade_learning_features(parsed if isinstance(parsed, dict) else {}, None)
+                if not features:
+                    continue
+                merged = dict(existing)
+                merged.update(features)
+                ctx["setup"] = ctx.get("setup") or parsed.get("setup")
+                ctx["engine_id"] = ctx.get("engine_id") or match["engine_id"]
+                ctx["trade_features"] = merged
+                market.execute(
+                    "UPDATE ai_outcome_training_rows SET context_json=? WHERE id=?",
+                    (json.dumps(ctx, separators=(",", ":"), default=str), int(row["id"])),
+                )
+            market.commit()
+    except sqlite3.Error:
+        return
 
 
 def _entry_flow_bar(market_path, symbol: str, as_of: float) -> dict | None:

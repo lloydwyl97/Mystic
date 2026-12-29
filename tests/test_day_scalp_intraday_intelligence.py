@@ -121,6 +121,23 @@ def test_structural_invalidation_waits_when_learned_terminal_still_holds():
         now=now,
     )
     assert sold is not None and sold["reason"] == "DAY_V2_STRUCTURAL_INVALIDATION"
+    equal = evaluate_day_v2_exit(
+        engine_id="DAY_V2",
+        entry_price=100.0,
+        current_price=98.4,
+        bar_low=98.4,
+        highest_price=100.4,
+        atr_at_entry=0.4,
+        structural_anchor=98.5,
+        target_price=103.0,
+        entry_time=now - 50 * 60,
+        estimated_roundtrip_cost=0.00066,
+        setup="STRUCTURED_PULLBACK_RECLAIM",
+        atr_1h_at_entry=1.0,
+        expected_terminal_net=(98.4 - 100.0) / 100.0 - 0.00066,
+        now=now,
+    )
+    assert equal is not None and equal["reason"] == "DAY_V2_STRUCTURAL_INVALIDATION"
 
 
 def test_profitable_multihour_hold_is_not_cut_by_weaker_terminal():

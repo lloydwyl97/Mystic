@@ -723,7 +723,10 @@ async def test_prospective_execution_chain_active_mtf_and_continuous_paper_learn
         ).fetchone()
     expected_pid = canonical_prediction_id("DAY", "SOLUSDT", decision)
     assert row[:6] == (expected_pid, expected_pid, f"paper-buy:{expected_pid}:1", 1, "ENTRY_FILLED", "dig-active")
-    assert row[6] is not None and json.loads(row[6])["mtf_state"] == "genuine_recovery"
+    stored = json.loads(row[6])
+    assert stored["mtf_state"] == "genuine_recovery"
+    assert stored["setup"] == signals.DAY_VERIFIED_LEAD_LAG_SETUP
+    assert stored["atr_15m"] == 1.0
 
     pos = paper.status(market)["positions"][0]
     await runner._exit(pos, 102.0, 100.0, decision + 3700)
