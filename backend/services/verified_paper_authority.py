@@ -146,7 +146,8 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         }
         rounds = None
         if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_execution_chain'").fetchone():
-            rounds = dict(db.execute("""
+            rounds = dict(
+                db.execute("""
                 SELECT count(*) AS closed,coalesce(sum(net>0),0) AS wins,
                        coalesce(sum(net<0),0) AS losses,coalesce(sum(net=0),0) AS flat
                 FROM (
@@ -157,11 +158,10 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
                       AND t.is_synthetic=0 AND t.counts_toward_realized=1
                     GROUP BY c.opportunity HAVING count(t.pnl)=count(*)
                 )
-            """).fetchone())
+            """).fetchone()
+            )
             # Historical ledgers can have fills and no chain records at all.
-            if sells and not rounds["closed"] and not db.execute(
-                "SELECT 1 FROM paper_execution_chain LIMIT 1"
-            ).fetchone():
+            if sells and not rounds["closed"] and not db.execute("SELECT 1 FROM paper_execution_chain LIMIT 1").fetchone():
                 rounds = None
         recent = [
             {**dict(row), "book": "verified_paper"}

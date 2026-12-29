@@ -172,13 +172,13 @@
             <p class="widget__subtitle" id="adaptive-abstention-note" style="margin-top:8px;">Abstention: --</p>
         </section>
 
-        <!-- Trading result: live exchange-reconciled is the primary figure. -->
-        <section class="widget widget--full" id="pnl-recon-widget" aria-label="Trading result, live exchange-reconciled">
+        <!-- Trading result: verified paper is primary while live orders are off. -->
+        <section class="widget widget--full" id="pnl-recon-widget" aria-label="Trading result, verified paper while live orders are off">
             <h2 class="widget__title">Trading result <span class="readiness-value" id="pnl-mode" style="font-size:0.85em;margin-left:8px;">--</span></h2>
-            <p class="widget__subtitle">The primary result is the LIVE figure reconciled against Binance.US fills. Paper is simulated and is never live performance. The legacy total is historical and mixes both.</p>
+            <p class="widget__subtitle" id="pnl-recon-subtitle">The primary figure follows the current execution mode. While live orders are off, that figure is verified paper. Live exchange reconciliation stays beside it and is not paper profit.</p>
             <div class="analytics-row">
                 <div class="mini-card mini-card--primary">
-                    <span class="mini-card__label">LIVE realized — exchange-reconciled</span>
+                    <span class="mini-card__label" id="pnl-primary-label">Verified paper realized</span>
                     <span class="mini-card__value mini-card__value--lg" id="pnl-live-reconciled">--</span>
                     <span class="mini-card__label" id="pnl-live-source">--</span>
                 </div>
@@ -847,6 +847,6 @@
     </div>
 
     <script src="vendor/chart.umd.min.js?v=4.4.1"></script>
-    <script src="app.js?v=70"></script>
+    <script src="app.js?v=71"></script>
 </body>
 </html>

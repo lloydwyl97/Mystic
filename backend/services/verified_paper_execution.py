@@ -485,7 +485,8 @@ def _entry_receipts(db, before, sha):
     # Use only feature snapshots recorded with the original priority, before
     # the first BUY. Later training-row repairs cannot alter these inputs.
     try:
-        rows = db.execute("""
+        rows = db.execute(
+            """
             SELECT c.opportunity,c.engine_id,c.symbol,c.model_digest,c.prediction_id,
                    p.forecasts_json
             FROM paper_execution_chain c
@@ -495,7 +496,9 @@ def _entry_receipts(db, before, sha):
             WHERE c.chain_status='ROUND_TRIP_CLOSED' AND c.closed_at<?
               AND b.code_sha=? AND b.mode='paper' AND b.is_synthetic=0 AND b.side='BUY'
               AND c.decision_at<=p.recorded_at AND p.recorded_at<=b.filled
-        """, (before, sha))
+        """,
+            (before, sha),
+        )
     except sqlite3.OperationalError:
         return {}
     receipts = {}
@@ -877,9 +880,9 @@ def _inline_causal_paper_models(
             resolved_mkt = str(mp)
             mkt_ino = int(st_info.st_ino)
             uncached_rts = [
-                r for r in closed_roundtrips if r["decision_at"] > 0
-                and None in recorded[r["opportunity"]]
-                and (resolved_mkt, mkt_ino, str(r["opportunity"]), round(r["decision_at"])) not in _RT_FEATURE_CACHE
+                r
+                for r in closed_roundtrips
+                if r["decision_at"] > 0 and None in recorded[r["opportunity"]] and (resolved_mkt, mkt_ino, str(r["opportunity"]), round(r["decision_at"])) not in _RT_FEATURE_CACHE
             ]
             need_sig_bars = any(not (isinstance(getattr(s, "frozen_features", None), dict) and all(k in s.frozen_features for k in base_keys)) for s in signals)
             if uncached_rts or need_sig_bars:
@@ -1149,11 +1152,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
                 posterior_est = float(mtf_est) if len(train_ids) > 0 else float(model.get("engine_mtf_estimate") or mtf_est)
             # Fold any paper trades that closed after `sealed_at` and strictly before `decision`
             known_ids = set(train_ids)
-            fresh_rts = [
-                r for r in closed_rts
-                if r["engine_id"] == eng_id and r["strategy"] == strategy
-                and r["opportunity"] not in known_ids and sealed_at < r["closed_at"] < decision
-            ]
+            fresh_rts = [r for r in closed_rts if r["engine_id"] == eng_id and r["strategy"] == strategy and r["opportunity"] not in known_ids and sealed_at < r["closed_at"] < decision]
             for fr in fresh_rts:
                 step_w = 1.0 / (len(train_ids) + 6.0)
                 posterior_est = (1.0 - step_w) * posterior_est + step_w * float(fr["net_return"])
@@ -1205,9 +1204,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + float(regime_adj) + float(cf_adj) + continuation_pull
         entry_delta, entry_samples = (0.0, 0)
         if residual is not None:
-            entry_delta, entry_samples = residual.adjustment(
-                eng_id, "BUY_actual", sig.symbol, sig.setup, getattr(regime_snap, "primary_label", None), float(decision)
-            )
+            entry_delta, entry_samples = residual.adjustment(eng_id, "BUY_actual", sig.symbol, sig.setup, getattr(regime_snap, "primary_label", None), float(decision))
             expected_net += entry_delta
         day_context = None
         context_tilt = 0.0
@@ -1865,8 +1862,11 @@ class VerifiedPaper:
                                 sized = qty
                         qty = sized
                 sizing_context = {
-                    "decision_ask": ask, "ask_age_seconds": age, "available_budget": budget,
-                    "requested_qty": qty, "base_qty": base_qty,
+                    "decision_ask": ask,
+                    "ask_age_seconds": age,
+                    "available_budget": budget,
+                    "requested_qty": qty,
+                    "base_qty": base_qty,
                     "requested_size_ratio": qty / base_qty if base_qty > 0 else None,
                 }
                 if qty * ask < max(10, filters.min_notional):
@@ -2252,9 +2252,7 @@ class VerifiedPaper:
             ).fetchone()
             regime = None
             if self.residual is not None:
-                context_row = db.execute(
-                    "SELECT entry_context_json FROM paper_execution_chain WHERE opportunity=?", (p["opportunity"],)
-                ).fetchone()
+                context_row = db.execute("SELECT entry_context_json FROM paper_execution_chain WHERE opportunity=?", (p["opportunity"],)).fetchone()
                 if context_row and context_row[0]:
                     try:
                         regime = json.loads(context_row[0]).get("regime_primary")
@@ -2301,10 +2299,14 @@ class VerifiedPaper:
                 from backend.services.day_intraday_context import day_multihour_hold_terminal, read_day_intraday_context
 
                 context = await asyncio.to_thread(read_day_intraday_context, str(self.market), symbol, as_of=now)
+
                 def day_terminal(value):
                     return day_multihour_hold_terminal(
-                        context, unrealized_net=unrealized, terminal=value,
-                        mfe=float(state["mfe"] or 0.0), roundtrip_cost=cost,
+                        context,
+                        unrealized_net=unrealized,
+                        terminal=value,
+                        mfe=float(state["mfe"] or 0.0),
+                        roundtrip_cost=cost,
                     )
 
                 original = day_terminal(terminal - hold_delta) if hold_delta else None
@@ -2615,6 +2617,67 @@ class VerifiedPaper:
             self.residual.refresh()
 
 
+def _entry_decision_ask(market_path, symbol: str, as_of: float) -> float | None:
+    """Last executable ask at or just before the decision. Learning and slippage only."""
+    path = Path(market_path)
+    if not path.is_file() or not as_of:
+        return None
+    stamp = datetime.fromtimestamp(float(as_of), timezone.utc).isoformat()
+    floor = datetime.fromtimestamp(float(as_of) - 180.0, timezone.utc).isoformat()
+    try:
+        with sqlite3.connect(f"file:{path}?mode=ro", uri=True, timeout=5) as conn:
+            row = conn.execute(
+                """
+                SELECT best_ask FROM decision_book_tape
+                WHERE symbol=? AND book_source='paper_executable_quote'
+                  AND best_ask>0 AND ts_utc<=? AND ts_utc>=?
+                ORDER BY ts_utc DESC LIMIT 1
+                """,
+                (str(symbol or "").replace("/", "").upper(), stamp, floor),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if row is None:
+        return None
+    try:
+        ask = float(row[0])
+    except (TypeError, ValueError):
+        return None
+    return ask if math.isfinite(ask) and ask > 0 else None
+
+
+def _restore_execution_inputs(ctx: dict, *, buy, market_path, symbol: str, as_of: float) -> bool:
+    """Put the quoted ask and base size on historical chains so capital and slippage can be measured."""
+    changed = False
+    if ctx.get("decision_ask") in (None, "", 0, 0.0):
+        ask = _entry_decision_ask(market_path, symbol, as_of)
+        if ask:
+            ctx["decision_ask"] = ask
+            changed = True
+    if buy is None:
+        return changed
+    try:
+        qty = float(buy["quantity"] or 0.0)
+    except (TypeError, ValueError, KeyError):
+        return changed
+    if qty <= 0:
+        return changed
+    if ctx.get("requested_qty") in (None, "", 0, 0.0):
+        ctx["requested_qty"] = qty
+        changed = True
+    if ctx.get("base_qty") in (None, "", 0, 0.0):
+        try:
+            mult = float(ctx.get("day_size_mult") or 1.0)
+        except (TypeError, ValueError):
+            mult = 1.0
+        if math.isfinite(mult) and mult > 0:
+            ctx["base_qty"] = qty / mult
+            ctx["requested_size_ratio"] = qty / float(ctx["base_qty"])
+            ctx["size_reconstructed"] = True
+            changed = True
+    return changed
+
+
 def _backfill_paper_entry_learning_context(paper_db, market_path) -> int:
     """Restore causal entry features onto historical paper chains and training rows."""
     updated = 0
@@ -2635,6 +2698,12 @@ def _backfill_paper_entry_learning_context(paper_db, market_path) -> int:
             states[str(state["opportunity"])] = state
     except sqlite3.Error:
         states = {}
+    buys = {}
+    try:
+        for buy in paper_db.execute("SELECT opportunity, quantity, price, filled FROM paper_trades WHERE side='BUY'"):
+            buys[str(buy["opportunity"] or "")] = buy
+    except sqlite3.Error:
+        buys = {}
     forecasts: dict[str, dict] = {}
     try:
         for row in paper_db.execute("SELECT forecasts_json FROM paper_entry_priority"):
@@ -2667,6 +2736,10 @@ def _backfill_paper_entry_learning_context(paper_db, market_path) -> int:
             "mtf_state",
             "htf_trend_score",
             "expected_net",
+            "active_entry_residual",
+            "active_entry_samples",
+            "forecast_calibration_adjustment",
+            "day_size_mult",
             "rs_short_1h",
             "rs_medium_4h",
             "rs_long_24h",
@@ -2697,6 +2770,14 @@ def _backfill_paper_entry_learning_context(paper_db, market_path) -> int:
             if flow:
                 ctx["order_flow_bar"] = flow
                 changed = True
+        if _restore_execution_inputs(
+            ctx,
+            buy=buys.get(opportunity),
+            market_path=market_path,
+            symbol=str(row["symbol"] or ""),
+            as_of=float(row["decision_at"] or 0.0),
+        ):
+            changed = True
         if not changed:
             continue
         paper_db.execute(
@@ -2911,6 +2992,11 @@ def _trade_learning_features(parsed: dict | None, entry_feats: dict | None) -> d
         "day_intraday_context": ctx.get("day_intraday_context"),
         "order_flow_bar": ctx.get("order_flow_bar"),
         "expected_net": ctx.get("expected_net"),
+        "active_entry_residual": ctx.get("active_entry_residual"),
+        "forecast_calibration_adjustment": ctx.get("forecast_calibration_adjustment"),
+        "day_size_mult": ctx.get("day_size_mult"),
+        "decision_ask": ctx.get("decision_ask"),
+        "requested_size_ratio": ctx.get("requested_size_ratio"),
         "rs_1h": ctx.get("rs_1h"),
         "rs_4h": ctx.get("rs_4h"),
         "rs_24h": ctx.get("rs_24h"),

@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 69;
+const DASHBOARD_VERSION = 71;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -1021,6 +1021,7 @@ function updateUI(key, data, stale) {
             updateTradingEconomics(data);
             break;
         case "pnlReconciliation":
+            window._lastPnlReconciliation = { data: data, stale: stale };
             updatePnlReconciliation(data, stale);
             break;
         case "scalpStatus":
@@ -1645,10 +1646,8 @@ function refreshEnginesPanelFromCache() {
     refreshCommandCenter();
 }
 
-// Trading result presentation. The primary figure is the live result
-// reconciled against Binance.US fills. Paper is shown separately and the
-// stored ledger total is labelled historical, because that value mixes
-// simulated paper profit with live results and is not trading performance.
+// Trading result presentation. While live orders are off, the primary figure
+// is verified paper realized P&L. Live exchange reconciliation stays beside it.
 function updatePnlReconciliation(res, stale) {
     const wrap = res && typeof res === "object" ? res : {};
     const p = wrap.presentation || {};
@@ -1664,19 +1663,36 @@ function updatePnlReconciliation(res, stale) {
         if (v != null && !Number.isNaN(Number(v))) el.classList.add(Number(v) >= 0 ? "pnl-pos" : "pnl-neg");
     };
 
-    const reconciled = p.primary_result_is_exchange_reconciled === true;
-    const primaryValue = p.primary_result_usd != null ? p.primary_result_usd : (reconciled ? p.live_reconciled_usd : p.live_recorded_usd);
+    const paperBook = window._perfDisplayContext && window._perfDisplayContext.authoritative_book === "verified_paper";
+    const reconciled = !paperBook && p.primary_result_is_exchange_reconciled === true;
+    const primaryValue = paperBook && window._perfDisplayContext.realized_pnl != null
+        ? window._perfDisplayContext.realized_pnl
+        : (p.primary_result_usd != null ? p.primary_result_usd : (reconciled ? p.live_reconciled_usd : p.live_recorded_usd));
+    const primaryLabel = document.getElementById("pnl-primary-label");
+    const primaryNote = document.getElementById("pnl-recon-subtitle");
+    if (paperBook) {
+        if (primaryLabel) primaryLabel.textContent = "Verified paper realized";
+        if (primaryNote) primaryNote.textContent = "Primary result is verified paper realized P&L after fees. Live exchange reconciliation is a separate historical book.";
+    } else if (primaryLabel) {
+        primaryLabel.textContent = "LIVE realized — exchange-reconciled";
+    }
     signed("pnl-live-reconciled", primaryValue);
     const primaryEl = document.getElementById("pnl-live-reconciled");
     if (primaryEl) {
-        primaryEl.title = p.primary_result_label || (reconciled
-            ? "Binance.US fill tape plus dust-conversion USDT credited."
-            : "Exchange reconciliation unavailable — showing the engine's recorded live figure, which is not venue-confirmed.");
+        primaryEl.title = paperBook
+            ? "Verified paper realized sell P&L after fees."
+            : (p.primary_result_label || (reconciled
+                ? "Binance.US fill tape plus dust-conversion USDT credited."
+                : "Exchange reconciliation unavailable — showing the engine's recorded live figure, which is not venue-confirmed."));
     }
-    setCardText("pnl-live-source", reconciled ? (p.primary_result_label || "Binance.US reconciled") : "RECORDED ONLY — not venue-confirmed");
+    setCardText("pnl-live-source", paperBook
+        ? "Verified paper after fees"
+        : (reconciled ? (p.primary_result_label || "Binance.US reconciled") : "RECORDED ONLY — not venue-confirmed"));
     signed("pnl-live-recorded", p.live_recorded_usd);
     signed("pnl-live-dust", p.live_dust_writeoff_usd);
-    signed("pnl-paper", p.paper_realized_usd);
+    signed("pnl-paper", paperBook && window._perfDisplayContext.realized_pnl != null
+        ? window._perfDisplayContext.realized_pnl
+        : p.paper_realized_usd);
     signed("pnl-legacy", p.legacy_mixed_total_usd);
 
     const legacyEl = document.getElementById("pnl-legacy");
@@ -3005,6 +3021,9 @@ function capturePerfDisplayContext(data) {
 
 function applyPerfDisplayContext(ctx) {
     if (!ctx || typeof ctx !== "object") return;
+    if (window._lastPnlReconciliation) {
+        updatePnlReconciliation(window._lastPnlReconciliation.data, window._lastPnlReconciliation.stale);
+    }
     const banner = document.getElementById("perf-context-banner");
     if (banner) {
         const verified = ctx.authoritative_book === "verified_paper";

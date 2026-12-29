@@ -55,6 +55,7 @@ def score(rows, *, reserved_from=None):
 def metrics(rows):
     if not rows:
         return {"n": 0}
+
     def error(r, key):
         return abs(r[key] - r["target"])
 
@@ -63,12 +64,13 @@ def metrics(rows):
         days[int(r["decision"] // 86400)].append(error(r, "incumbent") - error(r, "candidate"))
     daily = [fmean(block) for block in days.values()]
     return {
-        "n": len(rows), "with_history": sum(r["history"] > 0 for r in rows),
-        "days": len(days), "improved_days": sum(d > 0 for d in daily),
+        "n": len(rows),
+        "with_history": sum(r["history"] > 0 for r in rows),
+        "days": len(days),
+        "improved_days": sum(d > 0 for d in daily),
         "worst_day_error_reduction_bp": min(daily) * 10000,
         "daily_error_reduction_bp": fmean(daily) * 10000,
-        "mae_bp": {key: 10000 * fmean(error(r, key) for r in rows)
-                   for key in ("base", "incumbent", "candidate")},
+        "mae_bp": {key: 10000 * fmean(error(r, key) for r in rows) for key in ("base", "incumbent", "candidate")},
         "mean_outcome_bp": 10000 * fmean(r["target"] for r in rows),
         "cash_or_immediate_exit_increment_bp": 0.0,
     }
@@ -111,10 +113,16 @@ def account(rows, principal, *, rerank=False):
             cash -= r["cost"]
     settle(float("inf"))
     losses = sum(max(0, r["cost"] - r["proceeds"]) for r in accepted)
-    return dict(entries=len(accepted), skips=dict(skips), realized=realized, equity=cash,
-                closed_drawdown=drawdown, cash_baseline=principal,
-                profit_factor=(realized + losses) / losses if losses else None,
-                reconciliation_residual=cash - principal - realized)
+    return {
+        "entries": len(accepted),
+        "skips": dict(skips),
+        "realized": realized,
+        "equity": cash,
+        "closed_drawdown": drawdown,
+        "cash_baseline": principal,
+        "profit_factor": (realized + losses) / losses if losses else None,
+        "reconciliation_residual": cash - principal - realized,
+    }
 
 
 def review(cohorts, principal, *, reserved_from=None):
@@ -132,10 +140,15 @@ def review(cohorts, principal, *, reserved_from=None):
                     groups[row.get(field) or "unknown"].append(row)
                 report[field] = {k: metrics(group) for k, group in groups.items()}
             result[engine][head] = report
-    return dict(per_engine=result, reserved_from=reserved_from,
-                observed=account(entries, principal), simultaneous_rerank=account(entries, principal, rerank=True),
-                qualification="Observed closed positions only. Current sleeve settings, closed equity, no inferred fills. "
-                              "HOLD compares subsequent proceeds to displayed liquidation. Unfilled samples are simulated.")
+    return {
+        "per_engine": result,
+        "reserved_from": reserved_from,
+        "observed": account(entries, principal),
+        "simultaneous_rerank": account(entries, principal, rerank=True),
+        "qualification": "Observed closed positions only. Current sleeve settings, closed equity, no inferred fills. "
+        "HOLD compares subsequent proceeds to displayed liquidation. Unfilled samples are simulated.",
+    }
+
 
 def buy_hold_marks(market, start, end, principal):
     """Equal dollars at the first and last qualifying displayed books in the window."""
@@ -154,12 +167,15 @@ def buy_hold_marks(market, start, end, principal):
     def book(symbol, entry):
         lo, hi = (start, min(start + 90, end)) if entry else (max(start, end - 90), end)
         order = "ASC" if entry else "DESC"
-        for row in market.execute(f"""
+        for row in market.execute(
+            f"""
             SELECT ts_utc, levels_json, best_bid, best_ask FROM decision_book_tape
             WHERE symbol=? AND book_source='paper_executable_quote' AND ts_utc>=? AND ts_utc<?
               AND book_age_sec BETWEEN 0 AND 5 AND best_bid>0 AND best_ask>=best_bid
             ORDER BY ts_utc {order},id {order}
-        """, (symbol, stamp(lo), stamp(hi))):
+        """,
+            (symbol, stamp(lo), stamp(hi)),
+        ):
             try:
                 data = json.loads(row["levels_json"])
                 asks = _five_levels(data["asks"], bids=False)
@@ -194,10 +210,18 @@ def buy_hold_marks(market, start, end, principal):
             if qty <= 1e-12:
                 break
         if qty <= 1e-12:
-            values[sym] = dict(entry=first[0], exit=last[0], net=proceeds * (1 - taker_fee_for(sym, last[0])) - allocation)
-    return dict(per_coin=values, start=start, end=end,
-                equal_weight_net=sum(v["net"] for v in values.values()) if len(values) == 4 else None,
-                basis="Fractional displayed-depth benchmark with taker fees. Missing books remain unpriced.")
+            values[sym] = {
+                "entry": first[0],
+                "exit": last[0],
+                "net": proceeds * (1 - taker_fee_for(sym, last[0])) - allocation,
+            }
+    return {
+        "per_coin": values,
+        "start": start,
+        "end": end,
+        "equal_weight_net": sum(v["net"] for v in values.values()) if len(values) == 4 else None,
+        "basis": "Fractional displayed-depth benchmark with taker fees. Missing books remain unpriced.",
+    }
 
 
 class ActiveResidual:
@@ -238,8 +262,7 @@ class ActiveResidual:
                 history = {}
                 for engine, heads in cohorts.items():
                     for head in ("BUY_actual", "HOLD"):
-                        history[engine, head] = tuple(sorted(
-                            heads[head], key=lambda x: (x["decision"], x["id"])))
+                        history[engine, head] = tuple(sorted(heads[head], key=lambda x: (x["decision"], x["id"])))
                 self._history = history
                 log.info("ACTIVE_PAPER_RESIDUAL samples=%s", {k: len(v) for k, v in history.items()})
             except Exception:
@@ -259,4 +282,4 @@ class ActiveResidual:
                 continue
             prior.append(p)
             free[p["symbol"]] = p["label"]
-        return _residual_fit(prior, dict(symbol=symbol, setup=setup, regime=regime, incumbent=0.0)), len(prior)
+        return _residual_fit(prior, {"symbol": symbol, "setup": setup, "regime": regime, "incumbent": 0.0}), len(prior)
