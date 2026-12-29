@@ -595,8 +595,7 @@ def test_early_trend_requires_green_reclaim_bar(tmp_path) -> None:
         conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
     last_bar = start + 139 * 60
     emitted = discovery_day_signals(str(market), last_bar, now_ts=last_bar + 61)
-    assert len(emitted) == 1
-    assert emitted[0].setup == "EARLY_TREND_CONTINUATION"
+    assert emitted == []
 
     red_bar = last_bar + 60
     iso = datetime.fromtimestamp(red_bar, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
@@ -642,6 +641,11 @@ def test_early_trend_requires_developing_multihour_trend(tmp_path, monkeypatch) 
         return {"horizons": {"1h": -0.01, "4h": -0.02}, "developing_trend": False}
 
     monkeypatch.setattr("backend.services.day_intraday_context.read_day_intraday_context", _down)
+    assert discovery_day_signals(str(market), last_bar, now_ts=last_bar + 61) == []
+    monkeypatch.setattr(
+        "backend.services.day_intraday_context.read_day_intraday_context",
+        lambda *_a, **_k: {"horizons": {"1h": 0.01, "4h": 0.02}, "developing_trend": True},
+    )
     assert discovery_day_signals(str(market), last_bar, now_ts=last_bar + 61) == []
 
 

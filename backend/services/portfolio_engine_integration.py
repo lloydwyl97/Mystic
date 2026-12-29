@@ -2532,23 +2532,56 @@ class PortfolioEngineIntegration:
         from backend.services.verified_alpha_signals import latest_synchronized_closed_1m_bar_open
 
         await asyncio.sleep(2.0)
+        last_progress = time.time()
+        last_stall_log = 0.0
         while self.is_running:
             try:
                 engine = getattr(self, "engine", None)
                 db_path = getattr(engine, "db_path", None) if engine is not None else None
+                cur_bar = None
+                last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
                 if db_path:
-                    cur_bar = await asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path))
-                    last_done = int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0)
+                    try:
+                        cur_bar = await asyncio.wait_for(
+                            asyncio.to_thread(latest_synchronized_closed_1m_bar_open, str(db_path)),
+                            timeout=8.0,
+                        )
+                    except asyncio.TimeoutError:
+                        logger.warning("VERIFIED_ALPHA_BAR_LOOKUP_TIMEOUT")
+                        cur_bar = None
                     if cur_bar is not None and cur_bar > last_done:
                         lag_s = time.time() - (float(cur_bar) + 60.0)
-                        ran = await self._run_verified_alpha_bar_pass(bar_open_hint=cur_bar)
+                        pass_task = asyncio.create_task(self._run_verified_alpha_bar_pass(bar_open_hint=cur_bar))
+                        done, _pending = await asyncio.wait({pass_task}, timeout=120.0)
+                        if not done:
+                            logger.warning("VERIFIED_ALPHA_BAR_PASS_STUCK bar_open=%s", cur_bar)
+                        ran = await pass_task
                         if ran:
+                            last_progress = time.time()
                             logger.info(
                                 "VERIFIED_ALPHA_BAR_TRIGGER bar_open=%d close_to_detect_sec=%.3f close_to_finish_sec=%.3f",
                                 cur_bar,
                                 lag_s,
                                 time.time() - (float(cur_bar) + 60.0),
                             )
+                        elif time.time() - last_stall_log >= 60.0:
+                            last_stall_log = time.time()
+                            logger.warning(
+                                "VERIFIED_ALPHA_BAR_NOT_CONSUMED bar_open=%s last_done=%s",
+                                cur_bar,
+                                last_done,
+                            )
+                    elif cur_bar is None and time.time() - last_stall_log >= 60.0:
+                        last_stall_log = time.time()
+                        logger.warning("VERIFIED_ALPHA_BAR_UNAVAILABLE last_done=%s", last_done)
+                    if time.time() - last_progress >= 180.0 and time.time() - last_stall_log >= 60.0:
+                        last_stall_log = time.time()
+                        logger.warning(
+                            "VERIFIED_ALPHA_BAR_STALL age_sec=%.1f last_done=%s cur_bar=%s",
+                            time.time() - last_progress,
+                            last_done,
+                            cur_bar,
+                        )
             except asyncio.CancelledError:
                 break
             except Exception:

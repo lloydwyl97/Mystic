@@ -389,7 +389,8 @@ def latest_synchronized_closed_1m_bar_open(db_path: str, *, now_ts: float | None
     """Return the latest closed 1m ``bar_open_ts`` present across BTC and all 3 follower symbols (`< 1ms`)."""
     moment = float(now_ts if now_ts is not None else time.time())
     try:
-        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=5.0)
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+        conn.execute("PRAGMA busy_timeout=3000")
     except sqlite3.Error:
         return None
     try:

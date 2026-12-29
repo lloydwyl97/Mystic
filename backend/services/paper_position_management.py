@@ -506,15 +506,15 @@ def _window_high_low(bars: list[Any], count: int) -> tuple[float, float]:
 
 
 def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
-    """Early-trend and structured-pullback classifications as paper entries.
+    """Structured-pullback classifications as paper entries.
 
-    The classifier's shadow flag is not an execution mode. A classified setup
-    is a candidate on the same minute clock as the other DAY families.
+    Early-trend continuation is classified for research but is not funded:
+    verified-paper closes of that setup were 50 trades and -$21.85.
     """
     import hashlib
     import time
 
-    from backend.config.day_setup_discovery import EARLY_TREND, EARLY_TREND_MIN_BARS, STRUCTURED_PULLBACK
+    from backend.config.day_setup_discovery import EARLY_TREND_MIN_BARS, STRUCTURED_PULLBACK
     from backend.services.day_setup_discovery import classify_setup
 
     moment = float(now_ts if now_ts is not None else time.time())
@@ -533,40 +533,27 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         except (TypeError, ValueError, KeyError):
             continue
         setup = str(found.get("setup_class") or "")
-        if setup not in {EARLY_TREND, STRUCTURED_PULLBACK}:
+        if setup != STRUCTURED_PULLBACK:
             continue
-        if setup == STRUCTURED_PULLBACK:
-            # Immediate paper market orders require a completed reclaim that is still
-            # near the prior 15m low. A bounce that has already left that zone is a chase.
-            if str(found.get("reason") or "") != "ATR_PULLBACK":
-                continue
-            reclaim_req = float(found.get("reclaim_bps_req") or 0.0)
-            pullback_req = float(found.get("pullback_bps_req") or 0.0)
-            dist_low_15 = float(found.get("dist_low_15_bps") or 0.0)
-            ret_5 = float(found.get("ret_5") or 0.0)
-            prior_15 = bars[-15:-1] if len(bars) >= 15 else bars[:-1]
-            prior_low_held = bool(prior_15) and float(bars[-1]["low"]) >= min(float(b["low"]) for b in prior_15)
-            bar_reclaimed = len(bars) >= 2 and prior_low_held and float(bars[-1]["close"]) > float(bars[-1]["open"]) and float(bars[-1]["close"]) > float(bars[-2]["close"])
-            reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
-            if not (bar_reclaimed and ret_5 > 0.0 and reclaim_zone):
-                continue
-        if setup == EARLY_TREND:
-            # Old-book early-trend fills on a red 1m bar were 101 trades / -$14.21.
-            # Green fill bars were 79 trades / +$0.38. Require the same completed
-            # reclaim used by structured pullback, plus a positive 5m response.
-            if not minute_bar_reclaimed(bars) or float(found.get("ret_5") or 0.0) <= 0.0:
-                continue
-            from backend.services.day_intraday_context import read_day_intraday_context
-
-            context = read_day_intraday_context(market_path, symbol, as_of=moment)
-            horizons = context.get("horizons") or {}
-            if horizons.get("1h") is not None and horizons.get("4h") is not None and not context.get("developing_trend"):
-                continue
+        # Immediate paper market orders require a completed reclaim that is still
+        # near the prior 15m low. A bounce that has already left that zone is a chase.
+        if str(found.get("reason") or "") != "ATR_PULLBACK":
+            continue
+        reclaim_req = float(found.get("reclaim_bps_req") or 0.0)
+        pullback_req = float(found.get("pullback_bps_req") or 0.0)
+        dist_low_15 = float(found.get("dist_low_15_bps") or 0.0)
+        ret_5 = float(found.get("ret_5") or 0.0)
+        prior_15 = bars[-15:-1] if len(bars) >= 15 else bars[:-1]
+        prior_low_held = bool(prior_15) and float(bars[-1]["low"]) >= min(float(b["low"]) for b in prior_15)
+        bar_reclaimed = len(bars) >= 2 and prior_low_held and float(bars[-1]["close"]) > float(bars[-1]["open"]) and float(bars[-1]["close"]) > float(bars[-2]["close"])
+        reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
+        if not (bar_reclaimed and ret_5 > 0.0 and reclaim_zone):
+            continue
         price = float(found.get("price") or bars[-1]["close"])
         width = float(found.get("atr") or atr or 0.0)
         if price <= 0 or width <= 0:
             continue
-        anchor = float(found.get("low_15") or 0.0) if setup == STRUCTURED_PULLBACK else float(found.get("range_high") or found.get("high_60") or 0.0)
+        anchor = float(found.get("low_15") or 0.0)
         if anchor <= 0:
             anchor = price - 1.5 * width
         objective = price + 2.0 * width
