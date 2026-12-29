@@ -1055,7 +1055,7 @@ def _stored_adaptive_expected_net(path, engine: str, sig) -> float | None:
     return net if math.isfinite(net) else None
 
 
-def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None):
+def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None, residual=None):
     """Score and order every paper candidate. The score is an input, not a buy or hold veto."""
     if not signals:
         return "ADAPTIVE_PAPER_PRIORITY", signals, {}
@@ -1203,6 +1203,12 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         if continuation_adv is not None:
             continuation_pull = min(0.0, float(continuation_adv) - float(posterior_est))
         expected_net = float(posterior_est) + float(mtf_live_adj) + float(role_learned_adj) + float(regime_adj) + float(cf_adj) + continuation_pull
+        entry_delta, entry_samples = (0.0, 0)
+        if residual is not None:
+            entry_delta, entry_samples = residual.adjustment(
+                eng_id, "BUY_actual", sig.symbol, sig.setup, getattr(regime_snap, "primary_label", None), float(decision)
+            )
+            expected_net += entry_delta
         day_context = None
         context_tilt = 0.0
         calibration_adj = 0.0
@@ -1230,6 +1236,8 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             "training_features": getattr(sig, "frozen_features", None) if isinstance(getattr(sig, "frozen_features", None), dict) else None,
             "training_mtf": {str(i): x for i, x in enumerate((sealed_mtf or {}).get("vector") or [])},
             "expected_net": expected_net,
+            "active_entry_residual": entry_delta,
+            "active_entry_samples": entry_samples,
             "day_context_tilt": context_tilt,
             "forecast_calibration_adjustment": calibration_adj,
             "day_size_mult": size_mult,
@@ -1334,6 +1342,13 @@ class VerifiedPaper:
                     _backfill_paper_entry_learning_context(db, self.market)
                 except Exception:
                     logger.warning("PAPER_ENTRY_LEARNING_BACKFILL_FAILED", exc_info=True)
+
+        self.residual = None
+        if not self.structural:
+            from backend.services.autonomous_research.paper_policy_review import ActiveResidual
+
+            self.residual = ActiveResidual(self.path, self.market)
+            self.residual.refresh()
 
     @property
     def _shared_inputs(self):
@@ -1792,6 +1807,7 @@ class VerifiedPaper:
                     decision,
                     market_path=self.market,
                     paper_path=self.path,
+                    residual=self.residual,
                 )
             except TypeError:
                 mode, ordered, forecasts = _paper_priority(self.learning, signals, decision)
@@ -1929,6 +1945,8 @@ class VerifiedPaper:
                     if pr_meta:
                         for f_key in (
                             "expected_net",
+                            "active_entry_residual",
+                            "active_entry_samples",
                             "predictive_sd",
                             "n",
                             "mtf_live_adjustment",
@@ -2232,9 +2250,19 @@ class VerifiedPaper:
                 "SELECT unrealized_net FROM paper_position_decisions WHERE opportunity=? AND evaluated_at<=? ORDER BY evaluated_at DESC LIMIT 1",
                 (p["opportunity"], float(now) - 4.0),
             ).fetchone()
-            return touched, float(prev[0]) if prev and prev[0] is not None else None
+            regime = None
+            if self.residual is not None:
+                context_row = db.execute(
+                    "SELECT entry_context_json FROM paper_execution_chain WHERE opportunity=?", (p["opportunity"],)
+                ).fetchone()
+                if context_row and context_row[0]:
+                    try:
+                        regime = json.loads(context_row[0]).get("regime_primary")
+                    except (ValueError, TypeError, AttributeError):
+                        pass
+            return touched, float(prev[0]) if prev and prev[0] is not None else None, regime
 
-        state, prior_net = await _paper_transaction(self.path, _touch)
+        state, prior_net, regime = await _paper_transaction(self.path, _touch)
         managed = bool(state and state.get("lifecycle") in MANAGED_LIFECYCLES)
         highest = float(state["high_water"]) if managed else price
         atr = float(state["atr_15m"] or 0.0) if managed else 0.0
@@ -2246,6 +2274,7 @@ class VerifiedPaper:
         # then sells on the next comparison.
         unrealized = ((mark - price) / price - cost) if price > 0 else 0.0
         terminal = None
+        hold_delta, hold_samples = 0.0, 0
         if managed:
             terminal = await asyncio.to_thread(
                 continuation_terminal,
@@ -2263,17 +2292,25 @@ class VerifiedPaper:
                 now=now,
                 prev_net=prior_net,
             )
+            if self.residual is not None and terminal is not None:
+                delta, hold_samples = self.residual.adjustment(engine, "HOLD", symbol, setup, regime, now)
+                # Convert incremental return on current liquidation to entry-price units.
+                hold_delta = delta * (mark / price) * (1.0 - cost / 2)
+                terminal += hold_delta
             if engine == DAY:
                 from backend.services.day_intraday_context import day_multihour_hold_terminal, read_day_intraday_context
 
                 context = await asyncio.to_thread(read_day_intraday_context, str(self.market), symbol, as_of=now)
-                terminal = day_multihour_hold_terminal(
-                    context,
-                    unrealized_net=unrealized,
-                    terminal=terminal,
-                    mfe=float(state["mfe"] or 0.0),
-                    roundtrip_cost=cost,
-                )
+                def day_terminal(value):
+                    return day_multihour_hold_terminal(
+                        context, unrealized_net=unrealized, terminal=value,
+                        mfe=float(state["mfe"] or 0.0), roundtrip_cost=cost,
+                    )
+
+                original = day_terminal(terminal - hold_delta) if hold_delta else None
+                terminal = day_terminal(terminal)
+                if original is not None and terminal is not None:
+                    hold_delta = terminal - original
             await _paper_transaction(
                 self.path,
                 lambda db, terminal=terminal, opportunity=p["opportunity"]: db.execute(
@@ -2329,6 +2366,8 @@ class VerifiedPaper:
                     lifecycle=str(state["lifecycle"]),
                     features={
                         "mark": mark,
+                        "active_hold_residual": hold_delta,
+                        "active_hold_samples": hold_samples,
                         "high_water": highest,
                         "low_water": float(state["low_water"] or mark),
                         "anchor": anchor,
@@ -2572,6 +2611,8 @@ class VerifiedPaper:
                     )
             except Exception:
                 logger.debug("PAPER_EXIT_ROLE_OUTCOME_SKIPPED", exc_info=True)
+        if fully_closed and self.residual is not None:
+            self.residual.refresh()
 
 
 def _backfill_paper_entry_learning_context(paper_db, market_path) -> int:

@@ -36,3 +36,6 @@
    - Preserve working functionality. Reproduce defects from the actual code and runtime evidence, make targeted repairs, and validate them before deployment.
    - Immutable historical measurements and independent evaluation partitions are evidence, not a freeze of the active system.
    - Keep active adaptive paper authority, both engines, the four-coin universe, existing authorized risk protections, and historical records intact. No shadow modes, real-money orders, forced trades, or account resets.
+
+7. **Active paper integration (owner reaffirmed December 29, 2026)**:
+   - A requested trading-intelligence update must participate in the running verified paper decision path. Reports and offline evaluations alone do not complete it. The owner specifically authorized the residual correction in DAY and SCALP entry ranking and managed HOLD/SELL evaluation. Keep the real-money lockout, independent engines and protective exits intact.

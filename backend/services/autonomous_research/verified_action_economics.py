@@ -271,6 +271,7 @@ def _continuation(conn, market, r, base, legs, counts):
         decision=stamp,
         target=(proceeds - liquidation) / liquidation,
         incumbent=baseline,
+        applied_hold_residual=(_num(features.get("active_hold_residual")) or 0.0) * qty * price / liquidation,
         base=0.0,
         features=[baseline, unreal, mark / high - 1, mark / low - 1, (ask - bid) / ask],
         liquidation=liquidation,
@@ -327,7 +328,7 @@ def _receipt_qualified_unfilled(r, clocks, target) -> bool:
         return False
 
 
-def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float) -> tuple[dict, dict]:
+def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float, *, actual_only: bool = False) -> tuple[dict, dict]:
     rows = {engine: {h: [] for h in ("BUY_actual", "BUY_unfilled", "BUY_unfilled_receipt_qualified", "HOLD")} for engine in ENGINES}
     rejects = {engine: Counter() for engine in ENGINES}
     actual = paper.execute(
@@ -386,6 +387,14 @@ def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float)
         hold = _continuation(paper, market, r, base, legs, counter)
         if hold is not None:
             rows[eng]["HOLD"].append(hold)
+        if actual_only:
+            # Learn the correction against the original forecast so a deployed
+            # correction is not counted a second time on subsequent updates.
+            base["incumbent"] -= _num(meta.get("active_entry_residual")) or 0.0
+            if hold is not None:
+                hold["incumbent"] -= hold["applied_hold_residual"]
+    if actual_only:
+        return rows, {k: dict(v) for k, v in rejects.items()}
     unfilled = paper.execute(
         """SELECT o.*,p.recorded_at,p.forecasts_json,d.observed_at FROM paper_counterfactual_outcomes o
            JOIN paper_entry_priority p ON p.engine_id=o.engine_id AND p.decision_at=o.decision_at

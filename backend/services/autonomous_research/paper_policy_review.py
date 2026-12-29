@@ -198,3 +198,65 @@ def buy_hold_marks(market, start, end, principal):
     return dict(per_coin=values, start=start, end=end,
                 equal_weight_net=sum(v["net"] for v in values.values()) if len(values) == 4 else None,
                 basis="Fractional displayed-depth benchmark with taker fees. Missing books remain unpriced.")
+
+
+class ActiveResidual:
+    """One account's completed paper outcomes, refreshed away from protective exits."""
+
+    def __init__(self, ledger, market):
+        import threading
+
+        self.ledger = ledger
+        self.market = market
+        self._lock = threading.Lock()
+        self._busy = self._pending = False
+        self._history = {}
+
+    def refresh(self):
+        import threading
+
+        with self._lock:
+            if self._busy:
+                self._pending = True
+                return
+            self._busy = True
+        threading.Thread(target=self._update, name="paper-residual", daemon=True).start()
+
+    def _update(self):
+        import logging
+        import time
+        from contextlib import closing
+
+        log = logging.getLogger(__name__)
+        while True:
+            try:
+                from backend.services.autonomous_research.verified_action_economics import _open, collect
+
+                with closing(_open(self.ledger)) as db, closing(_open(self.market)) as market:
+                    db.execute("BEGIN")
+                    cohorts, _ = collect(db, market, time.time(), actual_only=True)
+                history = {}
+                for engine, heads in cohorts.items():
+                    for head in ("BUY_actual", "HOLD"):
+                        history[engine, head] = tuple(sorted(
+                            heads[head], key=lambda x: (x["decision"], x["id"])))
+                self._history = history
+                log.info("ACTIVE_PAPER_RESIDUAL samples=%s", {k: len(v) for k, v in history.items()})
+            except Exception:
+                log.warning("ACTIVE_PAPER_RESIDUAL_REFRESH_FAILED", exc_info=True)
+            with self._lock:
+                if not self._pending:
+                    self._busy = False
+                    return
+                self._pending = False
+
+    def adjustment(self, engine, head, symbol, setup, regime, before):
+        prior, free = [], {}
+        for p in self._history.get((engine, head), ()):
+            if not p["decision"] < p["label"] < p["available"] < before:
+                continue
+            if p["decision"] < free.get(p["symbol"], 0):
+                continue
+            prior.append(p)
+            free[p["symbol"]] = p["label"]
+        return _residual_fit(prior, dict(symbol=symbol, setup=setup, regime=regime, incumbent=0.0)), len(prior)
