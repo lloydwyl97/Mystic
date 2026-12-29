@@ -2590,59 +2590,67 @@ def _backfill_training_trade_features(market_path, paper_db) -> None:
             """
         ):
             closes[(str(row["symbol"]), str(row["timestamp"]))] = row
-    except sqlite3.Error:
+    except sqlite3.Error as exc:
+        logger.warning("PAPER_TRAINING_FEATURE_BACKFILL_FAILED err=%s", exc)
         return
     if not closes:
         return
-    try:
-        with sqlite3.connect(str(path), timeout=5) as market:
-            market.row_factory = sqlite3.Row
-            exists = market.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_outcome_training_rows'").fetchone()
-            if exists is None:
-                return
-            for row in market.execute("SELECT id, symbol, closed_at_utc, strategy_id, context_json FROM ai_outcome_training_rows"):
-                strategy = str(row["strategy_id"] or "").strip().lower()
-                if strategy not in {"day", "scalp"}:
-                    continue
-                symbol = str(row["symbol"] or "").replace("/", "").replace("-", "")
-                stamp = str(row["closed_at_utc"] or "")
-                match = None
-                for (close_symbol, close_stamp), close in closes.items():
-                    if close_symbol.replace("/", "").replace("-", "") != symbol:
+    last_error = None
+    for attempt in range(6):
+        try:
+            with sqlite3.connect(str(path), timeout=15) as market:
+                market.row_factory = sqlite3.Row
+                market.execute("PRAGMA busy_timeout=15000")
+                exists = market.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ai_outcome_training_rows'").fetchone()
+                if exists is None:
+                    return
+                for row in market.execute("SELECT id, symbol, closed_at_utc, strategy_id, context_json FROM ai_outcome_training_rows"):
+                    strategy = str(row["strategy_id"] or "").strip().lower()
+                    if strategy not in {"day", "scalp"}:
                         continue
-                    if close_stamp == stamp or close_stamp[:19] == stamp[:19]:
-                        match = close
-                        break
-                if match is None:
-                    continue
-                try:
-                    ctx = json.loads(row["context_json"] or "{}")
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    ctx = {}
-                if not isinstance(ctx, dict):
-                    ctx = {}
-                existing = ctx.get("trade_features") if isinstance(ctx.get("trade_features"), dict) else {}
-                if existing.get("frozen_features") and existing.get("order_flow_bar") and existing.get("setup"):
-                    continue
-                try:
-                    parsed = json.loads(match["entry_context_json"] or "{}")
-                except (TypeError, ValueError, json.JSONDecodeError):
-                    parsed = {}
-                features = _trade_learning_features(parsed if isinstance(parsed, dict) else {}, None)
-                if not features:
-                    continue
-                merged = dict(existing)
-                merged.update(features)
-                ctx["setup"] = ctx.get("setup") or parsed.get("setup")
-                ctx["engine_id"] = ctx.get("engine_id") or match["engine_id"]
-                ctx["trade_features"] = merged
-                market.execute(
-                    "UPDATE ai_outcome_training_rows SET context_json=? WHERE id=?",
-                    (json.dumps(ctx, separators=(",", ":"), default=str), int(row["id"])),
-                )
-            market.commit()
-    except sqlite3.Error:
-        return
+                    symbol = str(row["symbol"] or "").replace("/", "").replace("-", "")
+                    stamp = str(row["closed_at_utc"] or "")
+                    match = None
+                    for (close_symbol, close_stamp), close in closes.items():
+                        if close_symbol.replace("/", "").replace("-", "") != symbol:
+                            continue
+                        if close_stamp == stamp or close_stamp[:19] == stamp[:19]:
+                            match = close
+                            break
+                    if match is None:
+                        continue
+                    try:
+                        ctx = json.loads(row["context_json"] or "{}")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        ctx = {}
+                    if not isinstance(ctx, dict):
+                        ctx = {}
+                    existing = ctx.get("trade_features") if isinstance(ctx.get("trade_features"), dict) else {}
+                    if existing.get("frozen_features") and existing.get("order_flow_bar") and existing.get("setup"):
+                        continue
+                    try:
+                        parsed = json.loads(match["entry_context_json"] or "{}")
+                    except (TypeError, ValueError, json.JSONDecodeError):
+                        parsed = {}
+                    features = _trade_learning_features(parsed if isinstance(parsed, dict) else {}, None)
+                    if not features:
+                        continue
+                    merged = dict(existing)
+                    merged.update(features)
+                    ctx["setup"] = ctx.get("setup") or parsed.get("setup")
+                    ctx["engine_id"] = ctx.get("engine_id") or match["engine_id"]
+                    ctx["trade_features"] = merged
+                    market.execute(
+                        "UPDATE ai_outcome_training_rows SET context_json=? WHERE id=?",
+                        (json.dumps(ctx, separators=(",", ":"), default=str), int(row["id"])),
+                    )
+                market.commit()
+            return
+        except sqlite3.Error as exc:
+            last_error = exc
+            time.sleep(0.4 * (attempt + 1))
+    if last_error is not None:
+        logger.warning("PAPER_TRAINING_FEATURE_BACKFILL_FAILED err=%s", last_error)
 
 
 def _entry_flow_bar(market_path, symbol: str, as_of: float) -> dict | None:
