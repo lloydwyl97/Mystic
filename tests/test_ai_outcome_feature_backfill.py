@@ -54,7 +54,7 @@ def test_backfill_fills_null_features_from_nearest_inference_row():
             )
             conn.execute(
                 "INSERT INTO ai_inference_log (decision_id, symbol, ts_utc, feature_version, feature_dim, features_json, strategy_id) "
-                "VALUES ('d1', 'BTCUSDT', '2026-07-01T00:00:05+00:00', 5, 145, ?, 'day')",
+                "VALUES ('d1', 'BTCUSDT', '2026-07-01T00:00:00+00:00', 5, 145, ?, 'day')",
                 (json.dumps(feats),),
             )
             conn.commit()
@@ -78,6 +78,32 @@ def test_backfill_fills_null_features_from_nearest_inference_row():
         assert len(parsed) == 145
         ctx = json.loads(row[1])
         assert ctx["feature_version"] == 5
+
+
+def test_backfill_ignores_inference_stamped_after_the_open():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "lookahead.db"
+        _make_db(db_path)
+        with sqlite3.connect(str(db_path)) as conn:
+            conn.execute(
+                "INSERT INTO ai_outcome_training_rows (symbol, opened_at_utc, closed_at_utc, strategy_id, features_json, outcome_label, good_bad_memory_class, net_pnl_pct) "
+                "VALUES ('BTC/USDT', '2026-07-01T00:00:00+00:00', '2026-07-01T00:30:00+00:00', 'day', NULL, 1, 'GOOD', 0.01)"
+            )
+            conn.execute(
+                "INSERT INTO ai_inference_log (decision_id, symbol, ts_utc, feature_version, feature_dim, features_json, strategy_id) "
+                "VALUES ('later', 'BTCUSDT', '2026-07-01T00:00:05+00:00', 5, 145, ?, 'day')",
+                (json.dumps([0.1] * 145),),
+            )
+            conn.commit()
+        import backend.services.ai_outcome_training_writer as w
+
+        orig_ensure = w.ensure_ai_canonical_tables
+        w.ensure_ai_canonical_tables = lambda *_a, **_k: None
+        try:
+            updated = backfill_outcome_features_from_inference(str(db_path))
+        finally:
+            w.ensure_ai_canonical_tables = orig_ensure
+        assert updated == 0
 
 
 def test_outcome_xy_filter_accepts_backfilled_rows():

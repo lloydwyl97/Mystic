@@ -132,3 +132,29 @@ def test_no_data_yet_is_distinct_from_stale_or_no_current_version():
         assert health["active_health"] == "NO_DATA_YET"
         assert health["current_version_row_count"] == 0
         assert health["historical_row_count"] == 0
+
+
+def test_fresh_paper_hold_decisions_are_current_health_when_live_heartbeats_stopped():
+    with tempfile.TemporaryDirectory() as tmp:
+        db_path = Path(tmp) / "market.db"
+        ensure_learning_ingestion_tables(str(db_path))
+        with sqlite3.connect(str(db_path)) as conn:
+            stale_epoch_ms = int((time.time() - 3600) * 1000)
+            conn.execute(
+                """
+                INSERT INTO ai_position_heartbeats (ts_utc, epoch_ms, symbol, trade_id, entry_price, mark, unrealized_pct, heartbeat_calc_version)
+                VALUES (datetime('now', '-1 hours'), ?, 'BTC/USDT', 'stale_v2', 100.0, 101.0, 0.01, ?)
+                """,
+                (stale_epoch_ms, HEARTBEAT_CALC_VERSION),
+            )
+            conn.commit()
+        paper = Path(tmp) / "verified_paper_execution.db"
+        with sqlite3.connect(str(paper)) as conn:
+            conn.execute("CREATE TABLE paper_positions (dust INTEGER)")
+            conn.execute("INSERT INTO paper_positions VALUES (0)")
+            conn.execute("CREATE TABLE paper_position_decisions (evaluated_at REAL)")
+            conn.execute("INSERT INTO paper_position_decisions VALUES (?)", (time.time(),))
+            conn.commit()
+        health = _heartbeat_schema_health(str(db_path))
+        assert health["active_health"] == "FRESH"
+        assert health["paper_hold"]["open_positions"] == 1

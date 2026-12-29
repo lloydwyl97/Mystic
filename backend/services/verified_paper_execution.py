@@ -2293,14 +2293,16 @@ class VerifiedPaper:
                 from datetime import datetime, timezone
                 from pathlib import Path
 
-                from backend.services.ai_outcome_training_writer import record_outcome_training_row
+                from backend.services.ai_outcome_training_writer import entry_features_at_open, record_outcome_training_row
 
                 market_file = Path(self.market)
                 if not market_file.is_file() or market_file.stat().st_size <= 0:
                     raise RuntimeError("market ledger is not ready")
+                opened_iso = datetime.fromtimestamp(float(p["opened"]), timezone.utc).isoformat()
+                entry_feats = entry_features_at_open(str(self.market), symbol, opened_iso)
                 record_outcome_training_row(
                     symbol=symbol,
-                    opened_at_utc=datetime.fromtimestamp(float(p["opened"]), timezone.utc).isoformat(),
+                    opened_at_utc=opened_iso,
                     closed_at_utc=datetime.fromtimestamp(float(exit_filled), timezone.utc).isoformat(),
                     hold_seconds=max(0.0, float(exit_filled) - float(p["opened"] or exit_filled)),
                     entry_price=float(price),
@@ -2310,6 +2312,19 @@ class VerifiedPaper:
                     gross_pnl_pct=float(tot_gross_pct),
                     close_reason=str(reason or ""),
                     strategy_id="day" if engine == DAY else "scalp",
+                    features_json=None if not entry_feats else str(entry_feats["features_json"]),
+                    context_json=None
+                    if not entry_feats
+                    else json.dumps(
+                        {
+                            "_feature_version": int(entry_feats["feature_version"] or 5),
+                            "feature_version": int(entry_feats["feature_version"] or 5),
+                            "feature_dim": int(entry_feats["feature_dim"] or 0) or None,
+                            "decision_id": entry_feats.get("decision_id"),
+                            "entry_features_from_inference": True,
+                        },
+                        separators=(",", ":"),
+                    ),
                     explainability={"setup_type": setup, "entry_thesis": setup},
                     db_path=str(self.market),
                 )

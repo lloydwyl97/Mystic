@@ -1349,9 +1349,46 @@ def _heartbeat_schema_health(db_path: str = DATABASE_PATH) -> dict[str, Any]:
                 health["active_health"] = "NO_CURRENT_VERSION_DATA"
             else:
                 health["active_health"] = "NO_DATA_YET"
+        paper = _paper_hold_health(db_path)
+        if paper:
+            health["paper_hold"] = paper
+            if paper.get("active_health") == "FRESH":
+                health["active_health"] = "FRESH"
+            elif paper.get("active_health") == "NO_OPEN_POSITIONS" and health["active_health"] == "STALE":
+                health["active_health"] = "NO_OPEN_POSITIONS"
+            elif paper.get("active_health") == "STALE" and health["active_health"] != "FRESH":
+                health["active_health"] = "STALE"
     except sqlite3.Error as e:
         health["error"] = str(e)
     return health
+
+
+def _paper_hold_health(market_db_path: str) -> dict[str, Any] | None:
+    """Freshness of verified-paper hold decisions. Live heartbeats stopped with live trading."""
+    from pathlib import Path
+
+    paper_path = Path(market_db_path).resolve().with_name("verified_paper_execution.db")
+    if not paper_path.is_file() or paper_path.stat().st_size <= 0:
+        return None
+    try:
+        with sqlite3.connect(f"file:{paper_path}?mode=ro", uri=True, timeout=5) as conn:
+            open_n = int(conn.execute("SELECT COUNT(*) FROM paper_positions WHERE COALESCE(dust, 0)=0").fetchone()[0] or 0)
+            latest = conn.execute("SELECT MAX(evaluated_at) FROM paper_position_decisions").fetchone()
+    except sqlite3.Error:
+        return None
+    latest_ts = float(latest[0]) if latest and latest[0] is not None else None
+    age = None if latest_ts is None else max(0.0, time.time() - latest_ts)
+    if open_n <= 0:
+        status = "NO_OPEN_POSITIONS"
+    elif age is not None and age <= 900:
+        status = "FRESH"
+    else:
+        status = "STALE"
+    return {
+        "open_positions": open_n,
+        "latest_decision_age_sec": None if age is None else round(age, 1),
+        "active_health": status,
+    }
 
 
 _SCALP_OUTCOMES_SCHEMA = """

@@ -507,12 +507,68 @@ def repair_missing_sell_feature_versions(
     return changed
 
 
+def entry_features_at_open(
+    db_path: str,
+    symbol: str,
+    opened_at_utc: str,
+    *,
+    window_sec: int = 900,
+) -> dict[str, Any] | None:
+    """Latest inference feature vector at or before the open, within ``window_sec``.
+
+    A vector stamped after the open is lookahead and is not used.
+    """
+    opened = str(opened_at_utc or "").strip()
+    if not opened:
+        return None
+    sym = str(symbol or "").strip()
+    bus = sym.replace("/", "").upper()
+    try:
+        with sqlite3.connect(db_path) as conn:
+            conn.row_factory = sqlite3.Row
+            inf = conn.execute(
+                """
+                SELECT features_json, feature_version, feature_dim, decision_id, strategy_id, ts_utc
+                FROM ai_inference_log
+                WHERE features_json IS NOT NULL AND length(features_json) > 2
+                  AND (
+                    UPPER(REPLACE(symbol, '/', '')) = ?
+                    OR UPPER(symbol) = ?
+                    OR UPPER(symbol) = ?
+                  )
+                  AND julianday(REPLACE(SUBSTR(ts_utc, 1, 19), 'T', ' '))
+                      <= julianday(REPLACE(SUBSTR(?, 1, 19), 'T', ' '))
+                  AND (
+                    julianday(REPLACE(SUBSTR(?, 1, 19), 'T', ' '))
+                    - julianday(REPLACE(SUBSTR(ts_utc, 1, 19), 'T', ' '))
+                  ) * 86400.0 <= ?
+                ORDER BY ts_utc DESC
+                LIMIT 1
+                """,
+                (bus, bus, sym.upper(), opened, opened, float(window_sec)),
+            ).fetchone()
+    except sqlite3.Error:
+        return None
+    if not inf or not inf["features_json"]:
+        return None
+    try:
+        feats = json.loads(inf["features_json"])
+    except (json.JSONDecodeError, TypeError):
+        return None
+    if not isinstance(feats, list) or len(feats) < 124:
+        return None
+    return {
+        "features_json": inf["features_json"],
+        "feature_version": int(inf["feature_version"] or 5),
+        "feature_dim": int(inf["feature_dim"] or len(feats)),
+        "decision_id": inf["decision_id"],
+        "strategy_id": inf["strategy_id"],
+        "ts_utc": inf["ts_utc"],
+    }
+
+
 def backfill_outcome_features_from_inference(db_path: str = DATABASE_PATH, *, window_sec: int = 900) -> int:
-    """
-    Fill NULL features_json on ai_outcome_training_rows from nearest ai_inference_log row.
-    Matches by normalized symbol within ±window_sec of opened_at_utc.
-    Returns number of rows updated.
-    """
+    """Fill missing training features from the latest inference at or before the open."""
     updated = 0
     try:
         ensure_ai_canonical_tables(db_path)
@@ -522,54 +578,27 @@ def backfill_outcome_features_from_inference(db_path: str = DATABASE_PATH, *, wi
                 """
                 SELECT id, symbol, opened_at_utc, strategy_id
                 FROM ai_outcome_training_rows
-                WHERE features_json IS NULL OR features_json = '' OR features_json = 'null'
+                WHERE features_json IS NULL OR features_json = '' OR features_json = 'null' OR features_json = '[]'
                 """
             ).fetchall()
             for row in rows:
-                sym = str(row["symbol"] or "")
-                bus = sym.replace("/", "").upper()
-                opened = str(row["opened_at_utc"] or "")
-                if not opened:
-                    continue
-                # Prefer inference near open; allow either BTCUSDT or BTC/USDT forms.
-                inf = conn.execute(
-                    """
-                    SELECT features_json, feature_version, feature_dim, decision_id, strategy_id
-                    FROM ai_inference_log
-                    WHERE features_json IS NOT NULL AND length(features_json) > 2
-                      AND (
-                        UPPER(REPLACE(symbol, '/', '')) = ?
-                        OR UPPER(symbol) = ?
-                        OR UPPER(symbol) = ?
-                      )
-                      AND ABS(
-                        (julianday(REPLACE(SUBSTR(ts_utc, 1, 19), 'T', ' ')) -
-                         julianday(REPLACE(SUBSTR(?, 1, 19), 'T', ' '))) * 86400.0
-                      ) <= ?
-                    ORDER BY ABS(
-                      (julianday(REPLACE(SUBSTR(ts_utc, 1, 19), 'T', ' ')) -
-                       julianday(REPLACE(SUBSTR(?, 1, 19), 'T', ' '))) * 86400.0
-                    ) ASC
-                    LIMIT 1
-                    """,
-                    (bus, bus, sym.upper(), opened, float(window_sec), opened),
-                ).fetchone()
-                if not inf or not inf["features_json"]:
+                found = entry_features_at_open(db_path, str(row["symbol"] or ""), str(row["opened_at_utc"] or ""), window_sec=window_sec)
+                if not found:
                     continue
                 ctx = json.dumps(
                     {
-                        "_feature_version": int(inf["feature_version"] or 5),
-                        "feature_version": int(inf["feature_version"] or 5),
-                        "feature_dim": int(inf["feature_dim"] or 0) or None,
-                        "decision_id": inf["decision_id"],
-                        "_live_ai_strategy": str(inf["strategy_id"] or row["strategy_id"] or "day"),
+                        "_feature_version": int(found["feature_version"] or 5),
+                        "feature_version": int(found["feature_version"] or 5),
+                        "feature_dim": int(found["feature_dim"] or 0) or None,
+                        "decision_id": found["decision_id"],
+                        "_live_ai_strategy": str(found["strategy_id"] or row["strategy_id"] or "day"),
                         "backfilled_from_inference": True,
                     },
                     separators=(",", ":"),
                 )
                 conn.execute(
                     "UPDATE ai_outcome_training_rows SET features_json=?, context_json=COALESCE(context_json, ?) WHERE id=?",
-                    (inf["features_json"], ctx, int(row["id"])),
+                    (found["features_json"], ctx, int(row["id"])),
                 )
                 updated += 1
             conn.commit()
@@ -581,6 +610,7 @@ def backfill_outcome_features_from_inference(db_path: str = DATABASE_PATH, *, wi
 __all__ = [
     "backfill_outcome_features_from_inference",
     "classify_outcome_label",
+    "entry_features_at_open",
     "record_outcome_training_row",
     "repair_mislabeled_profitable_ai_sells",
     "repair_missing_sell_feature_versions",
