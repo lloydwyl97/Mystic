@@ -3179,11 +3179,11 @@ function updatePortfolioPerformance(data) {
     const pnlEl = document.getElementById("analytics-pnl");
     if (tradesEl && p.total_trades != null) {
         tradesEl.textContent = String(p.total_trades);
-        tradesEl.title = (p.scope === "forward_epoch" ? "Forward-epoch closed SELLs (since " + (p.forward_epoch_started_at || "?") + "). Excludes synthetic smoke and admin clears." : "All-time closed SELL count (excludes admin clears).");
+        tradesEl.title = p.trade_count_basis === "round_trips" ? "Completed positions · " + p.sells + " sell fills" : (p.scope === "forward_epoch" ? "Forward-epoch closed SELLs (since " + (p.forward_epoch_started_at || "?") + "). Excludes synthetic smoke and admin clears." : "All-time closed SELL count (excludes admin clears).");
     }
     if (winrateEl && p.win_rate != null) {
         winrateEl.textContent = Number(p.win_rate).toFixed(1) + "%";
-        winrateEl.title = (p.scope === "forward_epoch" ? "Win rate on forward-epoch strategy closes only." : "All-time win rate from closed SELL rows in paper_trades.");
+        winrateEl.title = p.trade_count_basis === "round_trips" ? "Winning completed positions after fees" : (p.scope === "forward_epoch" ? "Win rate on forward-epoch strategy closes only." : "All-time win rate from closed SELL rows in paper_trades.");
     }
     const totalPnl = p.total_pnl != null ? Number(p.total_pnl) : null;
     const principal = p.principal != null ? Number(p.principal) : null;
@@ -4029,17 +4029,71 @@ function renderAdaptiveState(data) {
 }
 
 function renderAdaptiveCalibration(data) {
-    const el = document.getElementById("adaptive-calibration-note");
-    if (!el || !data || !data.engines) return;
-    const parts = [];
-    Object.keys(data.engines).forEach(function (engine) {
-        const b = data.engines[engine];
-        Object.keys(b).forEach(function (bucket) {
-            const s = b[bucket];
-            parts.push(engine + " " + bucket + ": " + (s.avg_net_pct >= 0 ? "+" : "") + (s.avg_net_pct * 100).toFixed(3) + "% (n=" + s.n + ", " + s.wins + "W)");
+    const note = document.getElementById("adaptive-calibration-note");
+    const body = document.getElementById("verified-evidence-body");
+    const detail = document.getElementById("verified-evidence-detail");
+    if (!note || !body || !detail) return;
+    document.getElementById("verified-evidence-group").onchange = null;
+    body.replaceChildren();
+    detail.replaceChildren();
+    if (data?.book !== "verified_paper" || !data.details) {
+        note.textContent = "Verified paper history unavailable. Last figures cleared.";
+        return;
+    }
+    const bp = x => Number.isFinite(x) ? (x * 10000).toFixed(1) : "—";
+    const usd = x => Number.isFinite(x) ? x.toLocaleString("en-US", {style:"currency",currency:"USD"}) : "—";
+    const tableRow = (name, s, total=false) => {
+        const tr = document.createElement("tr");
+        const cells = [name, s.n, s.fills, s.wins, usd(s.pnl), usd(s.fees),
+            s.profit_factor?.toFixed(2) ?? "—", s.paired, bp(s.forecast), bp(s.actual),
+            bp(s.mae), bp(s.hold_delta), s.hold_n, bp(s.slippage), s.slippage_n];
+        cells.forEach((v, i) => {
+            const cell = document.createElement(i ? "td" : "th");
+            if (!i) cell.scope = "row";
+            if (total) cell.style.fontWeight = "700";
+            if (i === 4 && s.pnl) cell.className = s.pnl > 0 ? "pnl-pos" : "pnl-neg";
+            cell.textContent = String(v);
+            tr.appendChild(cell);
         });
-    });
-    el.textContent = parts.length ? "Calibration — " + parts.join("  |  ") : "Calibration: no current-version closed trades with a stamped decision yet.";
+        body.appendChild(tr);
+    };
+    const line = message => {
+        const p = document.createElement("p");
+        p.className = "widget__subtitle";
+        p.textContent = message;
+        detail.appendChild(p);
+    };
+    const group = document.getElementById("verified-evidence-group");
+    group.onchange = () => renderAdaptiveCalibration(data);
+    for (const engine of ["DAY_V2", "SCALP_V2"]) {
+        const d = data.details[engine];
+        if (!d) continue;
+        const label = engine.replace("_V2", "");
+        tableRow(label, d.total, true);
+        const scan = data.latest_scans?.[engine];
+        if (scan) {
+            const reasons = Object.entries(scan.symbols || {}).map(([sym, reason]) => sym + " " + (reason || "—"));
+            line(label + " · Last recorded scan " + new Date(scan.evaluated * 1000).toLocaleString() +
+                " · " + scan.reason + (Number.isFinite(scan.btc_5m) ? " · BTC 5m " + bp(scan.btc_5m) + " bp" : "") +
+                (reasons.length ? " · " + reasons.join(" / ") : ""));
+        }
+        const groups = group.value === "symbol" ? data.engines[engine] : d[group.value];
+        for (const [name, s] of Object.entries(groups || {})) {
+            tableRow(group.value === "version" ? name.slice(0, 9) : name, s);
+        }
+        line(label + " · " + d.total.n + "/" + d.closed_chains + " positions reconciled · " +
+            "Forecast error reduction vs initial estimate " + bp(d.learning.error_reduction) +
+            " bp (" + d.learning.n + " paired) · Size recorded on " + d.total.size_n + " positions.");
+        const effects = Object.entries(d.learning.components).filter(([, s]) => s.n)
+            .map(([key, s]) => key.replaceAll("_", " ") + " " + bp(s.error_reduction) + " bp (" + s.n + ")");
+        if (effects.length) line(label + " · Change in forecast accuracy with each component included · " + effects.join("  /  "));
+    }
+    const missed = data.missed_simulated || [];
+    line("Simulated missed opportunities · " + (missed.length ? missed.map(r =>
+        [r.engine_id, r.symbol, r.setup, r.decision_result, bp(r.avg_net) + " bp (" + r.n + ")"].join(" ")).join("  /  ")
+        : "No eligible size-qualified observations yet."));
+    note.textContent = "Verified paper ledger · " + new Date(data.as_of * 1000).toLocaleString() +
+        " · Positive error reduction means a closer forecast. Simulated outcomes stay separate from P&L.";
 }
 
 function renderAbstention(data) {
@@ -4065,7 +4119,7 @@ async function loadAdaptiveState() {
     const state = await fetchEndpoint("/api/portfolio-engine/adaptive/state");
     if (state.ok && state.data && state.data.data) renderAdaptiveState(state.data.data);
     const calib = await fetchEndpoint("/api/portfolio-engine/adaptive/calibration");
-    if (calib.ok && calib.data && calib.data.data) renderAdaptiveCalibration(calib.data.data);
+    renderAdaptiveCalibration(calib.ok ? calib.data?.data : null);
     const abst = await fetchEndpoint("/api/portfolio-engine/adaptive/abstention");
     if (abst.ok && abst.data && abst.data.data) renderAbstention(abst.data.data);
 }

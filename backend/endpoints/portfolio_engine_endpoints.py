@@ -781,9 +781,9 @@ async def get_adaptive_state() -> dict[str, Any]:
 
 @router.get("/adaptive/calibration")
 async def get_adaptive_calibration() -> dict[str, Any]:
-    """Realized net by entry-stamped confidence and size bucket. Telemetry, never a gate."""
+    """Verified paper round trips and decision-time forecast reliability."""
     try:
-        from backend.services.adaptive_learning import calibration_report
+        from backend.services.paper_intelligence import calibration as calibration_report
 
         data = await asyncio.to_thread(calibration_report, os.getenv("TRADING_DB_PATH", DATABASE_PATH))
         return {"success": True, "data": data}

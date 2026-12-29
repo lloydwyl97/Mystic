@@ -367,6 +367,8 @@ def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float)
         base = {
             "id": r["opportunity"],
             "symbol": sym,
+            "setup": r["setup"],
+            "regime": meta.get("regime_primary"),
             "engine": eng,
             "decision": decision,
             "label": label,
@@ -422,6 +424,8 @@ def collect(paper: sqlite3.Connection, market: sqlite3.Connection, as_of: float)
             row = {
                 "id": r["opportunity"],
                 "symbol": sym,
+                "setup": r["setup"],
+                "regime": meta.get("regime_primary"),
                 "engine": eng,
                 "decision": max(clocks[1], clocks[2]),
                 "label": clocks[3],
@@ -711,11 +715,22 @@ def sequential_observed_cohort(rows: list[dict], prediction: str, principal: flo
 
 
 def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_since: float | None = None) -> dict:
+    from backend.services.autonomous_research.paper_policy_review import buy_hold_marks, review
+
     with closing(_open(paper_path)) as paper, closing(_open(market_path)) as market:
         paper.execute("BEGIN")
         principal = float(paper.execute("SELECT principal FROM paper_account WHERE id=1").fetchone()[0])
         cohorts, rejects = collect(paper, market, as_of)
         followthrough = evaluate_exit_followthrough(paper, market, cohorts, as_of)
+        starts = [r["decision"] for heads in cohorts.values() for r in heads["BUY_actual"]
+                  if prospective_since is None or r["decision"] >= prospective_since]
+        start = prospective_since if prospective_since is not None else min(starts, default=None)
+        benchmark = None
+        if start is not None and market.execute(
+            "SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_book_tape'"
+        ).fetchone():
+            benchmark = buy_hold_marks(market, start, as_of, principal)
+
     report, scored_actual, scored_fresh_actual, prospective = {}, [], [], {}
     for engine, heads in cohorts.items():
         report[engine] = {}
@@ -743,6 +758,8 @@ def evaluate(paper_path: Path, market_path: Path, as_of: float, prospective_sinc
         "prospective_qualification": "frozen evaluator; fresh decisions only; fixed UTC-day start training cutoff; matured observed cohorts, not full-policy prospective P&L",
         "prospective_per_engine": prospective if prospective_since is not None else None,
         "early_sell_followthrough": followthrough,
+        "buy_hold_marks": benchmark,
+        "residual_review": review(cohorts, principal, reserved_from=prospective_since),
         "rejects": rejects,
         "per_engine": report,
         "observed_entry_cohort_account": {k: sequential_observed_cohort(scored_actual, k, principal) for k in ("incumbent", "base", "calibrated", "past_mean", "always", "cash")},

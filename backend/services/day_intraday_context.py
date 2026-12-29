@@ -39,30 +39,38 @@ def _closed_1m(db_path: str, symbol: str, *, as_of: float, limit: int) -> list[t
     return [(float(bar[0]), float(bar[4]), float(bar[5])) for bar in bars]
 
 
-def _horizon_return(closes: list[float], minutes: int) -> float | None:
-    if len(closes) <= minutes or closes[-1 - minutes] <= 0 or closes[-1] <= 0:
-        return None
-    return (closes[-1] - closes[-1 - minutes]) / closes[-1 - minutes]
+def _window_returns(bars, end):
+    # Match both markets on the same closed UTC minute. Missing endpoints
+    # cannot be replaced with older prices just because a row is available.
+    prices = {int(t): _finite(price) for t, price, _ in bars}
+    last = prices.get(end)
+    out = {}
+    for name, minutes in HORIZONS_MIN:
+        first = prices.get(end - minutes * 60)
+        out[name] = (last - first) / first if last and last > 0 and first and first > 0 else None
+    return out
 
 
 def read_day_intraday_context(db_path: str, symbol: str, *, as_of: float) -> dict[str, Any]:
     """Return closed-bar multi-hour context for one DAY symbol."""
     bars = _closed_1m(db_path, symbol, as_of=as_of, limit=1500)
-    btc = bars if symbol == "BTCUSDT" else _closed_1m(db_path, "BTCUSDT", as_of=as_of, limit=1500)
-    closes = [row[1] for row in bars]
-    volumes = [row[2] for row in bars]
-    btc_closes = [row[1] for row in btc]
-    horizons = {name: _horizon_return(closes, minutes) for name, minutes in HORIZONS_MIN}
-    btc_horizons = {name: _horizon_return(btc_closes, minutes) for name, minutes in HORIZONS_MIN}
+    leader = symbol.upper().replace("/", "").replace("-", "") in ("BTC", "BTCUSDT")
+    btc = bars if leader else _closed_1m(db_path, "BTCUSDT", as_of=as_of, limit=1500)
+    end = int(as_of // 60) * 60 - 60
+    horizons = _window_returns(bars, end)
+    btc_horizons = horizons.copy() if leader else _window_returns(btc, end)
+    volumes = {int(t): _finite(v) for t, _, v in bars if end - 86400 < t <= end and t % 60 == 0}
     rel = {}
     for name, _minutes in HORIZONS_MIN:
         if horizons[name] is None or btc_horizons[name] is None:
             rel[name] = None
         else:
             rel[name] = float(horizons[name]) - float(btc_horizons[name])
-    vol_recent = sum(volumes[-60:]) if len(volumes) >= 60 else None
-    vol_day = (sum(volumes[-1440:]) / 24.0) if len(volumes) >= 1440 else None
-    participation = None if not vol_recent or not vol_day else vol_recent / vol_day
+    participation = None
+    if len(volumes) == 1440 and all(v is not None and v >= 0 for v in volumes.values()):
+        total = sum(volumes.values())
+        if total:
+            participation = 24 * sum(v for t, v in volumes.items() if t > end - 3600) / total
     ret_1h = horizons["1h"]
     ret_4h = horizons["4h"]
     ret_12h = horizons["12h"]
@@ -82,7 +90,7 @@ def read_day_intraday_context(db_path: str, symbol: str, *, as_of: float) -> dic
         "established_trend": established,
         "trend_exhaustion": exhausted,
         "reversal": reversal,
-        "btc_leadership": bool(symbol != "BTCUSDT" and (btc_horizons.get("1h") or 0) > 0 and (rel.get("1h") or 0) < 0),
+        "btc_leadership": bool(not leader and (btc_horizons.get("1h") or 0) > 0 and (rel.get("1h") or 0) < 0),
     }
 
 
@@ -148,8 +156,10 @@ def forecast_calibration_adjustment(paper_path: str, setup: str, *, before: floa
         rows = conn.execute(
             """
             SELECT forecast_error FROM paper_forecast_error_log
-            WHERE setup=? AND closed_at<? AND forecast_error IS NOT NULL
-            ORDER BY closed_at DESC LIMIT ?
+            WHERE engine_id='DAY_V2' AND setup=? AND closed_at<? AND forecast_error IS NOT NULL
+              AND outcome_source='PAPER_BROKER_CONFIRMED' AND forecast_lineage='paired_decision_time'
+              AND predicted_net IS NOT NULL
+            ORDER BY closed_at DESC, opportunity DESC LIMIT ?
             """,
             (str(setup), float(before), int(limit)),
         ).fetchall()

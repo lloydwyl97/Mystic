@@ -1483,6 +1483,7 @@ def get_counterfactual_forecast_adjustment(
             ).fetchall()
             ferrs = [float(r[0]) for r in rows if r[0] is not None and math.isfinite(float(r[0]))]
             meta["confirmed_samples"] = len(rows)
+            meta["paired_error_samples"] = len(ferrs)
             if len(ferrs) >= 3:
                 mean_err = sum(ferrs) / len(ferrs)
                 meta["mean_forecast_error"] = round(mean_err, 6)

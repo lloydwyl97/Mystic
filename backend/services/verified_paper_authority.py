@@ -144,6 +144,25 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
                 (now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp(),),
             )
         }
+        rounds = None
+        if db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='paper_execution_chain'").fetchone():
+            rounds = dict(db.execute("""
+                SELECT count(*) AS closed,coalesce(sum(net>0),0) AS wins,
+                       coalesce(sum(net<0),0) AS losses,coalesce(sum(net=0),0) AS flat
+                FROM (
+                    SELECT c.opportunity,sum(t.pnl) net
+                    FROM paper_execution_chain c JOIN paper_trades t
+                      ON t.opportunity=c.opportunity AND t.engine_id=c.engine_id AND t.symbol=c.symbol
+                    WHERE c.chain_status='ROUND_TRIP_CLOSED' AND t.side='SELL' AND t.mode='paper'
+                      AND t.is_synthetic=0 AND t.counts_toward_realized=1
+                    GROUP BY c.opportunity HAVING count(t.pnl)=count(*)
+                )
+            """).fetchone())
+            # Historical ledgers can have fills and no chain records at all.
+            if sells and not rounds["closed"] and not db.execute(
+                "SELECT 1 FROM paper_execution_chain LIMIT 1"
+            ).fetchone():
+                rounds = None
         recent = [
             {**dict(row), "book": "verified_paper"}
             for row in db.execute(
@@ -212,6 +231,7 @@ def read_verified_paper_view(market_path: str | Path) -> dict[str, Any] | None:
         "drawdown_fraction": drawdown,
         "buys": buys,
         "sells": sells,
+        "round_trips": rounds,
         "winning_sells": wins,
         "losing_sells": sells - wins,
         **current_code,
@@ -565,7 +585,8 @@ def apply_status_authority(payload: dict[str, Any], market_path: str | Path) -> 
     payload["authoritative_book"] = "verified_paper"
     payload["buys"] = view["buys"]
     payload["sells"] = view["sells"]
-    payload["closed_trades"] = view["sells"]
+    payload["closed_trades"] = (view.get("round_trips") or {}).get("closed", view["sells"])
+    payload["trade_count_basis"] = "round_trips" if view.get("round_trips") else "sell_fills"
     equity = float(view["total_equity"])
     cash = float(view["cash_balance"])
     positions_value = float(view["positions_value"])
@@ -704,9 +725,10 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
     snapshot["operator"] = operator
     performance = dict(snapshot.get("performance") or {})
     block = dict(performance.get("performance") or {})
-    wins = view["winning_sells"]
-    losses = view["losing_sells"]
-    closed = wins + losses
+    rounds = view.get("round_trips")
+    wins = rounds["wins"] if rounds else view["winning_sells"]
+    losses = rounds["losses"] if rounds else view["losing_sells"]
+    closed = rounds["closed"] if rounds else wins + losses
     block.update(
         {
             "realized_pnl": view["realized_pnl"],
@@ -716,7 +738,10 @@ def apply_dashboard_authority(snapshot: dict[str, Any], market_path: str | Path)
             "principal": view["principal"],
             "cash_balance": view["cash_balance"],
             "positions_value": view["positions_value"],
-            "total_trades": view["sells"],
+            "total_trades": closed,
+            "sells": view["sells"],
+            "flat_trades": rounds["flat"] if rounds else None,
+            "trade_count_basis": "round_trips" if rounds else "sell_fills",
             "winning_trades": wins,
             "losing_trades": losses,
             "win_rate": (wins / closed * 100.0) if closed else 0.0,
@@ -757,8 +782,9 @@ def apply_performance_authority(payload: dict[str, Any], market_path: str | Path
     out["legacy_trades"] = out.get("trades")
     out["legacy_pnl_presentation"] = out.get("pnl_presentation")
     out["pnl_presentation"] = _paper_presentation(view)
-    closed = int(view["sells"])
-    wins = int(view["winning_sells"])
+    rounds = view.get("round_trips")
+    closed = int(rounds["closed"] if rounds else view["sells"])
+    wins = int(rounds["wins"] if rounds else view["winning_sells"])
     equity = float(view["total_equity"])
     cash = float(view["cash_balance"])
     positions = float(view["positions_value"])
@@ -773,14 +799,16 @@ def apply_performance_authority(payload: dict[str, Any], market_path: str | Path
         "total_pnl": realized + unrealized,
         "total_trades": closed,
         "winning_trades": wins,
-        "losing_trades": int(view["losing_sells"]),
+        "losing_trades": int(rounds["losses"] if rounds else view["losing_sells"]),
+        "flat_trades": int(rounds["flat"]) if rounds else None,
+        "trade_count_basis": "round_trips" if rounds else "sell_fills",
         "win_rate": (wins / closed * 100.0) if closed else 0.0,
         "total_equity": equity,
         "principal": principal,
         "cash_balance": cash,
         "positions_value": positions,
         "buys": int(view["buys"]),
-        "sells": closed,
+        "sells": int(view["sells"]),
     }
     out["canonical_source"] = "verified_paper"
     out["accounting_check"] = {

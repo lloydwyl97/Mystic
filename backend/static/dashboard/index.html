@@ -139,7 +139,7 @@
         </section>
 
         <section class="widget widget--full" id="adaptive-state-widget" aria-label="Current adaptive learning state">
-            <h2 class="widget__title">Adaptive learning state <span id="adaptive-state-note" style="font-size:0.8em;font-weight:normal;color:var(--muted,#888);"></span></h2>
+            <h2 class="widget__title">Adaptive learning state · model diagnostics <span id="adaptive-state-note" style="font-size:0.8em;font-weight:normal;color:var(--muted,#888);"></span></h2>
             <p class="widget__subtitle">DAY entry edge is ENTRY_POLICY_VALUE_V3, the causal state-conditioned expected deployed-policy net. Continuation value is the open-position hold terminal and is not the entry edge. SCALP keeps its own edge. Confidence and sample count decay with age so stale evidence fades.</p>
             <div class="widget__table-wrap">
                 <table class="data-table">
@@ -147,6 +147,27 @@
                     <tbody id="adaptive-state-body"><tr><td colspan="11">--</td></tr></tbody>
                 </table>
             </div>
+            <div class="widget__subtitle" style="margin:16px 0 8px">
+                <label for="verified-evidence-group">Live paper simulation · Group results by </label>
+                <select id="verified-evidence-group">
+                    <option value="symbol">Coin</option><option value="setup">Entry setup</option>
+                    <option value="exit">Exit reason</option><option value="regime">Market regime</option>
+                    <option value="version">Entry release</option><option value="size">Filled size vs base</option>
+                    <option value="forecast_sign">Forecast direction</option><option value="uncertainty">Prediction error vs uncertainty</option>
+                </select>
+            </div>
+            <div class="widget__table-wrap" style="overflow-x:auto">
+                <table class="data-table" aria-label="Verified paper decision outcomes">
+                    <thead><tr><th>Group</th><th>Closed</th><th>Sell fills</th><th>Wins</th><th>Net</th><th>Fees included</th>
+                    <th>Profit factor</th><th>Paired</th><th>Forecast</th><th>Actual</th><th>Mean abs. error</th>
+                    <th>Hold delta</th><th>Holds</th><th>Buy slippage</th><th>Quotes</th></tr></thead>
+                    <tbody id="verified-evidence-body"></tbody>
+                </table>
+            </div>
+            <p class="widget__subtitle">Returns in basis points (100 bp = 1%). Forecast and actual use matching entries only.
+            Hold delta compares final net return with the first hold mark, an estimate. Buy slippage measures fill price above the quoted ask.
+            Partial sells count once per closed position. A dash means unavailable.</p>
+            <div id="verified-evidence-detail"></div>
             <p class="widget__subtitle" id="adaptive-calibration-note" style="margin-top:8px;">Calibration: --</p>
             <p class="widget__subtitle" id="adaptive-abstention-note" style="margin-top:8px;">Abstention: --</p>
         </section>
@@ -826,6 +847,6 @@
     </div>
 
     <script src="vendor/chart.umd.min.js?v=4.4.1"></script>
-    <script src="app.js?v=69"></script>
+    <script src="app.js?v=70"></script>
 </body>
 </html>

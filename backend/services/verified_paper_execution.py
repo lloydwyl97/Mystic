@@ -470,6 +470,47 @@ def _trade_code_sha(db) -> str:
     return current_paper_code_sha()
 
 
+def _entry_vector(raw, keys):
+    """A partial or damaged receipt must never become a zero-filled training vector."""
+    if not isinstance(raw, dict):
+        return None
+    try:
+        values = tuple(float(raw[k]) for k in keys)
+    except (KeyError, ValueError, TypeError, OverflowError):
+        return None
+    return values if all(math.isfinite(x) for x in values) else None
+
+
+def _entry_receipts(db, before, sha):
+    # Use only feature snapshots recorded with the original priority, before
+    # the first BUY. Later training-row repairs cannot alter these inputs.
+    try:
+        rows = db.execute("""
+            SELECT c.opportunity,c.engine_id,c.symbol,c.model_digest,c.prediction_id,
+                   p.forecasts_json
+            FROM paper_execution_chain c
+            JOIN paper_entry_priority p ON p.engine_id=c.engine_id AND p.decision_at=c.decision_at
+            JOIN paper_trades b ON b.id=c.entry_fill_id AND b.opportunity=c.opportunity
+              AND b.engine_id=c.engine_id AND b.symbol=c.symbol
+            WHERE c.chain_status='ROUND_TRIP_CLOSED' AND c.closed_at<?
+              AND b.code_sha=? AND b.mode='paper' AND b.is_synthetic=0 AND b.side='BUY'
+              AND c.decision_at<=p.recorded_at AND p.recorded_at<=b.filled
+        """, (before, sha))
+    except sqlite3.OperationalError:
+        return {}
+    receipts = {}
+    for opp, engine, symbol, digest, prediction, raw in rows:
+        try:
+            meta = json.loads(raw).get(opp)
+        except (ValueError, TypeError, AttributeError):
+            continue
+        if not isinstance(meta, dict) or not digest or meta.get("model_digest") != digest:
+            continue
+        if prediction and meta.get("prediction_id") == prediction:
+            receipts[opp, engine, symbol] = meta
+    return receipts
+
+
 def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path: Path | None = None) -> list[dict]:
     """Read-only scan of completed paper round-trips closed strictly before `before`."""
     if paper_path is None or not paper_path.is_file():
@@ -493,7 +534,16 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
             trade_cols = {r[1] for r in db.execute("PRAGMA table_info(paper_trades)")}
             sha_sql = ", code_sha" if "code_sha" in trade_cols else ", NULL"
             current_sha = current_paper_code_sha()
-            for leg in db.execute(f"SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup{sha_sql} FROM paper_trades ORDER BY filled, id"):
+            receipts = _entry_receipts(db, before, current_sha)
+            conditions = []
+            if "mode" in trade_cols:
+                conditions.append("mode='paper'")
+            if "is_synthetic" in trade_cols:
+                conditions.append("is_synthetic=0")
+            if "counts_toward_realized" in trade_cols:
+                conditions.append("(side='BUY' OR counts_toward_realized=1)")
+            where = " WHERE " + " AND ".join(conditions) if conditions else ""
+            for leg in db.execute(f"SELECT opportunity, side, quantity, price, fee, filled, pnl, engine_id, symbol, setup{sha_sql} FROM paper_trades{where} ORDER BY filled, id"):
                 fills.setdefault(str(leg[0]), []).append(tuple(leg))
             from backend.services.paper_position_management import STRUCTURE_SETUPS, counts_for_fixed_horizon
 
@@ -502,6 +552,10 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                 opp = str(drow[0])
                 legs = fills.get(opp) or []
                 if len(legs) < 2 or legs[0][1] != "BUY":
+                    continue
+                if any(x[7:10] != tuple(drow[1:4]) or x[1] != "SELL" for x in legs[1:]):
+                    continue
+                if legs[0][7:10] != tuple(drow[1:4]):
                     continue
                 buy_sha = str(legs[0][10] or "") if len(legs[0]) > 10 else ""
                 if buy_sha != current_sha:
@@ -570,6 +624,7 @@ def _closed_paper_roundtrips(paper_path: Path | None, before: float, market_path
                         "price_basis": price_basis,
                         "horizon_counterfactual_net": horizon_net,
                         "horizon_price_basis": horizon_basis,
+                        "entry_receipt": receipts.get((opp, drow[1], drow[2])) or {},
                     }
                 )
     except (sqlite3.Error, TypeError, ValueError):
@@ -802,6 +857,14 @@ def _inline_causal_paper_models(
     combined_scales = _BASE_SCALES + MTF_CONTEXT_SCALES
     ridge_val = float(FROZEN_SPEC["ridge_lambda"]) * 2.5
     cost_val = float(FROZEN_SPEC["training_cost_bps"]) / 1e4
+    mtf_keys = tuple(str(i) for i in range(len(MTF_CONTEXT_SCALES)))
+    recorded = {}
+    for rt in closed_roundtrips:
+        receipt = rt.get("entry_receipt") or {}
+        recorded[rt["opportunity"]] = (
+            _entry_vector(receipt.get("training_features"), base_keys),
+            _entry_vector(receipt.get("training_mtf"), mtf_keys),
+        )
     bars_1m = {}
     mtf_by_grid: dict[int, dict[str, dict]] = {}
     resolved_mkt = ""
@@ -813,7 +876,11 @@ def _inline_causal_paper_models(
             st_info = mp.stat()
             resolved_mkt = str(mp)
             mkt_ino = int(st_info.st_ino)
-            uncached_rts = [r for r in closed_roundtrips if r["decision_at"] > 0 and (resolved_mkt, mkt_ino, str(r["opportunity"]), round(r["decision_at"])) not in _RT_FEATURE_CACHE]
+            uncached_rts = [
+                r for r in closed_roundtrips if r["decision_at"] > 0
+                and None in recorded[r["opportunity"]]
+                and (resolved_mkt, mkt_ino, str(r["opportunity"]), round(r["decision_at"])) not in _RT_FEATURE_CACHE
+            ]
             need_sig_bars = any(not (isinstance(getattr(s, "frozen_features", None), dict) and all(k in s.frozen_features for k in base_keys)) for s in signals)
             if uncached_rts or need_sig_bars:
                 with _connect(mp, read_only=True) as mdb:
@@ -870,6 +937,8 @@ def _inline_causal_paper_models(
                 if len(_RT_FEATURE_CACHE) > 8192:
                     _RT_FEATURE_CACHE.clear()
                 _RT_FEATURE_CACHE[cache_key] = (bx, mx)
+        saved_bx, saved_mx = recorded[rt["opportunity"]]
+        bx, mx = saved_bx or bx, saved_mx or mx
         sp = _get_strat_post(st)
         sp.update(bx + mx, float(rt["net_return"]))
         strat_ids[st].append(rt["opportunity"])
@@ -1080,7 +1149,11 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
                 posterior_est = float(mtf_est) if len(train_ids) > 0 else float(model.get("engine_mtf_estimate") or mtf_est)
             # Fold any paper trades that closed after `sealed_at` and strictly before `decision`
             known_ids = set(train_ids)
-            fresh_rts = [r for r in closed_rts if r["strategy"] == strategy and r["opportunity"] not in known_ids]
+            fresh_rts = [
+                r for r in closed_rts
+                if r["engine_id"] == eng_id and r["strategy"] == strategy
+                and r["opportunity"] not in known_ids and sealed_at < r["closed_at"] < decision
+            ]
             for fr in fresh_rts:
                 step_w = 1.0 / (len(train_ids) + 6.0)
                 posterior_est = (1.0 - step_w) * posterior_est + step_w * float(fr["net_return"])
@@ -1154,6 +1227,8 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
 
         entry_audit = {
             "prediction_id": pred_id,
+            "training_features": getattr(sig, "frozen_features", None) if isinstance(getattr(sig, "frozen_features", None), dict) else None,
+            "training_mtf": {str(i): x for i, x in enumerate((sealed_mtf or {}).get("vector") or [])},
             "expected_net": expected_net,
             "day_context_tilt": context_tilt,
             "forecast_calibration_adjustment": calibration_adj,
@@ -1166,7 +1241,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
             "regime_adjustment": regime_adj,
             "regime_primary": getattr(regime_snap, "primary_label", None),
             "counterfactual_adjustment": cf_adj,
-            "confirmed_forecast_error_samples": int(cf_meta.get("confirmed_samples") or 0),
+            "confirmed_forecast_error_samples": int(cf_meta.get("paired_error_samples") or 0),
             "confirmed_contribution": float(cf_meta.get("confirmed_contribution") or 0.0),
             "counterfactual_samples": int(cf_meta.get("counterfactual_samples") or 0),
             "counterfactual_contribution": float(cf_meta.get("counterfactual_contribution") or 0.0),
@@ -1744,6 +1819,7 @@ class VerifiedPaper:
         if not result and is_symbol_on_verified_cooldown(str(self.path), engine, sig.symbol, now_ts=now, mode="paper"):
             result = "PAPER_VERIFIED_COOLDOWN"
         fill = None
+        sizing_context = {}
         if not result and not allow_orders:
             result = "EVALUATED_AFTER_ORDER_WINDOW"
         if not result:
@@ -1758,6 +1834,7 @@ class VerifiedPaper:
                         return self._budget(db, positions, engine, sig.symbol, ask, sig.atr_15m, filters, cfg)
 
                 qty, budget = await asyncio.to_thread(_read_budget)
+                base_qty = qty
                 if engine == DAY and not self.structural:
                     expected_net = _stored_adaptive_expected_net(self.path, engine, sig)
                     if expected_net is not None and ask > 0:
@@ -1771,6 +1848,11 @@ class VerifiedPaper:
                             if sized * ask < min_notional:
                                 sized = qty
                         qty = sized
+                sizing_context = {
+                    "decision_ask": ask, "ask_age_seconds": age, "available_budget": budget,
+                    "requested_qty": qty, "base_qty": base_qty,
+                    "requested_size_ratio": qty / base_qty if base_qty > 0 else None,
+                }
                 if qty * ask < max(10, filters.min_notional):
                     result = "PAPER_BELOW_MINIMUM"
                 else:
@@ -1847,6 +1929,13 @@ class VerifiedPaper:
                     if pr_meta:
                         for f_key in (
                             "expected_net",
+                            "predictive_sd",
+                            "n",
+                            "mtf_live_adjustment",
+                            "confirmed_forecast_error_samples",
+                            "confirmed_contribution",
+                            "counterfactual_contribution",
+                            "hold_learning_contribution",
                             "posterior_estimate",
                             "continuation_advantage",
                             "continuation_rank_pull",
@@ -1875,6 +1964,7 @@ class VerifiedPaper:
             frozen = getattr(sig, "frozen_features", None)
             if isinstance(frozen, dict) and frozen:
                 entry_ctx_dict["frozen_features"] = dict(frozen)
+            entry_ctx_dict.update(sizing_context)
             entry_ctx_dict["setup"] = sig.setup
             entry_ctx_dict["atr_15m"] = float(getattr(sig, "atr_15m", 0.0) or 0.0)
             flow = _entry_flow_bar(self.market, sig.symbol, float(sig.bar_close_ts or now))
