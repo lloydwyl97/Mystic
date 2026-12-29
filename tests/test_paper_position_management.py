@@ -608,6 +608,43 @@ def test_early_trend_requires_green_reclaim_bar(tmp_path) -> None:
     assert discovery_day_signals(str(market), red_bar, now_ts=red_bar + 61) == []
 
 
+def test_early_trend_requires_developing_multihour_trend(tmp_path, monkeypatch) -> None:
+    from datetime import datetime, timezone
+
+    from backend.services.paper_position_management import discovery_day_signals
+
+    start = 1_700_000_000
+    market = tmp_path / "early-down.db"
+    rows = []
+
+    def _add(ts: int, open_: float, close: float, vol: float) -> None:
+        iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+        high = max(open_, close) + 0.05
+        low = min(open_, close) - 0.05
+        rows.append((iso, "ETH-USDT", "1m", open_, high, low, close, vol))
+
+    px = 103.5
+    for i in range(80):
+        _add(start + i * 60, px, px - 0.04, 9.0)
+        px -= 0.04
+    for i in range(50):
+        _add(start + (80 + i) * 60, 100.0, 100.0, 8.0)
+    px = 100.10
+    for i in range(10):
+        _add(start + (130 + i) * 60, px, px + 0.08, 20.0)
+        px += 0.08
+    with sqlite3.connect(market) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
+    last_bar = start + 139 * 60
+
+    def _down(_path, _symbol, *, as_of):
+        return {"horizons": {"1h": -0.01, "4h": -0.02}, "developing_trend": False}
+
+    monkeypatch.setattr("backend.services.day_intraday_context.read_day_intraday_context", _down)
+    assert discovery_day_signals(str(market), last_bar, now_ts=last_bar + 61) == []
+
+
 def test_structure_fill_rejects_red_bar_and_high_chase() -> None:
     from backend.services.paper_position_management import _structure_fill_still_valid
 

@@ -556,6 +556,12 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
             # reclaim used by structured pullback, plus a positive 5m response.
             if not minute_bar_reclaimed(bars) or float(found.get("ret_5") or 0.0) <= 0.0:
                 continue
+            from backend.services.day_intraday_context import read_day_intraday_context
+
+            context = read_day_intraday_context(market_path, symbol, as_of=moment)
+            horizons = context.get("horizons") or {}
+            if horizons.get("1h") is not None and horizons.get("4h") is not None and not context.get("developing_trend"):
+                continue
         price = float(found.get("price") or bars[-1]["close"])
         width = float(found.get("atr") or atr or 0.0)
         if price <= 0 or width <= 0:

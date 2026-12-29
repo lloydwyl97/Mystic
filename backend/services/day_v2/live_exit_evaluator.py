@@ -11,9 +11,10 @@ Exit priority:
        structure setups use max(3x 15m ATR, anchor distance plus one ATR).
     2. WINNER_PROTECTION — an armed runner_stop sells when price trades through it.
     3. LEARNED_CONTINUATION — a finite terminal net worse than liquidation sells.
-       A missing terminal holds.
+       A missing terminal holds. An equal terminal holds.
     4. STRUCTURAL_INVALIDATION — after the existing closed-bar confirmation,
-       price below the entry anchor sells.
+       price below the entry anchor sells only when the learned terminal is
+       missing or no longer better than liquidation.
     5. Maximum hold — 60 minutes for verified lead-lag, 300 minutes for
        structure setups. There is no minimum hold.
 """
@@ -269,7 +270,8 @@ def _managed_day_sell(
     unrealized_net = (current_price - entry_price) / entry_price - float(estimated_roundtrip_cost or 0.0)
     from backend.services.adaptive_learning import learned_hold_or_exit
 
-    if learned_hold_or_exit(expected_terminal_net=expected_terminal_net, unrealized_net=unrealized_net) == "exit":
+    learned = learned_hold_or_exit(expected_terminal_net=expected_terminal_net, unrealized_net=unrealized_net)
+    if learned == "exit":
         return {
             "action": "sell",
             "reason": "DAY_V2_LEARNED_CONTINUATION",
@@ -277,7 +279,8 @@ def _managed_day_sell(
             "detail": f"unrealized={unrealized_net:.6f} terminal={float(expected_terminal_net):.6f}",
         }
     bars_held = int(hold_minutes / 15.0)
-    if structural_anchor > 0 and current_price < structural_anchor and bars_held >= DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED:
+    terminal_still_holds = expected_terminal_net is not None and learned == "hold"
+    if structural_anchor > 0 and current_price < structural_anchor and bars_held >= DAY_V2_STRUCTURAL_INVALIDATION_BARS_CLOSED and not terminal_still_holds:
         return {
             "action": "sell",
             "reason": "DAY_V2_STRUCTURAL_INVALIDATION",

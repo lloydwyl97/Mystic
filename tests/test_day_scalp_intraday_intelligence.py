@@ -58,6 +58,71 @@ def test_day_context_reads_closed_multihour_returns(tmp_path):
     assert abs(day_context_rank_tilt(ctx)) <= 0.003
 
 
+def test_preserved_terminal_equal_to_net_does_not_sell_a_winner():
+    from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
+
+    entry = 1540.64
+    mark = 1545.0386923076924
+    cost = 0.0003991512018981956
+    unrealized = (mark - entry) / entry - cost
+    held = evaluate_day_v2_exit(
+        engine_id="DAY_V2",
+        entry_price=entry,
+        current_price=mark,
+        bar_low=mark,
+        highest_price=1546.1,
+        atr_at_entry=4.0,
+        structural_anchor=1530.0,
+        target_price=1555.0,
+        entry_time=1_798_477_000.0,
+        estimated_roundtrip_cost=cost,
+        setup="STRUCTURED_PULLBACK_RECLAIM",
+        atr_1h_at_entry=10.0,
+        expected_terminal_net=unrealized,
+        now=1_798_477_000.0 + 50 * 60,
+    )
+    assert held is None
+
+
+def test_structural_invalidation_waits_when_learned_terminal_still_holds():
+    from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
+
+    now = 1_800_000_000.0
+    held = evaluate_day_v2_exit(
+        engine_id="DAY_V2",
+        entry_price=100.0,
+        current_price=98.4,
+        bar_low=98.4,
+        highest_price=100.4,
+        atr_at_entry=0.4,
+        structural_anchor=98.5,
+        target_price=103.0,
+        entry_time=now - 50 * 60,
+        estimated_roundtrip_cost=0.00066,
+        setup="EARLY_TREND_CONTINUATION",
+        atr_1h_at_entry=1.0,
+        expected_terminal_net=0.002,
+        now=now,
+    )
+    assert held is None
+    sold = evaluate_day_v2_exit(
+        engine_id="DAY_V2",
+        entry_price=100.0,
+        current_price=98.4,
+        bar_low=98.4,
+        highest_price=100.4,
+        atr_at_entry=0.4,
+        structural_anchor=98.5,
+        target_price=103.0,
+        entry_time=now - 50 * 60,
+        estimated_roundtrip_cost=0.00066,
+        setup="EARLY_TREND_CONTINUATION",
+        atr_1h_at_entry=1.0,
+        now=now,
+    )
+    assert sold is not None and sold["reason"] == "DAY_V2_STRUCTURAL_INVALIDATION"
+
+
 def test_profitable_multihour_hold_is_not_cut_by_weaker_terminal():
     context = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
     assert day_multihour_hold_terminal(context, unrealized_net=0.004, terminal=0.001) == 0.004

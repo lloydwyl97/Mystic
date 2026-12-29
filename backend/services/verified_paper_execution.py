@@ -1800,6 +1800,7 @@ class VerifiedPaper:
                             "day_context_tilt",
                             "forecast_calibration_adjustment",
                             "day_size_mult",
+                            "day_intraday_context",
                         ):
                             if f_key in pr_meta and f_key not in entry_ctx_dict:
                                 entry_ctx_dict[f_key] = pr_meta[f_key]
@@ -2078,7 +2079,10 @@ class VerifiedPaper:
         atr_1h = float(state["atr_1h"] or 0.0) if managed else 0.0
         anchor = float(state["anchor"] or 0.0) if managed else 0.0
         objective = float(state["objective"] or 0.0) if managed else 0.0
-        unrealized = (mark / price - 1.0 - cost) if price > 0 else 0.0
+        # Same subtraction form as evaluate_day_v2_exit. The division form can
+        # sit a few ulps lower, and a preserved terminal set equal to that net
+        # then sells on the next comparison.
+        unrealized = ((mark - price) / price - cost) if price > 0 else 0.0
         terminal = None
         if managed:
             terminal = await asyncio.to_thread(
