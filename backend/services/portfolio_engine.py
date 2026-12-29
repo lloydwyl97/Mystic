@@ -29465,7 +29465,7 @@ class PortfolioEngine:
         }
 
         def _sync_trades() -> tuple[list[Any], dict[str, int | float]]:
-            conn = sqlite3.connect(self.db_path, timeout=30.0)
+            conn = connect_ro(self.db_path, timeout_sec=3.0)
             try:
                 cur = conn.cursor()
                 cur.execute("PRAGMA table_info(paper_trades)")

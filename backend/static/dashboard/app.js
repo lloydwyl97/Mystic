@@ -1,10 +1,10 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 68;
+const DASHBOARD_VERSION = 69;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
 const SCALP_STATUS_TIMEOUT_MS = 30000;
-const CANONICAL_TIMEOUT_MS = 90000;
+const CANONICAL_TIMEOUT_MS = 120000;
 const SLOW_ENDPOINT_TIMEOUT_MS = 90000;
 const CANONICAL_ENDPOINT = {
     path: "/api/portfolio-engine/dashboard-canonical",

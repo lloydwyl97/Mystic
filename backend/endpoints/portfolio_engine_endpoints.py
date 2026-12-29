@@ -41,6 +41,7 @@ _sleeve_cutover_epoch_cache: int | None = None
 _DASHBOARD_CANONICAL_CACHE: dict[str, Any] = {"at": 0.0, "payload": None}
 _DASHBOARD_CANONICAL_TTL_SEC = 15.0
 _DASHBOARD_CANONICAL_LOCK = asyncio.Lock()
+_DASHBOARD_CANONICAL_REFRESH: asyncio.Task | None = None
 
 
 def _get_sleeve_cutover_epoch() -> int | None:
@@ -1774,17 +1775,9 @@ async def sync_from_paper_trading(_: None = Depends(require_admin_key)) -> dict[
         raise HTTPException(status_code=500, detail=str(e)) from e
 
 
-@router.get("/dashboard-canonical")
-async def get_dashboard_canonical() -> dict[str, Any]:
-    """
-    Single coherent snapshot for the dashboard: positions, sleeves, PnL, risk, trades, scoreboard, daily stats.
-    All panels should use this path to avoid split-brain between SQLite rows and empty engine memory.
-    """
+async def _refresh_dashboard_canonical() -> dict[str, Any]:
+    """Rebuild the dashboard snapshot. Callers with a cached payload must not wait on this."""
     cached = _DASHBOARD_CANONICAL_CACHE.get("payload")
-    if cached and (time.time() - float(_DASHBOARD_CANONICAL_CACHE.get("at") or 0.0)) < _DASHBOARD_CANONICAL_TTL_SEC:
-        return cached
-    if _DASHBOARD_CANONICAL_LOCK.locked() and cached:
-        return cached
     async with _DASHBOARD_CANONICAL_LOCK:
         cached = _DASHBOARD_CANONICAL_CACHE.get("payload")
         if cached and (time.time() - float(_DASHBOARD_CANONICAL_CACHE.get("at") or 0.0)) < _DASHBOARD_CANONICAL_TTL_SEC:
@@ -1821,6 +1814,30 @@ async def get_dashboard_canonical() -> dict[str, Any]:
                 return cached
             logger.exception("Error building dashboard canonical snapshot: %s", e)
             raise HTTPException(status_code=500, detail=str(e)) from e
+
+
+def _schedule_dashboard_canonical_refresh() -> None:
+    global _DASHBOARD_CANONICAL_REFRESH
+    task = _DASHBOARD_CANONICAL_REFRESH
+    if task is not None and not task.done():
+        return
+    _DASHBOARD_CANONICAL_REFRESH = asyncio.create_task(_refresh_dashboard_canonical())
+
+
+@router.get("/dashboard-canonical")
+async def get_dashboard_canonical() -> dict[str, Any]:
+    """
+    Single coherent snapshot for the dashboard: positions, sleeves, PnL, risk, trades, scoreboard, daily stats.
+    All panels should use this path to avoid split-brain between SQLite rows and empty engine memory.
+    A stale cached snapshot is returned immediately so a slow rebuild cannot trip the dashboard timeout.
+    """
+    cached = _DASHBOARD_CANONICAL_CACHE.get("payload")
+    if cached and (time.time() - float(_DASHBOARD_CANONICAL_CACHE.get("at") or 0.0)) < _DASHBOARD_CANONICAL_TTL_SEC:
+        return cached
+    if cached:
+        _schedule_dashboard_canonical_refresh()
+        return cached
+    return await _refresh_dashboard_canonical()
 
 
 @router.get("/market-data-readiness")

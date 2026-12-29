@@ -19,8 +19,10 @@ from backend.utils.sqlite_runtime import connect_ro, is_locked_error
 
 def test_dashboard_canonical_route_caches_recent_snapshots() -> None:
     source = inspect.getsource(portfolio_engine_endpoints.get_dashboard_canonical)
+    refresh = inspect.getsource(portfolio_engine_endpoints._refresh_dashboard_canonical)
     assert "_DASHBOARD_CANONICAL_TTL_SEC" in source
-    assert "_DASHBOARD_CANONICAL_LOCK" in source
+    assert "_schedule_dashboard_canonical_refresh" in source
+    assert "_DASHBOARD_CANONICAL_LOCK" in refresh
 
 
 def test_dashboard_canonical_does_not_block_on_live_mtm() -> None:
