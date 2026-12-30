@@ -1,5 +1,5 @@
 // Mystic Operator Console — dual-engine DAY + SCALP dashboard
-const DASHBOARD_VERSION = 72;
+const DASHBOARD_VERSION = 73;
 const REFRESH_MS = 90000;
 const CANONICAL_REFRESH_MS = 30000;
 const SECONDARY_POLL_MS = 3000;
@@ -3052,8 +3052,8 @@ function applyPerfDisplayContext(ctx) {
     }
     setMetric("analytics-equity", "$" + Number(ctx.total_equity).toFixed(2), "Ledger total equity via display-context");
     setMetric("analytics-cash", "$" + Number(ctx.cash_balance).toFixed(2), "Ledger cash via display-context");
-    setMetric("status-cash", "$" + Number(ctx.cash_balance).toFixed(2), "DAY cash via display-context");
-    setMetric("status-equity", "$" + Number(ctx.total_equity).toFixed(2), "DAY equity via display-context");
+    setMetric("status-cash", "$" + Number(ctx.cash_balance).toFixed(2), "Shared paper cash via display-context");
+    setMetric("status-equity", "$" + Number(ctx.total_equity).toFixed(2), "Shared paper equity via display-context");
     setMetric("analytics-trades", String(ctx.today_closed_sells), "Closed SELLs today (UTC) via display-context");
     setMetric("analytics-winrate", Number(ctx.today_win_rate_pct).toFixed(1) + "%", "Win rate today (UTC) via display-context");
     const ret = Number(ctx.lifetime_account_pnl_usd != null ? ctx.lifetime_account_pnl_usd : ctx.account_return_usd);

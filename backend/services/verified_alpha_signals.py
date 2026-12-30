@@ -58,8 +58,12 @@ DAY_ALT_15M_MIN_LAG = 0.0030
 DAY_LEAD_LAG_RESPONSE_MIN = 5
 
 SCALP_CRASH_60M_MAX_RET = -0.0300
-SCALP_BTC_5M_MIN_RET = 0.0050
+# Scalp-scale BTC impulse. 50 bp sat above the Binance.US 5m p99 and left SCALP idle.
+# The remaining lag still has to clear SCALP_ALT_5M_MIN_LAG and the honest round-trip cost.
+SCALP_BTC_5M_MIN_RET = 0.0025
 SCALP_ALT_5M_MIN_LAG = 0.0025
+SCALP_RECENT_VOLUME_BARS = 5
+DAY_RECENT_VOLUME_BARS = 15
 SCALP_LEAD_LAG_RESPONSE_MIN = 2
 LEAD_LAG_BETA_WINDOW = 60
 LEAD_LAG_BETA_MIN_PAIRS = 20
@@ -491,8 +495,8 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
             continue
         if (moment - (latest[0] + 60.0)) > MAX_BAR_CLOSE_STALE_SEC:
             continue
-        # Active print required on signal bar to prevent stale-quote mirage
-        if latest[5] <= 0.0:
+        # Day setups stay live if the last 15 minutes traded. One empty Binance.US minute is not a halt.
+        if sum(float(bar[5] or 0.0) for bar in alt_bars[-DAY_RECENT_VOLUME_BARS:]) <= 0.0:
             continue
         snap = _lead_lag_catchup(
             btc_bars,
@@ -569,7 +573,11 @@ def evaluate_scalp_scan(db_path: str, *, now_ts: float | None = None) -> dict[st
             row["reason"] = "STALE_CLOSED_BAR"
             evidence["symbols"][sym] = row
             continue
-        if latest[5] <= 0.0:
+        recent_volume = sum(float(bar[5] or 0.0) for bar in alt_bars[-SCALP_RECENT_VOLUME_BARS:])
+        row["recent_volume_5m"] = recent_volume
+        row["last_1m_volume"] = float(latest[5] or 0.0)
+        # Binance.US often prints an empty minute. A scalper stays live if the last 5 minutes traded.
+        if recent_volume <= 0.0:
             row["reason"] = "ZERO_VOLUME"
             evidence["symbols"][sym] = row
             continue
@@ -580,9 +588,15 @@ def evaluate_scalp_scan(db_path: str, *, now_ts: float | None = None) -> dict[st
         cand_list: list[VerifiedAlphaSignal] = []
         alt_ret60 = _aligned_return(alt_bars, 60)
         alt_ret5 = _aligned_return(alt_bars, 5)
+        alt_ret1 = _aligned_return(alt_bars, 1)
         row["alt_60m_ret"] = alt_ret60
         row["alt_5m_ret"] = alt_ret5
+        row["alt_1m_ret"] = alt_ret1
         row["btc_5m_ret"] = evidence["btc_5m_ret"]
+        row["btc_1m_ret"] = _aligned_return(btc_bars, 1)
+        if isinstance(frozen_feats, dict):
+            row["volume_ratio"] = frozen_feats.get("relvol")
+            row["realized_vol_30m"] = frozen_feats.get("vol30")
 
         if alt_ret60 is not None and alt_ret60 <= SCALP_CRASH_60M_MAX_RET:
             cand_list.append(
@@ -669,8 +683,10 @@ def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | N
     moment = float(now_ts if now_ts is not None else time.time())
     symbol = "BTCUSDT"
     bars = _load_closed_1m_bars(db_path, symbol, limit=75, as_of=min(moment, bar_open + 60))
-    if not _btc_market_healthy(bars, moment) or round(bars[-1][0]) != bar_open or bars[-1][5] <= 0:
+    if not _btc_market_healthy(bars, moment) or round(bars[-1][0]) != bar_open:
         return {}
+    recent_day_volume = sum(float(bar[5] or 0.0) for bar in bars[-DAY_RECENT_VOLUME_BARS:])
+    recent_scalp_volume = sum(float(bar[5] or 0.0) for bar in bars[-SCALP_RECENT_VOLUME_BARS:])
     frozen_btc = _compute_frozen_spec_features(bars, bars, bar_open)
     if isinstance(frozen_btc, dict):
         alt_r5: list[float] = []
@@ -693,6 +709,10 @@ def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | N
         ("DAY_V2", DAY_PAPER_BTC_SETUP, 15, 1, DAY_BTC_15M_MIN_RET),
         ("SCALP_V2", SCALP_PAPER_BTC_SETUP, 60, -1, -SCALP_CRASH_60M_MAX_RET),
     ):
+        if engine == "DAY_V2" and recent_day_volume <= 0.0:
+            continue
+        if engine == "SCALP_V2" and recent_scalp_volume <= 0.0:
+            continue
         move = _aligned_return(bars, lookback)
         if move is None or direction * move < threshold:
             continue

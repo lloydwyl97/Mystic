@@ -1632,30 +1632,44 @@ class VerifiedPaper:
 
         blocked = await asyncio.to_thread(_operator_blocks, self.market)
         as_of = float(bar) + 60.0
+        day_close = int(as_of) % 900 == 0
         btc = await asyncio.to_thread(evaluate_paper_btc_signals, str(self.market), bar, now_ts=as_of)
         candidates = {}
         scan_rows: dict[str, dict] = {}
         for engine, evaluator in ((DAY, evaluate_day_verified_signals), (SCALP, evaluate_scalp_verified_signals)):
             if engine == DAY and not DAY_V2_ENABLED:
                 continue
+            if engine == DAY and not day_close:
+                candidates[DAY] = []
+                scan_rows[DAY] = {
+                    "engine_id": DAY,
+                    "reason": "WAITING_FOR_15M_CLOSE",
+                    "qualified": [],
+                    "clock": "15m",
+                    "horizons": ["15m", "1h", "2h", "4h", "6h", "12h", "24h"],
+                }
+                continue
             if engine == SCALP:
                 scanned = await asyncio.to_thread(evaluate_scalp_scan, str(self.market), now_ts=as_of)
                 signals = list(scanned.get("signals") or [])
                 scan_rows[engine] = dict(scanned.get("evidence") or {})
+                scan_rows[engine]["clock"] = "1m"
+                scan_rows[engine]["inputs"] = ["1m", "5m", "spread", "tape", "recent_volume"]
             else:
                 signals = await asyncio.to_thread(evaluator, str(self.market), now_ts=as_of)
                 scan_rows[engine] = {
                     "engine_id": engine,
                     "reason": "QUALIFIED" if signals else "NO_QUALIFYING_OPPORTUNITY",
                     "qualified": [getattr(sig, "symbol", "") for sig in signals],
+                    "clock": "15m",
                 }
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
-            if engine in btc:
+            if engine in btc and (engine != DAY or day_close):
                 signals.append(btc[engine])
             candidates[engine] = signals
         self._pending_scan_rows = scan_rows
         self._pending_scan_bar = int(bar)
-        if DAY in candidates:
+        if DAY in candidates and day_close:
             from backend.services.paper_position_management import discovery_day_signals, structure_day_signals
 
             present = {getattr(sig, "opportunity_id", None) for sig in candidates[DAY]}
@@ -1668,6 +1682,8 @@ class VerifiedPaper:
             day_scan = scan_rows.setdefault(DAY, {"engine_id": DAY})
             day_scan["qualified"] = [getattr(sig, "symbol", "") for sig in candidates[DAY]]
             day_scan["reason"] = "QUALIFIED" if candidates[DAY] else "NO_QUALIFYING_OPPORTUNITY"
+            day_scan["clock"] = "15m"
+            day_scan["inputs"] = ["15m", "1h", "4h"]
             day_scan["horizons"] = ["15m", "1h", "2h", "4h", "6h", "12h", "24h"]
         if self.market.is_file() and self.market.stat().st_size > 0:
             from backend.services.autonomous_research.discovery_and_evolution import evaluate_active_autonomous_signals

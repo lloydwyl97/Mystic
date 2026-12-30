@@ -171,14 +171,14 @@ def test_verified_causality_and_halt_guards(tmp_path: Path) -> None:
     btc = [100.0] * 69 + [102.0]  # Only the very last bar jumps +2%
     eth = [2000.0] * n
     _insert_bars(conn, "BTC-USDT", base_ts, btc)
-    _insert_bars(conn, "ETH-USDT", base_ts, eth, volumes=[10.0] * 69 + [0.0])  # zero vol on last bar
+    _insert_bars(conn, "ETH-USDT", base_ts, eth, volumes=[0.0] * n)  # no prints in the last 15m
     conn.close()
 
     # 1. Before final bar closes -> strictly causal loader ignores final bar -> no signal
     mid_final_bar = base_ts + (n - 1) * 60 + 30
     assert evaluate_day_verified_signals(str(db), now_ts=mid_final_bar) == []
 
-    # 2. After final bar closes -> ETH latest volume is 0.0 -> rejected as stale quote
+    # 2. After final bar closes -> ETH has no 15m volume -> rejected as a dead tape
     after_close = base_ts + n * 60 + 5
     assert evaluate_day_verified_signals(str(db), now_ts=after_close) == []
 
@@ -218,6 +218,44 @@ def test_scalp_verified_capitulation_and_lead_lag(tmp_path: Path) -> None:
     assert by_sym["ETHUSDT"] == SCALP_VERIFIED_CAPITULATION_SETUP
     assert by_sym["SOLUSDT"] == SCALP_VERIFIED_LEAD_LAG_SETUP
     assert "XRPUSDT" not in by_sym
+
+
+def test_scalp_stays_live_when_only_the_last_minute_is_empty(tmp_path: Path) -> None:
+    from backend.services.verified_alpha_signals import evaluate_scalp_scan
+
+    db = tmp_path / "scalp-empty-minute.db"
+    conn = _init_ohlcv_db(db)
+    base_ts = 1_760_000_000
+    n = 70
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.70 * ((i + 1) / 5.0) for i in range(5)]
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.20 * ((i + 1) / 5.0) for i in range(5)]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, [2000.0] * n)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol, volumes=[10.0] * 69 + [0.0])
+    _insert_bars(conn, "XRP-USDT", base_ts, [2.0] * n, volumes=[0.0] * n)
+    conn.close()
+    scan = evaluate_scalp_scan(str(db), now_ts=base_ts + n * 60 + 5)
+    assert scan["evidence"]["symbols"]["SOLUSDT"]["reason"] == SCALP_VERIFIED_LEAD_LAG_SETUP
+    assert scan["evidence"]["symbols"]["XRPUSDT"]["reason"] == "ZERO_VOLUME"
+
+
+def test_scalp_lead_lag_accepts_a_scalp_scale_btc_impulse(tmp_path: Path) -> None:
+    db = tmp_path / "scalp-25bp.db"
+    conn = _init_ohlcv_db(db)
+    base_ts = 1_760_000_000
+    n = 70
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    # 45 bp BTC 5m impulse is below the old 50 bp gate and above the scalp 25 bp floor.
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(64)] + [100.0 * (1.0 + 0.0045 * ((i + 1) / 6.0)) for i in range(6)]
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(64)] + [100.0 * (1.0 + 0.0006 * ((i + 1) / 6.0)) for i in range(6)]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, [2000.0] * n)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol)
+    _insert_bars(conn, "XRP-USDT", base_ts, [2.0] * n)
+    conn.close()
+    sigs = evaluate_scalp_verified_signals(str(db), now_ts=base_ts + n * 60 + 5)
+    assert {s.symbol: s.setup for s in sigs}["SOLUSDT"] == SCALP_VERIFIED_LEAD_LAG_SETUP
 
 
 def test_day_verified_exit_sells_a_worse_terminal_and_honors_horizon_and_catastrophic() -> None:

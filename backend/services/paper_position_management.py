@@ -535,21 +535,25 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         setup = str(found.get("setup_class") or "")
         if setup != STRUCTURED_PULLBACK:
             continue
-        # Immediate paper market orders require a completed reclaim that is still
-        # near the prior 15m low. A bounce that has already left that zone is a chase.
+        # Immediate paper market orders require a completed 15m reclaim that is still
+        # near the prior 15m low. A 1m bounce is a scalp confirmation, not a day entry.
         if str(found.get("reason") or "") != "ATR_PULLBACK":
             continue
         reclaim_req = float(found.get("reclaim_bps_req") or 0.0)
         pullback_req = float(found.get("pullback_bps_req") or 0.0)
         dist_low_15 = float(found.get("dist_low_15_bps") or 0.0)
-        ret_5 = float(found.get("ret_5") or 0.0)
-        prior_15 = bars[-15:-1] if len(bars) >= 15 else bars[:-1]
-        prior_low_held = bool(prior_15) and float(bars[-1]["low"]) >= min(float(b["low"]) for b in prior_15)
-        bar_reclaimed = len(bars) >= 2 and prior_low_held and float(bars[-1]["close"]) > float(bars[-1]["open"]) and float(bars[-1]["close"]) > float(bars[-2]["close"])
-        reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
-        if not (bar_reclaimed and ret_5 > 0.0 and reclaim_zone):
+        bars_15 = _day_structure_bars(market_path, symbol, moment, bars)
+        if len(bars_15) < 2:
             continue
-        price = float(found.get("price") or bars[-1]["close"])
+        last_15, prev_15 = bars_15[-1], bars_15[-2]
+        prior_15 = bars_15[-5:-1] if len(bars_15) >= 5 else bars_15[:-1]
+        prior_low_held = bool(prior_15) and float(last_15["low"]) >= min(float(b["low"]) for b in prior_15)
+        bar_reclaimed = prior_low_held and float(last_15["close"]) > float(last_15["open"]) and float(last_15["close"]) > float(prev_15["close"])
+        ret_15 = (float(last_15["close"]) / float(prev_15["close"]) - 1.0) if float(prev_15["close"]) > 0 else 0.0
+        reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
+        if not (bar_reclaimed and ret_15 > 0.0 and reclaim_zone):
+            continue
+        price = float(found.get("price") or last_15["close"] or bars[-1]["close"])
         width = float(found.get("atr") or atr or 0.0)
         if price <= 0 or width <= 0:
             continue
@@ -579,7 +583,7 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
                     "pm_objective": objective,
                     "pm_atr": width,
                     "pm_atr_1h": width * 2.5,
-                    "pm_feature_ts": float(bars[-1]["ts_epoch"]),
+                    "pm_feature_ts": float(last_15["ts_epoch"]),
                     "pm_thesis": f"{setup}:{found.get('reason')}",
                 },
             )
@@ -659,6 +663,51 @@ def _structure_fill_still_valid(setup: str, bars_15: list[dict[str, float]], one
         if low20 <= 0 or live > low20 * 1.005:
             return False
     return True
+
+
+def _resample_closed_bars(bars_1m: list[dict[str, float]], *, bar_sec: int, as_of: float) -> list[dict[str, float]]:
+    """Build completed higher-timeframe bars from closed 1m prints."""
+    buckets: dict[int, dict[str, float]] = {}
+    for bar in bars_1m:
+        opened = int(float(bar.get("ts_epoch") or 0.0))
+        if opened <= 0:
+            continue
+        bucket = opened - (opened % int(bar_sec))
+        if bucket + int(bar_sec) > float(as_of):
+            continue
+        current = buckets.get(bucket)
+        high = float(bar["high"])
+        low = float(bar["low"])
+        close = float(bar["close"])
+        volume = float(bar.get("volume") or 0.0)
+        if current is None:
+            buckets[bucket] = {
+                "ts_epoch": float(bucket),
+                "open": float(bar["open"]),
+                "high": high,
+                "low": low,
+                "close": close,
+                "volume": volume,
+            }
+            continue
+        current["high"] = max(float(current["high"]), high)
+        current["low"] = min(float(current["low"]), low)
+        current["close"] = close
+        current["volume"] = float(current["volume"]) + volume
+    return [buckets[key] for key in sorted(buckets)]
+
+
+def _day_structure_bars(
+    market_path: str,
+    symbol: str,
+    as_of: float,
+    bars_1m: list[dict[str, float]],
+) -> list[dict[str, float]]:
+    """DAY discovery confirms on completed 15m bars, resampling 1m only when 15m is absent."""
+    stored = _interval_bars(market_path, symbol, "15m", 900, as_of, 32)
+    if len(stored) >= 2:
+        return stored
+    return _resample_closed_bars(bars_1m, bar_sec=900, as_of=as_of)
 
 
 def _interval_bars(db_path: str, symbol: str, interval: str, bar_sec: int, as_of: float, limit: int) -> list[dict[str, float]]:

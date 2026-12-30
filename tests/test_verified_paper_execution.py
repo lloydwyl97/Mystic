@@ -422,7 +422,7 @@ async def test_standalone_btc_can_fill_and_exit_in_both_paper_engines(tmp_path, 
     from backend.services.day_v2 import config
 
     market = tmp_path / "market.db"
-    bar = int(time.time()) // 60 * 60 - 60
+    bar = (int(time.time()) // 900) * 900 - 60
     prices = {0: 100, 15: 99, 60: 104}
     bars = [(bar - i * 60, 100, 105, 98, prices.get(i, 100), 1) for i in range(74, -1, -1)]
     monkeypatch.setattr(signals, "_load_closed_1m_bars", lambda *_args, **_kwargs: bars)
@@ -630,7 +630,9 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
     with closing(sqlite3.connect(market)):
         pass
     runner = paper.VerifiedPaper(market, cash=100)
-    bar = int(time.time())
+    bar = (int(time.time()) // 900) * 900 - 60
+    with closing(sqlite3.connect(runner.path)) as db, db:
+        db.execute("UPDATE paper_account SET started=?", (bar - 1800,))
     signals = {
         paper.DAY: [SimpleNamespace(bar_open_ts=bar - 60), SimpleNamespace(bar_open_ts=bar)],
         paper.SCALP: [SimpleNamespace(bar_open_ts=bar)],
@@ -645,7 +647,7 @@ async def test_live_bar_dispatch_and_restart_do_not_replay(tmp_path, paper_mode,
         seen.append((engine, signal.bar_open_ts))
 
     monkeypatch.setattr(paper.VerifiedPaper, "_candidate", lambda _self, *args, **_kwargs: candidate(*args))
-    await runner.entries(bar - 120, None, None)
+    await runner.entries(bar - 900, None, None)
     await runner.entries(bar, None, None)
     await paper.VerifiedPaper(runner.market, cash=200, latency={}).entries(bar, None, None)
     assert seen == [(paper.DAY, bar), (paper.SCALP, bar)]

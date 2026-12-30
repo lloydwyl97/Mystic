@@ -15,7 +15,7 @@ from backend.services.market_role_outcome_learner import (
 @pytest.mark.asyncio
 async def test_all_day_discovery_paths_use_the_nominal_closed_bar(tmp_path, monkeypatch):
     calls = []
-    bar = 1_800_000_000
+    bar = 1_800_000_840
     market = tmp_path / "missing.db"
     runner = SimpleNamespace(market=market)
     monkeypatch.setattr(paper, "_operator_blocks", lambda *_: False)
@@ -36,6 +36,35 @@ async def test_all_day_discovery_paths_use_the_nominal_closed_bar(tmp_path, monk
     monkeypatch.setattr(position_management, "discovery_day_signals", record("discovery"))
     await paper.VerifiedPaper._entry_inputs(runner, bar)
     assert calls == [("structure", bar, bar + 60), ("discovery", bar, bar + 60)]
+
+
+@pytest.mark.asyncio
+async def test_day_entries_wait_for_the_fifteen_minute_close(tmp_path, monkeypatch):
+    calls = []
+    bar = 1_800_000_000
+    market = tmp_path / "missing.db"
+    runner = SimpleNamespace(market=market)
+    monkeypatch.setattr(paper, "_operator_blocks", lambda *_: False)
+    monkeypatch.setattr("backend.services.day_v2.config.DAY_V2_ENABLED", True)
+    monkeypatch.setattr(paper, "evaluate_paper_btc_signals", lambda *_a, **_k: {})
+    monkeypatch.setattr(paper, "evaluate_day_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_verified_signals", lambda *_a, **_k: [])
+    monkeypatch.setattr(paper, "evaluate_scalp_scan", lambda *_a, **_k: {"signals": [], "evidence": {"reason": "NO_QUALIFYING_OPPORTUNITY", "qualified": []}})
+
+    def record(name):
+        def scan(market_path, minute_bar_open, *, now_ts=None):
+            calls.append((name, minute_bar_open, now_ts))
+            return []
+
+        return scan
+
+    monkeypatch.setattr(position_management, "structure_day_signals", record("structure"))
+    monkeypatch.setattr(position_management, "discovery_day_signals", record("discovery"))
+    _blocked, candidates = await paper.VerifiedPaper._entry_inputs(runner, bar)
+    assert calls == []
+    assert candidates[paper.DAY] == []
+    assert runner._pending_scan_rows[paper.DAY]["reason"] == "WAITING_FOR_15M_CLOSE"
+    assert runner._pending_scan_rows[paper.SCALP]["clock"] == "1m"
 
 
 def test_role_adjustment_only_learns_materialized_verified_paper_rows(tmp_path):
