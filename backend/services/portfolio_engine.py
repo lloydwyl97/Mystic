@@ -27182,6 +27182,26 @@ class PortfolioEngine:
     def _canonical_failsafe_decision(self) -> dict[str, Any]:
         from backend.services.canonical_failsafe_equity import decide_account_failsafe, load_canonical_nle_snapshot
 
+        try:
+            from backend.services.verified_paper_authority import read_verified_paper_view
+            from backend.services.verified_paper_execution import enabled as verified_paper_enabled
+
+            if verified_paper_enabled():
+                view = read_verified_paper_view(self.db_path)
+                if view is not None:
+                    snap = {
+                        "source": "verified_paper",
+                        "usable": True,
+                        "complete": True,
+                        "stale": False,
+                        "cash_usdt": str(view["cash_balance"]),
+                        "net_liquidatable_equity": str(view["total_equity"]),
+                        "missing_bids": [],
+                    }
+                    return decide_account_failsafe(snap, view.get("principal") or getattr(self, "principal", 0.0))
+        except Exception as exc:
+            logger.warning("VERIFIED_PAPER_FAILSAFE_SNAPSHOT_FAILED err=%s", exc)
+
         snap = getattr(self, "_canonical_nle_snapshot", None)
         if not snap:
             try:
@@ -27366,7 +27386,15 @@ class PortfolioEngine:
             return {"skipped": True}
 
         realized_pnl_today = await self._realized_pnl_today_sync_free()
-        await self._refresh_canonical_nle_snapshot()
+        paper_book = False
+        try:
+            from backend.services.verified_paper_execution import enabled as verified_paper_enabled
+
+            paper_book = bool(verified_paper_enabled())
+        except Exception:
+            paper_book = False
+        if not paper_book:
+            await self._refresh_canonical_nle_snapshot()
         fs = self._canonical_failsafe_decision()
         if fs.get("usable") and fs.get("nle") is not None:
             total_equity = float(fs["nle"])

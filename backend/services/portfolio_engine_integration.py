@@ -1712,8 +1712,12 @@ class PortfolioEngineIntegration:
         """
         try:
             from backend.services.day_v2.config import DAY_V2_ENABLED, DAY_V2_UNIVERSE
+            from backend.services.verified_paper_execution import decision_engine_enabled
 
             if not DAY_V2_ENABLED:
+                return
+            if decision_engine_enabled():
+                logger.debug("DAY_V2_LEGACY_SCAN_SKIPPED verified decision engine owns entries")
                 return
 
             import sqlite3 as _sqlite3
@@ -3397,6 +3401,15 @@ class PortfolioEngineIntegration:
             return
 
         try:
+            from backend.services.verified_paper_execution import decision_engine_enabled
+
+            if decision_engine_enabled():
+                logger.debug("SCALP_V2_LEGACY_SCAN_SKIPPED verified decision engine owns entries")
+                return
+        except Exception:
+            logger.debug("SCALP_V2_LEGACY_SCAN_GATE_FAILED", exc_info=True)
+
+        try:
             from backend.services.binance_scalp.config import get_scalp_config
             from backend.services.binance_scalp.structural_mode import live_entry_enabled
 
@@ -3879,6 +3892,8 @@ class PortfolioEngineIntegration:
             # A failed exit pass is logged. It does not retire the position from
             # later passes. The loop cadence is the retry.
             if engine_ids is not None and str(getattr(position, "engine_id", "") or "") not in engine_ids:
+                continue
+            if str(getattr(position, "status", "") or "").upper() == "DUST_PENDING":
                 continue
 
             filtered_positions[symbol] = position
@@ -5046,10 +5061,17 @@ class PortfolioEngineIntegration:
             try:
                 if self.engine:
                     db_path = self.engine.db_path
+                    # Stay off the 1m close window. A 44s retention pass delayed
+                    # the verified paper scan by locking the market database.
+                    second = time.time() % 60.0
+                    if second < 20.0 or second > 48.0:
+                        retry_deferred = True
+                        await asyncio.sleep(2.0)
+                        continue
                     # Retention owns only its short SQLite batch transactions.
                     # Holding the engine writer lock for 15-45s starved unrelated
                     # execution/account writes. Protected-table policy is unchanged.
-                    summary = await asyncio.to_thread(run_large_table_retention, db_path, cooperative=True)
+                    summary = await asyncio.to_thread(run_large_table_retention, db_path, cooperative=True, max_run_seconds=8.0)
                     deleted = summary.get("total_deleted", 0)
                     retry_deferred = summary.get("stopped_early") in {"writer_busy", "run_time_budget"}
                     if retry_deferred:

@@ -139,6 +139,30 @@ def test_engine_failsafe_reads_shared_snapshot_when_memory_is_empty(tmp_path):
     assert out["usable"] is True
 
 
+def test_verified_paper_failsafe_uses_the_paper_book(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from backend.services.portfolio_engine import PortfolioEngine
+    from backend.services.verified_paper_execution import VerifiedPaper
+
+    for key in ("LIVE_EXECUTION", "LIVE_TRADES_ALLOWED", "FULL_LIVE_CONFIRMED", "SCALP_LIVE", "SCALP_LIVE_ARMED"):
+        monkeypatch.setenv(key, "false")
+    for key in ("MYSTIC_TRADING_MODE", "TRADING_MODE", "EXECUTION_MODE"):
+        monkeypatch.setenv(key, "paper")
+    monkeypatch.setenv("MYSTIC_VERIFIED_PAPER_ENABLED", "true")
+    monkeypatch.setenv("MYSTIC_VERIFIED_ALPHA_ONLY", "true")
+
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    VerifiedPaper(market, cash=921.82)
+    incomplete = build_canonical_nle(balances=[], bids={})
+    fake = SimpleNamespace(_canonical_nle_snapshot=incomplete, db_path=str(market), principal=958.0)
+    out = PortfolioEngine._canonical_failsafe_decision(fake)
+    assert out["usable"] is True
+    assert out["tripped"] is False
+    assert float(out["nle"]) == 921.82
+
+
 def test_unparsed_live_payload_is_not_complete_zero_cash():
     rows = balances_from_live_payload({"status": "success", "balance": {"total": {}, "free": {}, "used": {}}})
     snap = build_canonical_nle(balances=rows, bids=_bids(), as_of_epoch=1, now_epoch=1)

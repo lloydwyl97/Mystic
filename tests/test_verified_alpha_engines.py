@@ -349,6 +349,25 @@ def test_scalp_scan_spread_veto_requires_fresh_executable_quote(tmp_path: Path) 
     assert vetoed["evidence"]["symbols"]["SOLUSDT"]["reason"] == "SPREAD_CONSUMES_EDGE"
 
 
+def test_scalp_lead_lag_uses_raw_lag_when_alt_beta_is_below_one(tmp_path: Path) -> None:
+    db = tmp_path / "scalp-beta.db"
+    conn = _init_ohlcv_db(db)
+    base_ts = 1_760_000_000
+    n = 70
+    btc_wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    sol_wobble = [0.0002 * ((i % 5) - 2) for i in range(n)]
+    # BTC +70 bp, SOL +20 bp: raw lag 50 bp. Half-beta would shrink that below 25 bp.
+    btc = [100.0 * (1.0 + btc_wobble[i]) for i in range(65)] + [100.0 + 0.70 * ((i + 1) / 5.0) for i in range(5)]
+    sol = [100.0 * (1.0 + sol_wobble[i]) for i in range(65)] + [100.0 + 0.20 * ((i + 1) / 5.0) for i in range(5)]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, [2000.0] * n)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol)
+    _insert_bars(conn, "XRP-USDT", base_ts, [2.0] * n)
+    conn.close()
+    sigs = evaluate_scalp_verified_signals(str(db), now_ts=base_ts + n * 60 + 5)
+    assert {s.symbol: s.setup for s in sigs}["SOLUSDT"] == SCALP_VERIFIED_LEAD_LAG_SETUP
+
+
 def test_scalp_lead_lag_accepts_a_scalp_scale_btc_impulse(tmp_path: Path) -> None:
     db = tmp_path / "scalp-25bp.db"
     conn = _init_ohlcv_db(db)

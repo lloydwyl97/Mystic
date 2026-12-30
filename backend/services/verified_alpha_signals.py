@@ -4,9 +4,11 @@ Both engines share strict closed-1m-bar causality, exchange-halt protection,
 and active-volume verification so stale Binance.US altcoin prints cannot create
 phantom signals.
 
-Lead-lag entries require a BTC impulse, a beta-adjusted remaining lag, an
-altcoin that has started to respond, and remaining catch-up above the honest
-round-trip cost. Same-window underperformance alone is not treated as a lag.
+Lead-lag entries require a BTC impulse, a remaining raw lag, an altcoin that
+has started to respond, and remaining catch-up above the honest round-trip
+cost. Same-window underperformance alone is not treated as a lag. Beta is
+recorded for diagnosis. It does not shrink the executable lag: Binance.US alt
+beta is typically below 1, and that made the 25 bp SCALP lag gate unreachable.
 """
 
 from __future__ import annotations
@@ -461,7 +463,8 @@ def _lead_lag_catchup(
     if beta <= 0.0:
         return None
     beta = min(float(beta), LEAD_LAG_BETA_CAP)
-    lag = beta * btc_ret - alt_ret
+    # Raw catch-up still left. Tests and the 25 bp / 30 bp lag floors are raw.
+    lag = float(btc_ret) - float(alt_ret)
     cost = float(honest_all_in_rt_pct(symbol))
     if lag < min_lag or lag <= cost:
         return None
