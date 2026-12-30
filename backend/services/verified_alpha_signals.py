@@ -199,6 +199,140 @@ def _estimate_atr_15m(bars_1m: list[tuple[float, float, float, float, float, flo
     return avg_1m * math.sqrt(15.0)
 
 
+def _load_closed_interval_bars(
+    db_path: str,
+    symbol: str,
+    *,
+    interval: str,
+    bar_sec: int,
+    limit: int,
+    as_of: float,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """Return strictly closed ``interval`` bars ``(open_ts, open, high, low, close, volume)`` ascending."""
+    variants = _symbol_variants(symbol)
+    placeholders = ",".join("?" for _ in variants)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=10.0)
+    except sqlite3.Error:
+        return []
+    try:
+        probe = conn.execute(
+            f"""
+            SELECT ts
+            FROM feature_ohlcv
+            WHERE symbol IN ({placeholders}) AND interval = ?
+            ORDER BY ts DESC
+            LIMIT 1
+            """,
+            (*variants, interval),
+        ).fetchone()
+        if probe is None:
+            return []
+        sample_ts = probe[0]
+        if isinstance(sample_ts, (int, float)):
+            as_of_bound: Any = float(as_of) * 1000.0 if float(sample_ts) > 1e12 else float(as_of)
+        elif "T" in str(sample_ts)[:13]:
+            as_of_bound = datetime.fromtimestamp(float(as_of), tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%S.999999Z")
+        else:
+            as_of_bound = datetime.fromtimestamp(float(as_of), tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S.999999")
+        rows = conn.execute(
+            f"""
+            SELECT ts, open, high, low, close, volume
+            FROM feature_ohlcv
+            WHERE symbol IN ({placeholders}) AND interval = ? AND ts <= ?
+            ORDER BY ts DESC
+            LIMIT ?
+            """,
+            (*variants, interval, as_of_bound, int(limit) + 5),
+        ).fetchall()
+    except sqlite3.Error:
+        return []
+    finally:
+        conn.close()
+
+    by_ts: dict[int, tuple[float, float, float, float, float, float]] = {}
+    for raw_ts, op, hi, lo, cl, vol in rows:
+        t_open = _parse_ts_epoch(raw_ts)
+        if t_open <= 0.0:
+            continue
+        if t_open + float(bar_sec) > float(as_of):
+            continue
+        try:
+            of, hf, lf, cf, vf = float(op), float(hi), float(lo), float(cl), float(vol or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if not (math.isfinite(cf) and cf > 0.0 and math.isfinite(vf) and vf >= 0.0):
+            continue
+        by_ts[round(t_open)] = (t_open, of, hf, lf, cf, vf)
+    ordered = [by_ts[k] for k in sorted(by_ts.keys())]
+    return ordered[-limit:]
+
+
+def _resample_closed_1m_tuples(
+    bars_1m: list[tuple[float, float, float, float, float, float]],
+    *,
+    bar_sec: int,
+    as_of: float,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """Build completed higher-timeframe bars from closed 1m prints."""
+    buckets: dict[int, list[float]] = {}
+    for t_open, op, hi, lo, cl, vol in bars_1m:
+        opened = int(t_open)
+        if opened <= 0:
+            continue
+        bucket = opened - (opened % int(bar_sec))
+        if bucket + int(bar_sec) > float(as_of):
+            continue
+        current = buckets.get(bucket)
+        if current is None:
+            buckets[bucket] = [float(bucket), float(op), float(hi), float(lo), float(cl), float(vol or 0.0)]
+            continue
+        current[2] = max(current[2], float(hi))
+        current[3] = min(current[3], float(lo))
+        current[4] = float(cl)
+        current[5] += float(vol or 0.0)
+    return [tuple(buckets[key]) for key in sorted(buckets)]  # type: ignore[misc]
+
+
+def _day_closed_15m_bars(
+    db_path: str,
+    symbol: str,
+    *,
+    as_of: float,
+    bars_1m: list[tuple[float, float, float, float, float, float]] | None = None,
+    limit: int = 40,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """DAY clock bars: stored 15m candles, resampled from 1m only when 15m is absent."""
+    stored = _load_closed_interval_bars(db_path, symbol, interval="15m", bar_sec=900, limit=limit, as_of=as_of)
+    if len(stored) >= 2:
+        return stored
+    source = bars_1m if bars_1m is not None else _load_closed_1m_bars(db_path, symbol, limit=max(limit * 15, 80), as_of=as_of)
+    return _resample_closed_1m_tuples(source, bar_sec=900, as_of=as_of)[-limit:]
+
+
+def _estimate_atr_from_closed_bars(bars: list[tuple[float, float, float, float, float, float]], *, period: int = 14) -> float:
+    if len(bars) < period + 1:
+        return 0.0
+    trs: list[float] = []
+    for idx in range(len(bars) - period, len(bars)):
+        high, low, prev_close = float(bars[idx][2]), float(bars[idx][3]), float(bars[idx - 1][4])
+        trs.append(max(high - low, abs(high - prev_close), abs(low - prev_close)))
+    value = sum(trs) / float(period)
+    return value if math.isfinite(value) and value > 0.0 else 0.0
+
+
+def _closed_bar_response_held(bars: list[tuple[float, float, float, float, float, float]]) -> bool:
+    """Last closed bar must still be responding: not red, and above the prior close."""
+    if len(bars) < 2:
+        return False
+    last, prev = bars[-1], bars[-2]
+    return float(last[4]) >= float(last[1]) and float(last[4]) > float(prev[4])
+
+
+def _minute_completes_15m(bar_open_ts: float) -> bool:
+    return int(float(bar_open_ts) + 60.0) % 900 == 0
+
+
 def _make_opportunity_id(engine_id: str, symbol: str, setup: str, bar_open_ts: int) -> str:
     # SCALP is a minute-scale engine. A 15-minute identity hid later same-setup
     # opportunities inside the same bucket after the first evaluation.
@@ -273,6 +407,8 @@ def _lead_lag_catchup(
     response_min: int,
     min_btc_ret: float,
     min_lag: float,
+    fill_response: str = "1m",
+    response_bars: list[tuple[float, float, float, float, float, float]] | None = None,
 ) -> dict[str, float] | None:
     """Return a delayed-response catch-up snapshot, or None when the lag is not executable."""
     from backend.config.execution_cost_model import honest_all_in_rt_pct
@@ -299,8 +435,11 @@ def _lead_lag_catchup(
     cost = float(honest_all_in_rt_pct(symbol))
     if lag < min_lag or lag <= cost:
         return None
-    # Old-book DAY lead-lag fills on a red 1m bar were -$40.88; green fill bars were +$2.11.
-    if not _minute_response_held(alt_bars):
+    # SCALP fills on the 1m response. DAY fills on the completed 15m response.
+    if str(fill_response or "1m") == "15m":
+        if not _closed_bar_response_held(response_bars or []):
+            return None
+    elif not _minute_response_held(alt_bars):
         return None
     return {
         "btc_ret": float(btc_ret),
@@ -475,12 +614,21 @@ def next_verified_bar(last_done: int, latest: int, *, max_gap: int = 180) -> int
 
 
 def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
-    """Evaluate verified DAY_V2 BTC lead-lag catch-up signals on closed 1m bars."""
+    """Evaluate verified DAY_V2 BTC lead-lag catch-up on the completed 15m clock.
+
+    Closed 1m bars remain the source tape for sync, halt checks, beta and the
+    frozen ridge. The impulse, response and ATR come from completed 15m bars.
+    """
     moment = float(now_ts if now_ts is not None else time.time())
     btc_bars = _load_closed_1m_bars(db_path, "BTCUSDT", limit=80, as_of=moment)
     if not _btc_market_healthy(btc_bars, moment):
         return []
-    btc_ret15 = _aligned_return(btc_bars, 15)
+    btc_15 = _day_closed_15m_bars(db_path, "BTCUSDT", as_of=moment, bars_1m=btc_bars, limit=40)
+    on_15m_close = _minute_completes_15m(btc_bars[-1][0])
+    if on_15m_close and len(btc_15) >= 2 and btc_15[-2][4] > 0.0:
+        btc_ret15 = float(btc_15[-1][4]) / float(btc_15[-2][4]) - 1.0
+    else:
+        btc_ret15 = _aligned_return(btc_bars, 15)
     if btc_ret15 is None or btc_ret15 < DAY_BTC_15M_MIN_RET:
         return []
 
@@ -498,19 +646,23 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
         # Day setups stay live if the last 15 minutes traded. One empty Binance.US minute is not a halt.
         if sum(float(bar[5] or 0.0) for bar in alt_bars[-DAY_RECENT_VOLUME_BARS:]) <= 0.0:
             continue
+        alt_15 = _day_closed_15m_bars(db_path, sym, as_of=moment, bars_1m=alt_bars, limit=40)
         snap = _lead_lag_catchup(
             btc_bars,
             alt_bars,
             symbol=sym,
             lookback_min=15,
-            response_min=DAY_LEAD_LAG_RESPONSE_MIN,
+            response_min=15 if on_15m_close else DAY_LEAD_LAG_RESPONSE_MIN,
             min_btc_ret=DAY_BTC_15M_MIN_RET,
             min_lag=DAY_ALT_15M_MIN_LAG,
+            fill_response="15m" if on_15m_close else "1m",
+            response_bars=alt_15,
         )
         if snap is None:
             continue
         bar_open = round(latest[0])
         frozen_feats = _compute_frozen_spec_features(btc_bars, alt_bars, bar_open)
+        atr_15 = _estimate_atr_from_closed_bars(alt_15) or _estimate_atr_15m(alt_bars)
         signals.append(
             VerifiedAlphaSignal(
                 engine_id="DAY_V2",
@@ -520,11 +672,11 @@ def evaluate_day_verified_signals(db_path: str, *, now_ts: float | None = None) 
                 bar_open_ts=bar_open,
                 bar_close_ts=bar_open + 60,
                 close_price=float(latest[4]),
-                atr_15m=_estimate_atr_15m(alt_bars),
+                atr_15m=atr_15,
                 detail=(
                     f"btc15m={snap['btc_ret'] * 1e4:+.1f}bp alt15m={snap['alt_ret'] * 1e4:+.1f}bp "
                     f"lag={snap['lag'] * 1e4:+.1f}bp beta={snap['beta']:.2f} "
-                    f"resp5m={snap['alt_recent'] * 1e4:+.1f}bp cost={snap['cost'] * 1e4:.1f}bp"
+                    f"resp15m={snap['alt_recent'] * 1e4:+.1f}bp cost={snap['cost'] * 1e4:.1f}bp"
                 ),
                 opportunity_id=_make_opportunity_id("DAY_V2", sym, DAY_VERIFIED_LEAD_LAG_SETUP, bar_open),
                 frozen_features=frozen_feats,
@@ -597,6 +749,12 @@ def evaluate_scalp_scan(db_path: str, *, now_ts: float | None = None) -> dict[st
         if isinstance(frozen_feats, dict):
             row["volume_ratio"] = frozen_feats.get("relvol")
             row["realized_vol_30m"] = frozen_feats.get("vol30")
+        micro = _scalp_scan_microstructure(db_path, sym, alt_bars, moment)
+        row.update(micro)
+        if micro.get("spread_consumes_edge"):
+            row["reason"] = "SPREAD_CONSUMES_EDGE"
+            evidence["symbols"][sym] = row
+            continue
 
         if alt_ret60 is not None and alt_ret60 <= SCALP_CRASH_60M_MAX_RET:
             cand_list.append(
@@ -669,6 +827,72 @@ def evaluate_scalp_scan(db_path: str, *, now_ts: float | None = None) -> dict[st
     return {"signals": signals, "evidence": evidence}
 
 
+def _scalp_scan_microstructure(
+    db_path: str,
+    symbol: str,
+    alt_bars: list[tuple[float, float, float, float, float, float]],
+    as_of: float,
+) -> dict[str, Any]:
+    """SCALP scan inputs: 1m kline features plus live spread and tape when present."""
+    from backend.services.scalp_feature_contract import _kline_features
+
+    bars = [{"open": b[1], "high": b[2], "low": b[3], "close": b[4], "volume": b[5]} for b in alt_bars]
+    out: dict[str, Any] = dict(_kline_features(bars))
+    out["tape_trades_60s"] = 0
+    out["tape_imbalance_60s"] = None
+    out["spread_pct"] = None
+    out["best_bid"] = None
+    out["best_ask"] = None
+    out["spread_consumes_edge"] = False
+    try:
+        from backend.services.day_order_flow_tape import read_tape
+
+        prints = read_tape(symbol, since_ts=float(as_of) - 60.0, until_ts=float(as_of))
+        out["tape_trades_60s"] = len(prints)
+        if prints:
+            buy = sum(float(p.qty) for p in prints if not p.is_buyer_maker)
+            sell = sum(float(p.qty) for p in prints if p.is_buyer_maker)
+            total = buy + sell
+            out["tape_imbalance_60s"] = ((buy - sell) / total) if total > 0.0 else 0.0
+    except Exception:
+        logger.debug("SCALP_SCAN_TAPE_UNAVAILABLE symbol=%s", symbol, exc_info=True)
+    try:
+        conn = sqlite3.connect(f"file:{db_path}?mode=ro", uri=True, timeout=3.0)
+    except sqlite3.Error:
+        return out
+    try:
+        exists = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='decision_book_tape'").fetchone()
+        if exists is None:
+            return out
+        stamp = datetime.fromtimestamp(float(as_of), tz=timezone.utc).isoformat()
+        floor = datetime.fromtimestamp(float(as_of) - 180.0, tz=timezone.utc).isoformat()
+        row = conn.execute(
+            """
+            SELECT best_bid, best_ask, spread_pct FROM decision_book_tape
+            WHERE symbol=? AND best_bid>0 AND best_ask>0 AND ts_utc<=? AND ts_utc>=?
+            ORDER BY ts_utc DESC LIMIT 1
+            """,
+            (str(symbol or "").replace("/", "").replace("-", "").upper(), stamp, floor),
+        ).fetchone()
+    except sqlite3.Error:
+        return out
+    finally:
+        conn.close()
+    if not row:
+        return out
+    try:
+        bid, ask = float(row[0]), float(row[1])
+        spread = float(row[2]) if row[2] is not None else ((ask - bid) / ((ask + bid) / 2.0) if bid > 0 and ask > bid else None)
+    except (TypeError, ValueError):
+        return out
+    out["best_bid"] = bid
+    out["best_ask"] = ask
+    out["spread_pct"] = spread
+    if spread is not None and spread >= SCALP_VERIFIED_EXPECTED_NET_PCT + SCALP_VERIFIED_BASELINE_COST_PCT:
+        out["spread_consumes_edge"] = True
+    return out
+
+
 def evaluate_scalp_verified_signals(db_path: str, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Evaluate verified SCALP_V2 capitulation-flush and BTC 5m lead-lag signals."""
     return list(evaluate_scalp_scan(db_path, now_ts=now_ts)["signals"])
@@ -716,6 +940,9 @@ def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | N
         move = _aligned_return(bars, lookback)
         if move is None or direction * move < threshold:
             continue
+        atr_val = _estimate_atr_15m(bars)
+        if engine == "DAY_V2":
+            atr_val = _estimate_atr_from_closed_bars(_day_closed_15m_bars(db_path, symbol, as_of=moment, bars_1m=bars)) or atr_val
         signals[engine] = VerifiedAlphaSignal(
             engine_id=engine,
             symbol=symbol,
@@ -724,7 +951,7 @@ def evaluate_paper_btc_signals(db_path: str, bar_open: int, *, now_ts: float | N
             bar_open_ts=bar_open,
             bar_close_ts=bar_open + 60,
             close_price=float(bars[-1][4]),
-            atr_15m=_estimate_atr_15m(bars),
+            atr_15m=atr_val,
             detail=f"btc{lookback}m={move * 1e4:+.1f}bp paper_only",
             opportunity_id=_make_opportunity_id(engine, symbol, setup, bar_open),
             frozen_features=dict(frozen_btc) if frozen_btc is not None else None,

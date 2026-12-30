@@ -1684,6 +1684,7 @@ class VerifiedPaper:
             day_scan["reason"] = "QUALIFIED" if candidates[DAY] else "NO_QUALIFYING_OPPORTUNITY"
             day_scan["clock"] = "15m"
             day_scan["inputs"] = ["15m", "1h", "4h"]
+            day_scan["source_tape"] = ["1m"]
             day_scan["horizons"] = ["15m", "1h", "2h", "4h", "6h", "12h", "24h"]
         if self.market.is_file() and self.market.stat().st_size > 0:
             from backend.services.autonomous_research.discovery_and_evolution import evaluate_active_autonomous_signals

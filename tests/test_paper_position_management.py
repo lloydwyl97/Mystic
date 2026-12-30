@@ -551,7 +551,7 @@ def test_discovery_day_signals_rejects_pending_reclaim_and_falling_knife(tmp_pat
         for k in range(15):
             t = reclaim_start + (90 + k) * 60
             o = px
-            px = px + 0.0045
+            px = px + 0.006
             iso = datetime.fromtimestamp(t, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
             rows.append((iso, "ETH-USDT", "1m", o - 0.001, px + 0.003, min(o, px) - 0.002, px, 12.0))
         conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
@@ -653,18 +653,15 @@ def test_early_trend_requires_developing_multihour_trend(tmp_path, monkeypatch) 
 def test_structure_fill_rejects_red_bar_and_high_chase() -> None:
     from backend.services.paper_position_management import _structure_fill_still_valid
 
-    bars_15 = [{"low": 100.0, "high": 101.0, "close": 100.4, "open": 100.2}] * 20
-    rising = [(float(i), 100.0 + i * 0.01, 100.05 + i * 0.01, 99.98 + i * 0.01, 100.02 + i * 0.01, 10.0) for i in range(16)]
-    assert _structure_fill_still_valid("HTF_TREND_PULLBACK", bars_15, rising)
-    red = list(rising)
-    last = red[-1]
-    red[-1] = (last[0], last[4], last[4] + 0.01, last[4] - 0.05, last[4] - 0.03, last[5])
-    assert not _structure_fill_still_valid("HTF_TREND_PULLBACK", bars_15, red)
-    chased = [(float(i), 100.0, 100.8, 99.9, 100.75, 10.0) for i in range(16)]
-    chased[-1] = (15.0, 100.70, 100.82, 100.68, 100.80, 10.0)
-    chased[-2] = (14.0, 100.60, 100.72, 100.58, 100.70, 10.0)
-    assert not _structure_fill_still_valid("VWAP_REVERSION", bars_15, chased)
-    assert not _structure_fill_still_valid("RANGE_BOUNCE", bars_15, chased)
+    rising = [{"open": 100.0 + i * 0.01, "high": 100.08 + i * 0.01, "low": 99.98 + i * 0.01, "close": 100.04 + i * 0.01} for i in range(20)]
+    assert _structure_fill_still_valid("HTF_TREND_PULLBACK", rising)
+    red = [dict(bar) for bar in rising]
+    red[-1] = {"open": 100.30, "high": 100.32, "low": 100.10, "close": 100.18}
+    assert not _structure_fill_still_valid("HTF_TREND_PULLBACK", red)
+    chased = [{"open": 100.70, "high": 100.82, "low": 100.68, "close": 100.80} for _ in range(20)]
+    chased[-2] = {"open": 100.60, "high": 100.72, "low": 100.58, "close": 100.70}
+    assert not _structure_fill_still_valid("VWAP_REVERSION", chased)
+    assert not _structure_fill_still_valid("RANGE_BOUNCE", chased)
 
 
 def test_day_structure_learned_exit_waits_for_fifteen_minutes() -> None:

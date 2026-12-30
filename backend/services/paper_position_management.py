@@ -19,8 +19,7 @@ from backend.services.verified_alpha_signals import (
     DAY_VERIFIED_SETUPS,
     SCALP_VERIFIED_SETUPS,
     VerifiedAlphaSignal,
-    _estimate_atr_15m,
-    _load_closed_1m_bars,
+    _day_closed_15m_bars,
     _parse_ts_epoch,
 )
 
@@ -475,6 +474,15 @@ def continuation_terminal(
 
 def minute_bar_reclaimed(bars: list[Any]) -> bool:
     """True when the last closed 1m bar is not red and closes above the prior close."""
+    return _bar_reclaimed(bars)
+
+
+def fifteen_minute_bar_reclaimed(bars: list[Any]) -> bool:
+    """True when the last closed 15m bar is not red and closes above the prior close."""
+    return _bar_reclaimed(bars)
+
+
+def _bar_reclaimed(bars: list[Any]) -> bool:
     if len(bars) < 2:
         return False
     prev, last = bars[-2], bars[-1]
@@ -496,70 +504,82 @@ def structure_learned_exit_terminal(lifecycle: str, age_sec: float, terminal: fl
     return terminal
 
 
-def _window_high_low(bars: list[Any], count: int) -> tuple[float, float]:
-    window = bars[-count:] if bars else []
-    if not window:
-        return 0.0, 0.0
-    if isinstance(window[0], dict):
-        return max(float(b["high"]) for b in window), min(float(b["low"]) for b in window)
-    return max(float(b[2]) for b in window), min(float(b[3]) for b in window)
-
-
 def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: float | None = None) -> list[VerifiedAlphaSignal]:
     """Structured-pullback classifications as paper entries.
 
     Early-trend continuation is classified for research but is not funded:
     verified-paper closes of that setup were 50 trades and -$21.85.
+    Discovery reads completed 15m/1h/4h bars. Closed 1m prints are only the
+    fallback source when those higher-timeframe candles are missing.
     """
     import hashlib
     import time
 
-    from backend.config.day_setup_discovery import EARLY_TREND_MIN_BARS, STRUCTURED_PULLBACK
-    from backend.services.day_setup_discovery import classify_setup
+    from backend.config.day_setup_discovery import STRUCTURED_PULLBACK
+    from backend.services.day_setup_discovery import pullback_bps_required, reclaim_bps_required
+    from backend.services.day_v2.winner_contract import atr_from_bars
 
     moment = float(now_ts if now_ts is not None else time.time())
     out: list[VerifiedAlphaSignal] = []
     for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
         try:
-            bars = _interval_bars(market_path, symbol, "1m", 60, moment, max(EARLY_TREND_MIN_BARS + 20, 260))
+            bars_1m = _interval_bars(market_path, symbol, "1m", 60, moment, 260)
         except (OSError, sqlite3.Error):
-            continue
-        if len(bars) < EARLY_TREND_MIN_BARS:
-            continue
-        tuples = [(int(bar["ts_epoch"]), bar["open"], bar["high"], bar["low"], bar["close"], bar["volume"]) for bar in bars]
-        atr = _estimate_atr_15m(tuples)
-        try:
-            found = classify_setup(tuples, symbol=symbol, ts=int(moment), atr=float(atr or 0.0), ask=float(bars[-1]["close"]))
-        except (TypeError, ValueError, KeyError):
-            continue
-        setup = str(found.get("setup_class") or "")
-        if setup != STRUCTURED_PULLBACK:
-            continue
-        # Immediate paper market orders require a completed 15m reclaim that is still
-        # near the prior 15m low. A 1m bounce is a scalp confirmation, not a day entry.
-        if str(found.get("reason") or "") != "ATR_PULLBACK":
-            continue
-        reclaim_req = float(found.get("reclaim_bps_req") or 0.0)
-        pullback_req = float(found.get("pullback_bps_req") or 0.0)
-        dist_low_15 = float(found.get("dist_low_15_bps") or 0.0)
-        bars_15 = _day_structure_bars(market_path, symbol, moment, bars)
-        if len(bars_15) < 2:
+            bars_1m = []
+        bars_15 = _day_structure_bars(market_path, symbol, moment, bars_1m)
+        bars_1h = _interval_bars(market_path, symbol, "1h", 3600, moment, 24)
+        bars_4h = _interval_bars(market_path, symbol, "4h", 14400, moment, 12)
+        htf_source = bars_1m or bars_15
+        if len(bars_1h) < 2:
+            bars_1h = _resample_closed_bars(htf_source, bar_sec=3600, as_of=moment)
+        if len(bars_4h) < 2:
+            bars_4h = _resample_closed_bars(htf_source, bar_sec=14400, as_of=moment)
+        if len(bars_15) < 5:
             continue
         last_15, prev_15 = bars_15[-1], bars_15[-2]
+        price = float(last_15["close"])
+        width = float(atr_from_bars(bars_15) or 0.0)
+        if width <= 0.0:
+            ranges = [max(0.0, float(bar["high"]) - float(bar["low"])) for bar in bars_15]
+            width = (sum(ranges) / len(ranges)) if ranges else 0.0
+        if price <= 0.0 or width <= 0.0:
+            continue
+        hour_window = bars_15[-4:] if len(bars_15) >= 4 else bars_15
+        high_60 = max(float(b["high"]) for b in hour_window)
+        if bars_1h:
+            high_60 = max(high_60, float(bars_1h[-1]["high"]))
+        low_15 = float(last_15["low"])
+        low_240 = min((float(b["low"]) for b in (bars_4h or bars_15[-16:])), default=low_15)
+        high_240 = max((float(b["high"]) for b in (bars_4h or bars_15[-16:])), default=float(last_15["high"]))
+        dist_high_60 = ((high_60 / price) - 1.0) * 1e4 if price > 0.0 and high_60 > 0.0 else 0.0
+        dist_low_15 = ((price / low_15) - 1.0) * 1e4 if low_15 > 0.0 else 0.0
+        range_4h = max(high_240 - low_240, width, 1e-12)
+        range_4h_pct = (price - low_240) / range_4h if low_240 > 0.0 else 0.0
+        if len(bars_1h) >= 2 and float(bars_1h[-2]["close"]) > 0.0:
+            ret_60 = price / float(bars_1h[-2]["close"]) - 1.0
+        elif len(bars_15) >= 5 and float(bars_15[-5]["close"]) > 0.0:
+            ret_60 = price / float(bars_15[-5]["close"]) - 1.0
+        else:
+            ret_60 = 0.0
+        ret_240 = (price / float(bars_4h[-2]["close"]) - 1.0) if len(bars_4h) >= 2 and float(bars_4h[-2]["close"]) > 0.0 else 0.0
+        pullback_req = pullback_bps_required(symbol, width, price)
+        reclaim_req = reclaim_bps_required(symbol, width, price)
+        pulled = dist_high_60 >= pullback_req
+        intact = price > low_240 > 0.0 and (ret_60 >= 0.0 or ret_240 > 0.0)
+        if range_4h_pct >= 0.80 or not (pulled and intact):
+            continue
+        setup = STRUCTURED_PULLBACK
+        # Immediate paper market orders require a completed 15m reclaim that is still
+        # near the prior 15m low. A 1m bounce is a scalp confirmation, not a day entry.
         prior_15 = bars_15[-5:-1] if len(bars_15) >= 5 else bars_15[:-1]
         prior_low_held = bool(prior_15) and float(last_15["low"]) >= min(float(b["low"]) for b in prior_15)
-        bar_reclaimed = prior_low_held and float(last_15["close"]) > float(last_15["open"]) and float(last_15["close"]) > float(prev_15["close"])
+        bar_reclaimed = prior_low_held and fifteen_minute_bar_reclaimed(bars_15)
         ret_15 = (float(last_15["close"]) / float(prev_15["close"]) - 1.0) if float(prev_15["close"]) > 0 else 0.0
         reclaim_zone = reclaim_req <= dist_low_15 <= max(reclaim_req * 1.5, pullback_req * 0.95)
-        if not (bar_reclaimed and ret_15 > 0.0 and reclaim_zone):
+        pending = dist_low_15 > reclaim_req * 1.5
+        if pending or not (bar_reclaimed and ret_15 > 0.0 and reclaim_zone):
             continue
-        price = float(found.get("price") or last_15["close"] or bars[-1]["close"])
-        width = float(found.get("atr") or atr or 0.0)
-        if price <= 0 or width <= 0:
-            continue
-        anchor = float(found.get("low_15") or 0.0)
-        if anchor <= 0:
-            anchor = price - 1.5 * width
+        anchor = low_15 if low_15 > 0.0 else price - 1.5 * width
         objective = price + 2.0 * width
         if objective <= price:
             continue
@@ -575,7 +595,7 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
                 bar_close_ts=int(minute_bar_open) + 60,
                 close_price=price,
                 atr_15m=width,
-                detail=f"discovery={setup} reason={found.get('reason')}",
+                detail=f"discovery={setup} reason=ATR_PULLBACK",
                 opportunity_id=opportunity,
                 frozen_features={
                     "pm_lifecycle": LIFECYCLE_DAY_STRUCTURE,
@@ -584,7 +604,10 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
                     "pm_atr": width,
                     "pm_atr_1h": width * 2.5,
                     "pm_feature_ts": float(last_15["ts_epoch"]),
-                    "pm_thesis": f"{setup}:{found.get('reason')}",
+                    "pm_thesis": f"{setup}:ATR_PULLBACK",
+                    "d15": ret_15,
+                    "d1h": ret_60,
+                    "d4h": ret_240,
                 },
             )
         )
@@ -612,8 +635,7 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         for hit in evaluate_all_entry_signals(symbol, bars_15, bars_1h, bars_4h):
             if hit.setup not in STRUCTURE_SETUPS:
                 continue
-            one_min = _load_closed_1m_bars(market_path, symbol, limit=20, as_of=moment)
-            if not _structure_fill_still_valid(hit.setup, bars_15, one_min):
+            if not _structure_fill_still_valid(hit.setup, bars_15):
                 continue
             out.append(
                 VerifiedAlphaSignal(
@@ -624,7 +646,7 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
                     bar_open_ts=int(minute_bar_open),
                     bar_close_ts=int(minute_bar_open) + 60,
                     close_price=float(bars_15[-1]["close"]),
-                    atr_15m=float(hit.atr or _estimate_atr_15m(one_min)),
+                    atr_15m=float(hit.atr or 0.0),
                     detail=f"structure={hit.setup} regime={hit.regime} anchor={hit.structural_anchor:.6f}",
                     opportunity_id=hit.opportunity_id,
                     frozen_features={
@@ -641,17 +663,19 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
     return out
 
 
-def _structure_fill_still_valid(setup: str, bars_15: list[dict[str, float]], one_min: list[tuple[float, float, float, float, float, float]]) -> bool:
-    """Keep 15m structure signals only while the live 1m fill is still the setup, not a chase."""
+def _structure_fill_still_valid(setup: str, bars_15: list[dict[str, float]], one_min: list[Any] | None = None) -> bool:
+    """Keep 15m structure signals only while the completed 15m fill is still the setup, not a chase."""
+    _ = one_min
     name = str(setup or "")
     if name not in {"HTF_TREND_PULLBACK", "RANGE_BOUNCE", "VWAP_REVERSION"}:
         return True
-    if len(one_min) < 16 or not minute_bar_reclaimed(one_min):
+    if len(bars_15) < 2 or not fifteen_minute_bar_reclaimed(bars_15):
         return False
-    live = float(one_min[-1][4])
+    last = bars_15[-1]
+    live = float(last["close"])
     if live <= 0:
         return False
-    high_15, low_15 = _window_high_low(one_min, 15)
+    high_15, low_15 = float(last["high"]), float(last["low"])
     dist_high_bps = ((high_15 / live) - 1.0) * 1e4 if high_15 > 0 else 0.0
     dist_low_bps = ((live / low_15) - 1.0) * 1e4 if low_15 > 0 else 0.0
     if name == "HTF_TREND_PULLBACK":
@@ -707,7 +731,10 @@ def _day_structure_bars(
     stored = _interval_bars(market_path, symbol, "15m", 900, as_of, 32)
     if len(stored) >= 2:
         return stored
-    return _resample_closed_bars(bars_1m, bar_sec=900, as_of=as_of)
+    if bars_1m:
+        return _resample_closed_bars(bars_1m, bar_sec=900, as_of=as_of)
+    tuples = _day_closed_15m_bars(market_path, symbol, as_of=as_of, limit=32)
+    return [{"ts_epoch": float(bar[0]), "open": float(bar[1]), "high": float(bar[2]), "low": float(bar[3]), "close": float(bar[4]), "volume": float(bar[5])} for bar in tuples]
 
 
 def _interval_bars(db_path: str, symbol: str, interval: str, bar_sec: int, as_of: float, limit: int) -> list[dict[str, float]]:

@@ -173,3 +173,7 @@ def test_scalp_scan_records_no_opportunity_without_inventing_a_trade(tmp_path):
     assert scan["evidence"]["reason"] in {"NO_QUALIFYING_OPPORTUNITY", "BTC_MARKET_UNHEALTHY_OR_STALE"}
     assert scan["evidence"]["engine_id"] == "SCALP_V2"
     assert set(scan["evidence"]["symbols"]) == {"ETHUSDT", "SOLUSDT", "XRPUSDT"}
+    eth = scan["evidence"]["symbols"]["ETHUSDT"]
+    assert "kline_return_1m" in eth
+    assert "tape_trades_60s" in eth
+    assert "spread_pct" in eth

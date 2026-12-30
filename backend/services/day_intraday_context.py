@@ -39,6 +39,23 @@ def _closed_1m(db_path: str, symbol: str, *, as_of: float, limit: int) -> list[t
     return [(float(bar[0]), float(bar[4]), float(bar[5])) for bar in bars]
 
 
+def _closed_interval(db_path: str, symbol: str, *, interval: str, bar_sec: int, as_of: float, limit: int) -> list[tuple[float, float, float, float]]:
+    from backend.services.verified_alpha_signals import _load_closed_interval_bars
+
+    bars = _load_closed_interval_bars(db_path, symbol, interval=interval, bar_sec=bar_sec, limit=limit, as_of=as_of)
+    return [(float(bar[0]), float(bar[4]), float(bar[5]), float(bar[2])) for bar in bars]
+
+
+def _htf_return(bars: list[tuple[float, float, float, float]], bars_back: int) -> float | None:
+    if len(bars) <= bars_back:
+        return None
+    last = _finite(bars[-1][1])
+    first = _finite(bars[-1 - bars_back][1])
+    if last and last > 0 and first and first > 0:
+        return (last - first) / first
+    return None
+
+
 def _window_returns(bars, end):
     # Match both markets on the same closed UTC minute. Missing endpoints
     # cannot be replaced with older prices just because a row is available.
@@ -51,26 +68,62 @@ def _window_returns(bars, end):
     return out
 
 
+def _htf_window_returns(
+    bars_15: list[tuple[float, float, float, float]],
+    bars_1h: list[tuple[float, float, float, float]],
+    bars_4h: list[tuple[float, float, float, float]],
+) -> dict[str, float | None]:
+    return {
+        "15m": _htf_return(bars_15, 1),
+        "1h": _htf_return(bars_1h, 1),
+        "2h": _htf_return(bars_1h, 2),
+        "4h": _htf_return(bars_4h, 1) if len(bars_4h) >= 2 else _htf_return(bars_1h, 4),
+        "6h": _htf_return(bars_1h, 6),
+        "12h": _htf_return(bars_4h, 3) if len(bars_4h) >= 4 else _htf_return(bars_1h, 12),
+        "24h": _htf_return(bars_1h, 24) if len(bars_1h) >= 25 else _htf_return(bars_4h, 6),
+    }
+
+
 def read_day_intraday_context(db_path: str, symbol: str, *, as_of: float) -> dict[str, Any]:
     """Return closed-bar multi-hour context for one DAY symbol."""
-    bars = _closed_1m(db_path, symbol, as_of=as_of, limit=1500)
+    bars_15 = _closed_interval(db_path, symbol, interval="15m", bar_sec=900, as_of=as_of, limit=100)
+    bars_1h = _closed_interval(db_path, symbol, interval="1h", bar_sec=3600, as_of=as_of, limit=30)
+    bars_4h = _closed_interval(db_path, symbol, interval="4h", bar_sec=14400, as_of=as_of, limit=12)
     leader = symbol.upper().replace("/", "").replace("-", "") in ("BTC", "BTCUSDT")
+    bars = _closed_1m(db_path, symbol, as_of=as_of, limit=1500)
     btc = bars if leader else _closed_1m(db_path, "BTCUSDT", as_of=as_of, limit=1500)
     end = int(as_of // 60) * 60 - 60
-    horizons = _window_returns(bars, end)
-    btc_horizons = horizons.copy() if leader else _window_returns(btc, end)
-    volumes = {int(t): _finite(v) for t, _, v in bars if end - 86400 < t <= end and t % 60 == 0}
+    if len(bars_1h) >= 5 and len(bars_15) >= 2:
+        horizons = _htf_window_returns(bars_15, bars_1h, bars_4h)
+        if leader:
+            btc_horizons = horizons.copy()
+        else:
+            btc_horizons = _htf_window_returns(
+                _closed_interval(db_path, "BTCUSDT", interval="15m", bar_sec=900, as_of=as_of, limit=100),
+                _closed_interval(db_path, "BTCUSDT", interval="1h", bar_sec=3600, as_of=as_of, limit=30),
+                _closed_interval(db_path, "BTCUSDT", interval="4h", bar_sec=14400, as_of=as_of, limit=12),
+            )
+        hour_vols = [_finite(v) for _t, _c, v, _h in bars_1h[-24:]]
+        participation = None
+        if len(hour_vols) == 24 and all(v is not None and v >= 0 for v in hour_vols):
+            total = sum(hour_vols)
+            if total:
+                participation = 24 * hour_vols[-1] / total
+    else:
+        horizons = _window_returns(bars, end)
+        btc_horizons = horizons.copy() if leader else _window_returns(btc, end)
+        volumes = {int(t): _finite(v) for t, _, v in bars if end - 86400 < t <= end and t % 60 == 0}
+        participation = None
+        if len(volumes) == 1440 and all(v is not None and v >= 0 for v in volumes.values()):
+            total = sum(volumes.values())
+            if total:
+                participation = 24 * sum(v for t, v in volumes.items() if t > end - 3600) / total
     rel = {}
     for name, _minutes in HORIZONS_MIN:
         if horizons[name] is None or btc_horizons[name] is None:
             rel[name] = None
         else:
             rel[name] = float(horizons[name]) - float(btc_horizons[name])
-    participation = None
-    if len(volumes) == 1440 and all(v is not None and v >= 0 for v in volumes.values()):
-        total = sum(volumes.values())
-        if total:
-            participation = 24 * sum(v for t, v in volumes.items() if t > end - 3600) / total
     ret_1h = horizons["1h"]
     ret_4h = horizons["4h"]
     ret_12h = horizons["12h"]

@@ -1177,7 +1177,13 @@ def evaluate_active_autonomous_signals(
             continue
 
         alt_1m = btc_1m if sym == "BTCUSDT" else _load_closed_1m_bars(market_db_path, sym, limit=75, as_of=float(decision_ts))
-        atr_15 = _estimate_atr_15m(alt_1m) if len(alt_1m) >= 16 else float(mbars.close[-1]) * 0.006
+        if eng == "DAY_V2" and mbars.n >= 15:
+            from backend.services.day_v2.winner_contract import atr_from_bars
+
+            day_bars = [{"high": float(mbars.high[i]), "low": float(mbars.low[i]), "close": float(mbars.close[i])} for i in range(mbars.n)]
+            atr_15 = atr_from_bars(day_bars) or (float(mbars.close[-1]) * 0.006)
+        else:
+            atr_15 = _estimate_atr_15m(alt_1m) if len(alt_1m) >= 16 else float(mbars.close[-1]) * 0.006
         frozen = _compute_frozen_spec_features(btc_1m, alt_1m, int(bar_open_ts)) if (len(btc_1m) >= 62 and len(alt_1m) >= 62) else {}
         frozen = dict(frozen or {})
         close_px = float(mbars.close[-1])
