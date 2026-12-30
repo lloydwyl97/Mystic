@@ -172,7 +172,10 @@ def _kline_features(bars: list[dict]) -> dict[str, float]:
     ret1 = (c0 - c1) / c1 if c1 else 0.0
     c3 = closes[-4] if len(closes) >= 4 else closes[0]
     ret3 = (c0 - c3) / c3 if c3 else 0.0
-    vol_ratio = vols[-1] / (sum(vols[-10:-1]) / max(1, len(vols[-10:-1]))) if len(vols) > 2 else 1.0
+    prior_vols = vols[-10:-1]
+    prior_avg = (sum(prior_vols) / len(prior_vols)) if prior_vols else 0.0
+    # Binance.US often prints empty minutes. A zero prior average is a quiet tape, not a crash.
+    vol_ratio = (vols[-1] / prior_avg) if prior_avg > 0.0 else 1.0
     gains = [max(0.0, closes[i] - closes[i - 1]) for i in range(1, len(closes))]
     losses = [max(0.0, closes[i - 1] - closes[i]) for i in range(1, len(closes))]
     rs = (sum(gains[-14:]) / max(sum(losses[-14:]), 1e-12)) if len(gains) >= 14 else 1.0

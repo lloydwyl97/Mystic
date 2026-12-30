@@ -541,8 +541,11 @@ def latest_synchronized_closed_1m_bar_open(db_path: str, *, now_ts: float | None
         for sym in ("BTCUSDT", *ALT_UNIVERSE):
             variants = _symbol_variants(sym)
             placeholders = ",".join("?" for _ in variants)
+            # Catch-up evaluates a bar that is no longer among the newest prints.
+            # Three rows only works for the live edge; older as-of times need the
+            # closed bar that was current at ``moment``.
             rows = conn.execute(
-                f"SELECT ts FROM feature_ohlcv WHERE symbol IN ({placeholders}) AND interval = '1m' ORDER BY ts DESC LIMIT 3",
+                f"SELECT ts FROM feature_ohlcv WHERE symbol IN ({placeholders}) AND interval = '1m' ORDER BY ts DESC LIMIT 30",
                 variants,
             ).fetchall()
             closed_open: int | None = None
@@ -837,7 +840,20 @@ def _scalp_scan_microstructure(
     from backend.services.scalp_feature_contract import _kline_features
 
     bars = [{"open": b[1], "high": b[2], "low": b[3], "close": b[4], "volume": b[5]} for b in alt_bars]
-    out: dict[str, Any] = dict(_kline_features(bars))
+    try:
+        out: dict[str, Any] = dict(_kline_features(bars))
+    except Exception:
+        logger.warning("SCALP_SCAN_KLINE_FEATURES_FAILED symbol=%s", symbol, exc_info=True)
+        out = {
+            "kline_return_1m": 0.0,
+            "kline_return_3m": 0.0,
+            "kline_volume_ratio": 1.0,
+            "kline_rsi_proxy": 50.0,
+            "kline_vwap_distance": 0.0,
+            "kline_ema9_distance": 0.0,
+            "kline_atr_pct": 0.0,
+            "kline_range_position": 0.5,
+        }
     out["tape_trades_60s"] = 0
     out["tape_imbalance_60s"] = None
     out["spread_pct"] = None

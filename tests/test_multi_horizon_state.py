@@ -40,3 +40,25 @@ def test_missing_symbol_does_not_count_as_a_ready_bar(tmp_path) -> None:
     conn.commit()
     conn.close()
     assert synchronized_bar_ready(str(partial), 1_000) is False
+
+
+def test_ready_bar_is_found_after_newer_minutes_have_printed(tmp_path) -> None:
+    from datetime import datetime, timezone
+
+    from backend.services.verified_alpha_signals import synchronized_bar_ready
+
+    db = tmp_path / "catchup.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE feature_ohlcv (symbol TEXT, interval TEXT, ts TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+    start = 1_798_646_040
+    for offset in range(8):
+        ts = datetime.fromtimestamp(start + offset * 60, tz=timezone.utc).strftime("%Y-%m-%d %H:%M:%S")
+        for sym in ("BTC-USDT", "ETH-USDT", "SOL-USDT", "XRP-USDT"):
+            conn.execute(
+                "INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)",
+                (sym, "1m", ts, 1, 1, 1, 1, 1),
+            )
+    conn.commit()
+    conn.close()
+    # Catch-up asks whether a bar three minutes behind the live edge is ready.
+    assert synchronized_bar_ready(str(db), start + 4 * 60) is True

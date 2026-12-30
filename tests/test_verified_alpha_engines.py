@@ -240,6 +240,35 @@ def test_scalp_stays_live_when_only_the_last_minute_is_empty(tmp_path: Path) -> 
     assert scan["evidence"]["symbols"]["XRPUSDT"]["reason"] == "ZERO_VOLUME"
 
 
+def test_scalp_scan_survives_zero_prior_volume_window(tmp_path: Path) -> None:
+    from backend.services.scalp_feature_contract import _kline_features
+    from backend.services.verified_alpha_signals import evaluate_scalp_scan
+
+    empty_prior = [{"open": 100.0, "high": 100.1, "low": 99.9, "close": 100.0, "volume": 0.0} for _ in range(10)]
+    empty_prior[-1]["volume"] = 1.5
+    feats = _kline_features(empty_prior)
+    assert feats["kline_volume_ratio"] == 1.0
+
+    db = tmp_path / "scalp-zero-prior.db"
+    conn = _init_ohlcv_db(db)
+    base_ts = 1_760_000_000
+    n = 70
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.70 * ((i + 1) / 5.0) for i in range(5)]
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.20 * ((i + 1) / 5.0) for i in range(5)]
+    # Last print is live, but the previous nine minutes are empty. That used to
+    # divide by zero and stall the whole paper bar loop.
+    sol_vol = [10.0] * 60 + [0.0] * 9 + [8.0]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, [2000.0] * n)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol, volumes=sol_vol)
+    _insert_bars(conn, "XRP-USDT", base_ts, [2.0] * n)
+    conn.close()
+    scan = evaluate_scalp_scan(str(db), now_ts=base_ts + n * 60 + 5)
+    assert scan["evidence"]["symbols"]["SOLUSDT"]["kline_volume_ratio"] == 1.0
+    assert scan["evidence"]["reason"] in {"QUALIFIED", "NO_QUALIFYING_OPPORTUNITY"}
+
+
 def test_scalp_lead_lag_accepts_a_scalp_scale_btc_impulse(tmp_path: Path) -> None:
     db = tmp_path / "scalp-25bp.db"
     conn = _init_ohlcv_db(db)
