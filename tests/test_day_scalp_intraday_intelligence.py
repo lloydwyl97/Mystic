@@ -182,7 +182,7 @@ def test_profitable_multihour_hold_is_not_cut_by_weaker_terminal():
     context = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
     assert day_multihour_hold_terminal(context, unrealized_net=0.004, terminal=0.001) == 0.004
     failed = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
-    assert day_multihour_hold_terminal(failed, unrealized_net=-0.003, terminal=-0.0031, mfe=0.0002, roundtrip_cost=0.00066) == -0.0031
+    assert day_multihour_hold_terminal(failed, unrealized_net=-0.003, terminal=-0.0031, mfe=0.0002, roundtrip_cost=0.00066) == -0.003
     pullback = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
     assert day_multihour_hold_terminal(pullback, unrealized_net=-0.0004, terminal=-0.0006, mfe=0.0032, roundtrip_cost=0.00066) == -0.0004
     broken = {"developing_trend": False, "established_trend": False, "reversal": True, "trend_exhaustion": True}

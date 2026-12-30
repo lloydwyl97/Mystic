@@ -208,21 +208,18 @@ def day_multihour_hold_terminal(
     mfe: float = 0.0,
     roundtrip_cost: float = 0.00066,
 ) -> float | None:
-    """Keep a developed DAY hold through noise and intact multi-hour pullbacks.
+    """Keep a DAY hold through noise while the 1h/4h thesis is intact.
 
-    A failed entry that never cleared costs is not extended. A missing terminal
-    still holds. Catastrophic and structural exits stay outside this function.
+    A missing terminal still holds. Catastrophic and structural exits stay
+    outside this function. Cost and MFE stay on the signature so callers keep
+    the same contract; they do not cash out an intact day thesis.
     """
     if terminal is None:
         return terminal
-    cost = max(0.0, float(roundtrip_cost or 0.0))
-    net = float(unrealized_net)
-    developed = float(mfe or 0.0) > cost
-    if net <= 0.0 and not developed:
-        return terminal
+    _ = (mfe, roundtrip_cost)
     intact = bool(context) and not context.get("reversal") and not context.get("trend_exhaustion") and bool(context.get("established_trend") or context.get("developing_trend"))
-    if intact and (net > 0.0 or (developed and net > -cost)):
-        return max(float(terminal), net)
+    if intact:
+        return max(float(terminal), float(unrealized_net))
     return terminal
 
 

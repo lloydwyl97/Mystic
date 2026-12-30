@@ -2266,6 +2266,7 @@ class VerifiedPaper:
             continuation_terminal,
             load_state,
             record_decision,
+            structure_intact_hold_terminal,
             structure_learned_exit_terminal,
             update_excursion,
         )
@@ -2344,6 +2345,13 @@ class VerifiedPaper:
                 terminal = day_terminal(terminal)
                 if original is not None and terminal is not None:
                     hold_delta = terminal - original
+                terminal = structure_intact_hold_terminal(
+                    str((state or {}).get("lifecycle") or ""),
+                    mark=mark,
+                    anchor=anchor,
+                    unrealized_net=unrealized,
+                    terminal=terminal,
+                )
             await _paper_transaction(
                 self.path,
                 lambda db, terminal=terminal, opportunity=p["opportunity"]: db.execute(

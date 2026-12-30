@@ -664,18 +664,51 @@ def test_structure_fill_rejects_red_bar_and_high_chase() -> None:
     assert not _structure_fill_still_valid("RANGE_BOUNCE", chased)
 
 
-def test_day_structure_learned_exit_waits_for_fifteen_minutes() -> None:
+def test_day_structure_learned_exit_waits_for_one_hour() -> None:
     from backend.services.paper_position_management import (
         LIFECYCLE_DAY_STRUCTURE,
         LIFECYCLE_DAY_VERIFIED,
         LIFECYCLE_SCALP,
+        structure_intact_hold_terminal,
         structure_learned_exit_terminal,
     )
 
     assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 15.0, -0.01) is None
-    assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 900.0, -0.01) == -0.01
+    assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 900.0, -0.01) is None
+    assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 3599.0, -0.01) is None
+    assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 3600.0, -0.01) == -0.01
     assert structure_learned_exit_terminal(LIFECYCLE_DAY_VERIFIED, 15.0, -0.01) == -0.01
     assert structure_learned_exit_terminal(LIFECYCLE_SCALP, 15.0, -0.01) == -0.01
+    assert (
+        structure_intact_hold_terminal(
+            LIFECYCLE_DAY_STRUCTURE,
+            mark=100.2,
+            anchor=99.8,
+            unrealized_net=-0.003,
+            terminal=-0.009,
+        )
+        == -0.003
+    )
+    assert (
+        structure_intact_hold_terminal(
+            LIFECYCLE_DAY_STRUCTURE,
+            mark=99.4,
+            anchor=99.8,
+            unrealized_net=-0.006,
+            terminal=-0.009,
+        )
+        == -0.009
+    )
+    assert (
+        structure_intact_hold_terminal(
+            LIFECYCLE_SCALP,
+            mark=100.2,
+            anchor=99.8,
+            unrealized_net=-0.003,
+            terminal=-0.009,
+        )
+        == -0.009
+    )
 
 
 def test_structure_day_signals_reject_a_stale_fifteen_minute_close(tmp_path) -> None:

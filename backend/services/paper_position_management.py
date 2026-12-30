@@ -29,9 +29,10 @@ LIFECYCLE_DAY_STRUCTURE = "day_structure_managed_v1"
 LIFECYCLE_SCALP = "scalp_managed_v1"
 MANAGED_LIFECYCLES = frozenset({LIFECYCLE_DAY_VERIFIED, LIFECYCLE_DAY_STRUCTURE, LIFECYCLE_SCALP})
 STRUCTURE_SETUPS = ENABLED_SETUPS | frozenset({"EARLY_TREND_CONTINUATION", "STRUCTURED_PULLBACK_RECLAIM"})
-# Structure theses are 15-minute. Learned continuation may not cash them out
-# on the first noise ticks; 0-15s DAY structure exits won 2.6% on the old book.
-DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC = 900.0
+# DAY structure entries are judged on closed 15m bars. The hold is a day trade:
+# learned continuation waits for the 1h context bar. A broken anchor still
+# sells through structural invalidation after 3 closed 15m bars.
+DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC = 3600.0
 # Bounce/reversion fills that are already within 20 bp of the 15m high are chases.
 STRUCTURE_CHASE_HIGH_BPS = 20.0
 # HTF pullback fills more than 30 bp off the 15m low were the losing chase bucket.
@@ -498,9 +499,25 @@ def _bar_reclaimed(bars: list[Any]) -> bool:
 
 
 def structure_learned_exit_terminal(lifecycle: str, age_sec: float, terminal: float | None) -> float | None:
-    """Withhold learned continuation on DAY structure until the 15m thesis bar can develop."""
+    """Withhold learned continuation on DAY structure until the 1h context bar can develop."""
     if str(lifecycle or "") == LIFECYCLE_DAY_STRUCTURE and float(age_sec) < DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC:
         return None
+    return terminal
+
+
+def structure_intact_hold_terminal(
+    lifecycle: str,
+    *,
+    mark: float,
+    anchor: float,
+    unrealized_net: float,
+    terminal: float | None,
+) -> float | None:
+    """Keep a DAY structure trade while price is still above the entry anchor."""
+    if str(lifecycle or "") != LIFECYCLE_DAY_STRUCTURE or terminal is None:
+        return terminal
+    if float(anchor or 0.0) > 0.0 and float(mark or 0.0) >= float(anchor):
+        return max(float(terminal), float(unrealized_net))
     return terminal
 
 
