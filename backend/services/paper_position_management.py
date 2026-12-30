@@ -527,8 +527,8 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         except (OSError, sqlite3.Error):
             bars_1m = []
         bars_15 = _day_structure_bars(market_path, symbol, moment, bars_1m)
-        bars_1h = _interval_bars(market_path, symbol, "1h", 3600, moment, 24)
-        bars_4h = _interval_bars(market_path, symbol, "4h", 14400, moment, 12)
+        bars_1h = _fresh_htf_bars(market_path, symbol, "1h", 3600, moment, 24)
+        bars_4h = _fresh_htf_bars(market_path, symbol, "4h", 14400, moment, 12)
         htf_source = bars_1m or bars_15
         if len(bars_1h) < 2:
             bars_1h = _resample_closed_bars(htf_source, bar_sec=3600, as_of=moment)
@@ -624,9 +624,9 @@ def structure_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
     moment = float(now_ts if now_ts is not None else time.time())
     out: list[VerifiedAlphaSignal] = []
     for symbol in ("BTCUSDT", "ETHUSDT", "SOLUSDT", "XRPUSDT"):
-        bars_15 = _interval_bars(market_path, symbol, "15m", 900, moment, 80)
-        bars_1h = _interval_bars(market_path, symbol, "1h", 3600, moment, 40)
-        bars_4h = _interval_bars(market_path, symbol, "4h", 14400, moment, 30)
+        bars_15 = _fresh_htf_bars(market_path, symbol, "15m", 900, moment, 80)
+        bars_1h = _fresh_htf_bars(market_path, symbol, "1h", 3600, moment, 40)
+        bars_4h = _fresh_htf_bars(market_path, symbol, "4h", 14400, moment, 30)
         if len(bars_15) < 32:
             continue
         last_open = float(bars_15[-1].get("ts_epoch") or 0.0)
@@ -721,20 +721,37 @@ def _resample_closed_bars(bars_1m: list[dict[str, float]], *, bar_sec: int, as_o
     return [buckets[key] for key in sorted(buckets)]
 
 
+def _htf_dicts_from_tuples(bars: list[tuple[float, float, float, float, float, float]]) -> list[dict[str, float]]:
+    return [{"ts_epoch": float(bar[0]), "open": float(bar[1]), "high": float(bar[2]), "low": float(bar[3]), "close": float(bar[4]), "volume": float(bar[5])} for bar in bars]
+
+
+def _fresh_htf_bars(
+    market_path: str,
+    symbol: str,
+    interval: str,
+    bar_sec: int,
+    as_of: float,
+    limit: int,
+) -> list[dict[str, float]]:
+    from backend.services.verified_alpha_signals import _load_closed_htf_bars
+
+    return _htf_dicts_from_tuples(_load_closed_htf_bars(market_path, symbol, interval=interval, bar_sec=bar_sec, limit=limit, as_of=as_of))
+
+
 def _day_structure_bars(
     market_path: str,
     symbol: str,
     as_of: float,
     bars_1m: list[dict[str, float]],
 ) -> list[dict[str, float]]:
-    """DAY discovery confirms on completed 15m bars, resampling 1m only when 15m is absent."""
-    stored = _interval_bars(market_path, symbol, "15m", 900, as_of, 32)
+    """DAY discovery confirms on completed 15m bars, resampling 1m when 15m is absent or stale."""
+    stored = _fresh_htf_bars(market_path, symbol, "15m", 900, as_of, 32)
     if len(stored) >= 2:
         return stored
     if bars_1m:
         return _resample_closed_bars(bars_1m, bar_sec=900, as_of=as_of)
     tuples = _day_closed_15m_bars(market_path, symbol, as_of=as_of, limit=32)
-    return [{"ts_epoch": float(bar[0]), "open": float(bar[1]), "high": float(bar[2]), "low": float(bar[3]), "close": float(bar[4]), "volume": float(bar[5])} for bar in tuples]
+    return _htf_dicts_from_tuples(tuples)
 
 
 def _interval_bars(db_path: str, symbol: str, interval: str, bar_sec: int, as_of: float, limit: int) -> list[dict[str, float]]:

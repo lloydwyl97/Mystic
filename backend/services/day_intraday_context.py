@@ -40,9 +40,9 @@ def _closed_1m(db_path: str, symbol: str, *, as_of: float, limit: int) -> list[t
 
 
 def _closed_interval(db_path: str, symbol: str, *, interval: str, bar_sec: int, as_of: float, limit: int) -> list[tuple[float, float, float, float]]:
-    from backend.services.verified_alpha_signals import _load_closed_interval_bars
+    from backend.services.verified_alpha_signals import _load_closed_htf_bars
 
-    bars = _load_closed_interval_bars(db_path, symbol, interval=interval, bar_sec=bar_sec, limit=limit, as_of=as_of)
+    bars = _load_closed_htf_bars(db_path, symbol, interval=interval, bar_sec=bar_sec, limit=limit, as_of=as_of)
     return [(float(bar[0]), float(bar[4]), float(bar[5]), float(bar[2])) for bar in bars]
 
 

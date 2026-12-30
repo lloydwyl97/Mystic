@@ -700,3 +700,36 @@ def test_structure_day_signals_reject_a_stale_fifteen_minute_close(tmp_path) -> 
     stale = structure_day_signals(str(market), last_open + 900, now_ts=last_open + 900 + STRUCTURE_SIGNAL_MAX_AGE_SEC + 1)
     assert stale == []
     assert isinstance(fresh, list)
+
+
+def test_structure_day_signals_resample_1m_when_stored_15m_lags(tmp_path) -> None:
+    from datetime import datetime, timezone
+
+    from backend.services.paper_position_management import structure_day_signals
+    from backend.services.verified_alpha_signals import expected_last_closed_open, htf_series_is_current
+
+    market = tmp_path / "lag15.db"
+    close_as_of = 1_700_003_700
+    last_closed = expected_last_closed_open(close_as_of, 900)
+    stale_last = last_closed - 900
+    with sqlite3.connect(market) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        rows = []
+        px = 100.0
+        for i in range(40):
+            ts = stale_last - (39 - i) * 900
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "ETH-USDT", "15m", px, px + 0.4, px - 0.4, px + 0.1, 10.0))
+            px += 0.1
+        start_1m = last_closed - 39 * 900
+        for i in range(40 * 15):
+            ts = start_1m + i * 60
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "ETH-USDT", "1m", px, px + 0.05, px - 0.05, px, 2.0))
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
+    from backend.services.paper_position_management import _fresh_htf_bars
+
+    bars = _fresh_htf_bars(str(market), "ETHUSDT", "15m", 900, close_as_of + 4, 80)
+    assert bars
+    assert htf_series_is_current(bars[-1]["ts_epoch"], close_as_of + 4, 900)
+    assert isinstance(structure_day_signals(str(market), int(close_as_of) - 60, now_ts=close_as_of + 4), list)

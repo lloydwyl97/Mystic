@@ -1660,6 +1660,7 @@ class VerifiedPaper:
                     "reason": "QUALIFIED" if signals else "NO_QUALIFYING_OPPORTUNITY",
                     "qualified": [getattr(sig, "symbol", "") for sig in signals],
                     "clock": "15m",
+                    "lead_lag": [{"symbol": getattr(sig, "symbol", ""), "setup": getattr(sig, "setup", ""), "detail": getattr(sig, "detail", "")} for sig in signals],
                 }
             signals = [sig for sig in signals if sig.bar_open_ts == bar]
             if engine in btc and (engine != DAY or day_close):
@@ -1684,6 +1685,21 @@ class VerifiedPaper:
             day_scan["inputs"] = ["15m", "1h", "4h"]
             day_scan["source_tape"] = ["1m"]
             day_scan["horizons"] = ["15m", "1h", "2h", "4h", "6h", "12h", "24h"]
+            day_scan["structure"] = [{"symbol": getattr(sig, "symbol", ""), "setup": getattr(sig, "setup", ""), "detail": getattr(sig, "detail", "")} for sig in structure]
+            day_scan["discovery"] = [{"symbol": getattr(sig, "symbol", ""), "setup": getattr(sig, "setup", ""), "detail": getattr(sig, "detail", "")} for sig in discovery]
+            try:
+                from backend.services.verified_alpha_signals import DAY_BTC_15M_MIN_RET, _day_closed_15m_bars, expected_last_closed_open, htf_series_is_current
+
+                btc_15 = _day_closed_15m_bars(str(self.market), "BTCUSDT", as_of=as_of, limit=4)
+                last_open = float(btc_15[-1][0]) if btc_15 else None
+                day_scan["btc_15m_open"] = last_open
+                day_scan["btc_15m_current"] = bool(last_open is not None and htf_series_is_current(last_open, as_of, 900))
+                day_scan["expected_15m_open"] = expected_last_closed_open(as_of, 900)
+                if len(btc_15) >= 2 and float(btc_15[-2][4]) > 0.0:
+                    day_scan["btc_15m_ret"] = float(btc_15[-1][4]) / float(btc_15[-2][4]) - 1.0
+                    day_scan["btc_15m_gate"] = float(DAY_BTC_15M_MIN_RET)
+            except Exception:
+                logger.debug("DAY_SCAN_EVIDENCE_FAILED", exc_info=True)
         if self.market.is_file() and self.market.stat().st_size > 0:
             from backend.services.autonomous_research.discovery_and_evolution import evaluate_active_autonomous_signals
 

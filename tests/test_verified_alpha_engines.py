@@ -7,6 +7,8 @@ from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from backend.services.day_v2.live_exit_evaluator import day_v2_recorded_exit_reason, evaluate_day_v2_exit
 from backend.services.portfolio_engine import ExitType, strategy_exit_type
 from backend.services.scalp_v2.executable_edge import edge_at_order_boundary
@@ -267,6 +269,39 @@ def test_scalp_scan_survives_zero_prior_volume_window(tmp_path: Path) -> None:
     scan = evaluate_scalp_scan(str(db), now_ts=base_ts + n * 60 + 5)
     assert scan["evidence"]["symbols"]["SOLUSDT"]["kline_volume_ratio"] == 1.0
     assert scan["evidence"]["reason"] in {"QUALIFIED", "NO_QUALIFYING_OPPORTUNITY"}
+
+
+def test_day_15m_loader_resamples_when_stored_candle_lags_the_close(tmp_path: Path) -> None:
+    from backend.services.verified_alpha_signals import _day_closed_15m_bars, expected_last_closed_open
+
+    db = tmp_path / "stale-15m.db"
+    conn = _init_ohlcv_db(db)
+    # 16:45 close. Stored 15m stops at 16:15; closed 1m continues through 16:44.
+    close_as_of = 1_798_649_100
+    last_closed_15 = expected_last_closed_open(close_as_of, 900)
+    stale_15 = last_closed_15 - 900
+    conn.execute(
+        "INSERT INTO feature_ohlcv(symbol, interval, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)",
+        ("BTC-USDT", "15m", datetime.fromtimestamp(stale_15 - 900, tz=timezone.utc).isoformat(), 100.0, 101.0, 99.0, 100.5, 10.0),
+    )
+    conn.execute(
+        "INSERT INTO feature_ohlcv(symbol, interval, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)",
+        ("BTC-USDT", "15m", datetime.fromtimestamp(stale_15, tz=timezone.utc).isoformat(), 100.5, 101.5, 100.0, 101.0, 10.0),
+    )
+    start_1m = last_closed_15
+    for i in range(15):
+        ts = start_1m + i * 60
+        px = 101.0 + i * 0.1
+        conn.execute(
+            "INSERT INTO feature_ohlcv(symbol, interval, ts, open, high, low, close, volume) VALUES (?,?,?,?,?,?,?,?)",
+            ("BTC-USDT", "1m", datetime.fromtimestamp(ts, tz=timezone.utc).isoformat(), px, px + 0.05, px - 0.05, px, 2.0),
+        )
+    conn.commit()
+    conn.close()
+    bars = _day_closed_15m_bars(str(db), "BTCUSDT", as_of=close_as_of, limit=8)
+    assert bars
+    assert int(bars[-1][0]) == last_closed_15
+    assert bars[-1][4] == pytest.approx(101.0 + 14 * 0.1)
 
 
 def test_scalp_scan_spread_veto_requires_fresh_executable_quote(tmp_path: Path) -> None:

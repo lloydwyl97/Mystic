@@ -294,6 +294,39 @@ def _resample_closed_1m_tuples(
     return [tuple(buckets[key]) for key in sorted(buckets)]  # type: ignore[misc]
 
 
+def expected_last_closed_open(as_of: float, bar_sec: int) -> int:
+    return int(float(as_of) // int(bar_sec)) * int(bar_sec) - int(bar_sec)
+
+
+def htf_series_is_current(last_open: float, as_of: float, bar_sec: int) -> bool:
+    return int(last_open) == expected_last_closed_open(as_of, bar_sec)
+
+
+def _load_closed_htf_bars(
+    db_path: str,
+    symbol: str,
+    *,
+    interval: str,
+    bar_sec: int,
+    limit: int,
+    as_of: float,
+) -> list[tuple[float, float, float, float, float, float]]:
+    """Return closed HTF bars, resampling 1m when the stored series lags the close."""
+    stored = _load_closed_interval_bars(db_path, symbol, interval=interval, bar_sec=bar_sec, limit=limit, as_of=as_of)
+    if len(stored) >= 2 and htf_series_is_current(stored[-1][0], as_of, bar_sec):
+        return stored
+    source = _load_closed_1m_bars(
+        db_path,
+        symbol,
+        limit=max(int(limit) * max(int(bar_sec) // 60, 1) + 5, 80),
+        as_of=as_of,
+    )
+    resampled = _resample_closed_1m_tuples(source, bar_sec=bar_sec, as_of=as_of)
+    if resampled and htf_series_is_current(resampled[-1][0], as_of, bar_sec):
+        return resampled[-limit:]
+    return stored
+
+
 def _day_closed_15m_bars(
     db_path: str,
     symbol: str,
@@ -302,12 +335,9 @@ def _day_closed_15m_bars(
     bars_1m: list[tuple[float, float, float, float, float, float]] | None = None,
     limit: int = 40,
 ) -> list[tuple[float, float, float, float, float, float]]:
-    """DAY clock bars: stored 15m candles, resampled from 1m only when 15m is absent."""
-    stored = _load_closed_interval_bars(db_path, symbol, interval="15m", bar_sec=900, limit=limit, as_of=as_of)
-    if len(stored) >= 2:
-        return stored
-    source = bars_1m if bars_1m is not None else _load_closed_1m_bars(db_path, symbol, limit=max(limit * 15, 80), as_of=as_of)
-    return _resample_closed_1m_tuples(source, bar_sec=900, as_of=as_of)[-limit:]
+    """DAY clock bars: stored 15m candles, resampled from 1m when 15m is absent or stale."""
+    _ = bars_1m
+    return _load_closed_htf_bars(db_path, symbol, interval="15m", bar_sec=900, limit=limit, as_of=as_of)
 
 
 def _estimate_atr_from_closed_bars(bars: list[tuple[float, float, float, float, float, float]], *, period: int = 14) -> float:
