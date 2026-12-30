@@ -46,8 +46,24 @@ def _closed_interval(db_path: str, symbol: str, *, interval: str, bar_sec: int, 
     return [(float(bar[0]), float(bar[4]), float(bar[5]), float(bar[2])) for bar in bars]
 
 
-def _htf_return(bars: list[tuple[float, float, float, float]], bars_back: int) -> float | None:
+def _expected_last_closed_open(as_of: float, bar_sec: int) -> int:
+    return int(float(as_of) // int(bar_sec)) * int(bar_sec) - int(bar_sec)
+
+
+def _htf_return(
+    bars: list[tuple[float, float, float, float]],
+    bars_back: int,
+    *,
+    bar_sec: int,
+    as_of: float,
+) -> float | None:
     if len(bars) <= bars_back:
+        return None
+    last_open = int(bars[-1][0])
+    first_open = int(bars[-1 - bars_back][0])
+    if last_open != _expected_last_closed_open(as_of, bar_sec):
+        return None
+    if last_open - first_open != int(bars_back) * int(bar_sec):
         return None
     last = _finite(bars[-1][1])
     first = _finite(bars[-1 - bars_back][1])
@@ -72,15 +88,26 @@ def _htf_window_returns(
     bars_15: list[tuple[float, float, float, float]],
     bars_1h: list[tuple[float, float, float, float]],
     bars_4h: list[tuple[float, float, float, float]],
+    *,
+    as_of: float,
 ) -> dict[str, float | None]:
+    ret_4h = _htf_return(bars_4h, 1, bar_sec=14400, as_of=as_of)
+    if ret_4h is None:
+        ret_4h = _htf_return(bars_1h, 4, bar_sec=3600, as_of=as_of)
+    ret_12h = _htf_return(bars_4h, 3, bar_sec=14400, as_of=as_of)
+    if ret_12h is None:
+        ret_12h = _htf_return(bars_1h, 12, bar_sec=3600, as_of=as_of)
+    ret_24h = _htf_return(bars_1h, 24, bar_sec=3600, as_of=as_of)
+    if ret_24h is None:
+        ret_24h = _htf_return(bars_4h, 6, bar_sec=14400, as_of=as_of)
     return {
-        "15m": _htf_return(bars_15, 1),
-        "1h": _htf_return(bars_1h, 1),
-        "2h": _htf_return(bars_1h, 2),
-        "4h": _htf_return(bars_4h, 1) if len(bars_4h) >= 2 else _htf_return(bars_1h, 4),
-        "6h": _htf_return(bars_1h, 6),
-        "12h": _htf_return(bars_4h, 3) if len(bars_4h) >= 4 else _htf_return(bars_1h, 12),
-        "24h": _htf_return(bars_1h, 24) if len(bars_1h) >= 25 else _htf_return(bars_4h, 6),
+        "15m": _htf_return(bars_15, 1, bar_sec=900, as_of=as_of),
+        "1h": _htf_return(bars_1h, 1, bar_sec=3600, as_of=as_of),
+        "2h": _htf_return(bars_1h, 2, bar_sec=3600, as_of=as_of),
+        "4h": ret_4h,
+        "6h": _htf_return(bars_1h, 6, bar_sec=3600, as_of=as_of),
+        "12h": ret_12h,
+        "24h": ret_24h,
     }
 
 
@@ -94,7 +121,7 @@ def read_day_intraday_context(db_path: str, symbol: str, *, as_of: float) -> dic
     btc = bars if leader else _closed_1m(db_path, "BTCUSDT", as_of=as_of, limit=1500)
     end = int(as_of // 60) * 60 - 60
     if len(bars_1h) >= 5 and len(bars_15) >= 2:
-        horizons = _htf_window_returns(bars_15, bars_1h, bars_4h)
+        horizons = _htf_window_returns(bars_15, bars_1h, bars_4h, as_of=as_of)
         if leader:
             btc_horizons = horizons.copy()
         else:
@@ -102,10 +129,12 @@ def read_day_intraday_context(db_path: str, symbol: str, *, as_of: float) -> dic
                 _closed_interval(db_path, "BTCUSDT", interval="15m", bar_sec=900, as_of=as_of, limit=100),
                 _closed_interval(db_path, "BTCUSDT", interval="1h", bar_sec=3600, as_of=as_of, limit=30),
                 _closed_interval(db_path, "BTCUSDT", interval="4h", bar_sec=14400, as_of=as_of, limit=12),
+                as_of=as_of,
             )
         hour_vols = [_finite(v) for _t, _c, v, _h in bars_1h[-24:]]
         participation = None
-        if len(hour_vols) == 24 and all(v is not None and v >= 0 for v in hour_vols):
+        hours_contiguous = len(bars_1h) >= 24 and int(bars_1h[-1][0]) == _expected_last_closed_open(as_of, 3600) and int(bars_1h[-1][0]) - int(bars_1h[-24][0]) == 23 * 3600
+        if hours_contiguous and len(hour_vols) == 24 and all(v is not None and v >= 0 for v in hour_vols):
             total = sum(hour_vols)
             if total:
                 participation = 24 * hour_vols[-1] / total
@@ -193,8 +222,6 @@ def day_multihour_hold_terminal(
         return terminal
     intact = bool(context) and not context.get("reversal") and not context.get("trend_exhaustion") and bool(context.get("established_trend") or context.get("developing_trend"))
     if intact and (net > 0.0 or (developed and net > -cost)):
-        return max(float(terminal), net)
-    if developed and float(terminal) >= net - cost:
         return max(float(terminal), net)
     return terminal
 

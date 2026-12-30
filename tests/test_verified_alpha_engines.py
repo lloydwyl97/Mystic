@@ -269,6 +269,51 @@ def test_scalp_scan_survives_zero_prior_volume_window(tmp_path: Path) -> None:
     assert scan["evidence"]["reason"] in {"QUALIFIED", "NO_QUALIFYING_OPPORTUNITY"}
 
 
+def test_scalp_scan_spread_veto_requires_fresh_executable_quote(tmp_path: Path) -> None:
+    from backend.services.verified_alpha_signals import evaluate_scalp_scan
+
+    db = tmp_path / "scalp-spread.db"
+    conn = _init_ohlcv_db(db)
+    conn.execute(
+        """
+        CREATE TABLE decision_book_tape (
+            symbol TEXT, book_source TEXT, best_bid REAL, best_ask REAL,
+            spread_pct REAL, ts_utc TEXT, book_age_sec REAL
+        )
+        """
+    )
+    base_ts = 1_760_000_000
+    n = 70
+    wobble = [0.0004 * ((i % 5) - 2) for i in range(n)]
+    btc = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.70 * ((i + 1) / 5.0) for i in range(5)]
+    sol = [100.0 * (1.0 + wobble[i]) for i in range(65)] + [100.0 + 0.20 * ((i + 1) / 5.0) for i in range(5)]
+    _insert_bars(conn, "BTC-USDT", base_ts, btc)
+    _insert_bars(conn, "ETH-USDT", base_ts, [2000.0] * n)
+    _insert_bars(conn, "SOL-USDT", base_ts, sol)
+    _insert_bars(conn, "XRP-USDT", base_ts, [2.0] * n)
+    as_of = base_ts + n * 60 + 5
+    stamp = datetime.fromtimestamp(as_of - 10, tz=timezone.utc).isoformat()
+    conn.execute(
+        "INSERT INTO decision_book_tape VALUES (?,?,?,?,?,?,?)",
+        ("SOLUSDT", "decision_snapshot", 100.0, 101.0, 0.01, stamp, 0.1),
+    )
+    conn.commit()
+    conn.close()
+    ignored = evaluate_scalp_scan(str(db), now_ts=as_of)
+    assert ignored["evidence"]["symbols"]["SOLUSDT"]["reason"] == SCALP_VERIFIED_LEAD_LAG_SETUP
+
+    conn = sqlite3.connect(str(db))
+    conn.execute("DELETE FROM decision_book_tape")
+    conn.execute(
+        "INSERT INTO decision_book_tape VALUES (?,?,?,?,?,?,?)",
+        ("SOLUSDT", "paper_executable_quote", 100.0, 101.0, 0.01, stamp, 0.1),
+    )
+    conn.commit()
+    conn.close()
+    vetoed = evaluate_scalp_scan(str(db), now_ts=as_of)
+    assert vetoed["evidence"]["symbols"]["SOLUSDT"]["reason"] == "SPREAD_CONSUMES_EDGE"
+
+
 def test_scalp_lead_lag_accepts_a_scalp_scale_btc_impulse(tmp_path: Path) -> None:
     db = tmp_path / "scalp-25bp.db"
     conn = _init_ohlcv_db(db)

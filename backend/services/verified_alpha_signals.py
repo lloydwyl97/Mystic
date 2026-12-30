@@ -882,14 +882,26 @@ def _scalp_scan_microstructure(
             return out
         stamp = datetime.fromtimestamp(float(as_of), tz=timezone.utc).isoformat()
         floor = datetime.fromtimestamp(float(as_of) - 180.0, tz=timezone.utc).isoformat()
-        row = conn.execute(
-            """
-            SELECT best_bid, best_ask, spread_pct FROM decision_book_tape
-            WHERE symbol=? AND best_bid>0 AND best_ask>0 AND ts_utc<=? AND ts_utc>=?
-            ORDER BY ts_utc DESC LIMIT 1
-            """,
-            (str(symbol or "").replace("/", "").replace("-", "").upper(), stamp, floor),
-        ).fetchone()
+        from backend.config.protected_execution import ORDERBOOK_MAX_AGE_SEC
+
+        try:
+            row = conn.execute(
+                """
+                SELECT best_bid, best_ask, spread_pct FROM decision_book_tape
+                WHERE symbol=? AND book_source='paper_executable_quote'
+                  AND best_bid>0 AND best_ask>0 AND ts_utc<=? AND ts_utc>=?
+                  AND (book_age_sec IS NULL OR book_age_sec <= ?)
+                ORDER BY ts_utc DESC LIMIT 1
+                """,
+                (
+                    str(symbol or "").replace("/", "").replace("-", "").upper(),
+                    stamp,
+                    floor,
+                    float(ORDERBOOK_MAX_AGE_SEC),
+                ),
+            ).fetchone()
+        except sqlite3.OperationalError:
+            return out
     except sqlite3.Error:
         return out
     finally:

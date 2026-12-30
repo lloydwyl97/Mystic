@@ -58,6 +58,44 @@ def test_day_context_reads_closed_multihour_returns(tmp_path):
     assert abs(day_context_rank_tilt(ctx)) <= 0.003
 
 
+def _insert_htf(conn, symbol, interval, start, count, step, base):
+    for i in range(count):
+        ts = start + i * step
+        close = base * (1.0 + 0.001 * i)
+        stamp = datetime.fromtimestamp(ts, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+        conn.execute(
+            "INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)",
+            (symbol, interval, stamp, close, close, close, close, 10.0),
+        )
+
+
+def test_day_htf_context_requires_contiguous_fresh_bars(tmp_path):
+    db = tmp_path / "htf.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE feature_ohlcv (symbol TEXT, interval TEXT, ts TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+    as_of = 1_767_009_600  # aligned 4h close
+    last_15 = as_of - 900
+    last_1h = as_of - 3600
+    last_4h = as_of - 14400
+    _insert_htf(conn, "ETH-USDT", "15m", last_15 - 7 * 900, 8, 900, 1570.0)
+    _insert_htf(conn, "ETH-USDT", "1h", last_1h - 29 * 3600, 30, 3600, 1570.0)
+    _insert_htf(conn, "ETH-USDT", "4h", last_4h - 8 * 14400, 9, 14400, 1570.0)
+    _insert_htf(conn, "BTC-USDT", "15m", last_15 - 7 * 900, 8, 900, 49000.0)
+    _insert_htf(conn, "BTC-USDT", "1h", last_1h - 29 * 3600, 30, 3600, 49000.0)
+    _insert_htf(conn, "BTC-USDT", "4h", last_4h - 8 * 14400, 9, 14400, 49000.0)
+    conn.commit()
+    fresh = read_day_intraday_context(str(db), "ETHUSDT", as_of=as_of)
+    assert fresh["horizons"]["1h"] is not None
+    assert fresh["horizons"]["4h"] is not None
+    gap_stamp = datetime.fromtimestamp(last_1h - 3600, timezone.utc).strftime("%Y-%m-%d %H:%M:%S.000000")
+    conn.execute("DELETE FROM feature_ohlcv WHERE symbol='ETH-USDT' AND interval='1h' AND ts=?", (gap_stamp,))
+    conn.commit()
+    gapped = read_day_intraday_context(str(db), "ETHUSDT", as_of=as_of)
+    assert gapped["horizons"]["1h"] is None
+    assert gapped["horizons"]["2h"] is None
+    conn.close()
+
+
 def test_preserved_terminal_equal_to_net_does_not_sell_a_winner():
     from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 
@@ -147,6 +185,8 @@ def test_profitable_multihour_hold_is_not_cut_by_weaker_terminal():
     assert day_multihour_hold_terminal(failed, unrealized_net=-0.003, terminal=-0.0031, mfe=0.0002, roundtrip_cost=0.00066) == -0.0031
     pullback = {"developing_trend": True, "established_trend": True, "reversal": False, "trend_exhaustion": False}
     assert day_multihour_hold_terminal(pullback, unrealized_net=-0.0004, terminal=-0.0006, mfe=0.0032, roundtrip_cost=0.00066) == -0.0004
+    broken = {"developing_trend": False, "established_trend": False, "reversal": True, "trend_exhaustion": True}
+    assert day_multihour_hold_terminal(broken, unrealized_net=-0.0004, terminal=-0.0006, mfe=0.0032, roundtrip_cost=0.00066) == -0.0006
 
 
 def test_scalp_opportunity_ids_are_minute_scoped():

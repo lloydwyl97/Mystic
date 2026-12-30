@@ -1212,15 +1212,13 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         if eng_id == DAY and market_path is not None:
             from backend.services.day_intraday_context import (
                 day_context_rank_tilt,
-                forecast_calibration_adjustment,
                 read_day_intraday_context,
             )
 
             day_context = read_day_intraday_context(str(market_path), sig.symbol, as_of=float(decision))
             context_tilt = day_context_rank_tilt(day_context)
-            if paper_path is not None:
-                calibration_adj = forecast_calibration_adjustment(str(paper_path), sig.setup, before=float(decision))
-            expected_net = float(expected_net) + float(context_tilt) + float(calibration_adj)
+            # Confirmed forecast error is already in counterfactual_adjustment.
+            expected_net = float(expected_net) + float(context_tilt)
             from backend.services.adaptive_learning import day_size_mult
 
             risk = max(float(getattr(sig, "atr_15m", 0.0) or 0.0) / max(float(getattr(sig, "close_price", 0.0) or 0.0), 1e-12), 0.00066)
