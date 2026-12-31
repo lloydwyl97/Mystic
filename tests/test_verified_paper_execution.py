@@ -1127,6 +1127,49 @@ async def test_paper_buy_honors_verified_symbol_cooldown(tmp_path, paper_mode, m
 
 
 @pytest.mark.asyncio
+async def test_structure_opportunity_retries_after_cooldown_reject(tmp_path, paper_mode, monkeypatch):
+    market = tmp_path / "market.db"
+    market.write_bytes(b"")
+    runner = paper.VerifiedPaper(market, cash=500, latency={"BUY": 0.0, "SELL": 0.0})
+    filters = SimpleNamespace(step_size=0.1, min_qty=0.1, min_notional=10)
+    cfg = SimpleNamespace(scalp_live_max_notional=0, daily_loss_limit_pct=0.02, max_consecutive_losses=3, breaker_recovery_sec=120, circuit_breaker_epoch="")
+    now_bar = int(time.time()) // 60 * 60
+
+    async def get_filters(_):
+        return filters
+
+    async def ask(_):
+        return 50.0, 0.01
+
+    async def fill_fn(symbol, side, qty, *_a, **_k):
+        ts = time.time()
+        px = 50.0 if side == "BUY" else 49.5
+        return (1.0, px, 0.01, ts, ts), ""
+
+    runner.filters.get_symbol_filters = get_filters
+    monkeypatch.setattr(runner, "_try_fill", fill_fn)
+    first = SimpleNamespace(symbol="ETHUSDT", setup="BTC_LEAD_LAG_CATCHUP", opportunity_id="struct-eth-open", atr_15m=1.0, bar_close_ts=now_bar)
+    await runner._candidate(paper.DAY, first, ask, cfg, False)
+    pos = paper.status(market)["positions"][0]
+    await runner._exit(pos, 48.0, 48.0, time.time() + 10)
+    cooled = SimpleNamespace(symbol="ETHUSDT", setup="BREAKOUT_CONTINUATION", opportunity_id="struct-eth", atr_15m=1.0, bar_close_ts=now_bar + 900)
+    await runner._candidate(paper.DAY, cooled, ask, cfg, False)
+    with closing(sqlite3.connect(runner.path)) as db:
+        assert db.execute("SELECT result FROM paper_decisions WHERE opportunity='struct-eth'").fetchone()[0] == "PAPER_VERIFIED_COOLDOWN"
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 0
+    assert runner._undecided_signals([cooled]) == []
+    later = SimpleNamespace(symbol="ETHUSDT", setup="BREAKOUT_CONTINUATION", opportunity_id="struct-eth", atr_15m=1.0, bar_close_ts=now_bar + 1800)
+    retryable = runner._undecided_signals([later])
+    assert [sig.opportunity_id for sig in retryable] == ["struct-eth"]
+    monkeypatch.setattr(paper, "is_symbol_on_verified_cooldown", lambda *_a, **_k: False)
+    await runner._candidate(paper.DAY, later, ask, cfg, False)
+    with closing(sqlite3.connect(runner.path)) as db:
+        assert db.execute("SELECT result FROM paper_decisions WHERE opportunity='struct-eth'").fetchone()[0] == "PAPER_FILLED"
+        assert db.execute("SELECT COUNT(*) FROM paper_positions").fetchone()[0] == 1
+    assert runner._undecided_signals([later]) == []
+
+
+@pytest.mark.asyncio
 async def test_missing_orderbook_does_not_seal_paper_opportunity(tmp_path, paper_mode, monkeypatch):
     market = tmp_path / "market.db"
     market.write_bytes(b"")

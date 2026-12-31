@@ -62,6 +62,25 @@ _TRANSIENT_ENTRY_RESULTS = frozenset(
         "NO_ARRIVAL_BOOK_ID",
     }
 )
+
+
+def _entry_decision_seals_opportunity(result: str | None, prior_decision_at=None, current_decision_at=None) -> bool:
+    """A fill permanently consumes an opportunity. A non-fill seals only this 15m bucket.
+
+    DAY structure IDs are symbol+setup+anchor, so the same setup can reappear on a
+    later 15m close. Cooldown, capacity, and other non-fill decisions stay retryable
+    after that later close. Repeats of the same 15m bucket on later minutes stay sealed.
+    """
+    if str(result or "") == "PAPER_FILLED":
+        return True
+    if prior_decision_at is None or current_decision_at is None:
+        return False
+    try:
+        return int(float(prior_decision_at) // 900) == int(float(current_decision_at) // 900)
+    except (TypeError, ValueError):
+        return False
+
+
 _DEFAULT_LEARNING_DB = "/home/mystic/mystic_research/prediction_ledger.adaptive.db"
 SCHEMA = """
 CREATE TABLE IF NOT EXISTS paper_account(id INTEGER PRIMARY KEY CHECK(id=1), principal REAL, cash REAL, high REAL, started REAL, heartbeat REAL, last_bar INTEGER);
@@ -1758,8 +1777,22 @@ class VerifiedPaper:
             return signals
         placeholders = ",".join("?" for _ in opp_ids)
         with _connect(self.path, read_only=True) as db:
-            decided = {r[0] for r in db.execute(f"SELECT opportunity FROM paper_decisions WHERE opportunity IN ({placeholders})", opp_ids)}
-        return [s for s in signals if not hasattr(s, "opportunity_id") or s.opportunity_id not in decided]
+            prior = {
+                r[0]: (r[1], r[2])
+                for r in db.execute(
+                    f"SELECT opportunity, result, decision_at FROM paper_decisions WHERE opportunity IN ({placeholders})",
+                    opp_ids,
+                )
+            }
+        kept = []
+        for sig in signals:
+            if not hasattr(sig, "opportunity_id"):
+                kept.append(sig)
+                continue
+            row = prior.get(sig.opportunity_id)
+            if row is None or not _entry_decision_seals_opportunity(row[0], row[1], getattr(sig, "bar_close_ts", None)):
+                kept.append(sig)
+        return kept
 
     async def _entries(self, bar, resolve_ask, cfg, *, inputs=None, evaluated_at: float | None = None):
         if not decision_engine_enabled() or not await asyncio.to_thread(self._bar_due, bar):
@@ -1848,7 +1881,8 @@ class VerifiedPaper:
     async def _candidate(self, engine, sig, resolve_ask, cfg, blocked, *, allow_orders: bool = True, submit_deadline=None):
         def _read_candidate():
             with _connect(self.path, read_only=True) as db:
-                if db.execute("SELECT 1 FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone():
+                prior = db.execute("SELECT result, decision_at FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone()
+                if prior is not None and _entry_decision_seals_opportunity(prior[0], prior[1], getattr(sig, "bar_close_ts", None)):
                     return None
                 return self._positions(db)
 
@@ -2020,6 +2054,11 @@ class VerifiedPaper:
             if flow:
                 entry_ctx_dict["order_flow_bar"] = flow
             entry_ctx_json = json.dumps(entry_ctx_dict, separators=(",", ":"), default=str) if entry_ctx_dict else None
+            prior = db.execute("SELECT result, decision_at FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,)).fetchone()
+            if prior is not None and _entry_decision_seals_opportunity(prior[0], prior[1], getattr(sig, "bar_close_ts", None)):
+                return
+            if prior is not None:
+                db.execute("DELETE FROM paper_decisions WHERE opportunity=?", (sig.opportunity_id,))
             db.execute(
                 "INSERT INTO paper_decisions VALUES (?,?,?,?,?,?,?)",
                 (
