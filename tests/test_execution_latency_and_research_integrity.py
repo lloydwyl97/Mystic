@@ -209,6 +209,34 @@ def test_timeout_missing_data_restart_and_outage_do_not_replay_orders(monkeypatc
     assert integ._last_verified_alpha_bar_open == 5_000
 
 
+def test_restart_restores_paper_last_bar_and_catches_up_the_gap(tmp_path, monkeypatch: pytest.MonkeyPatch) -> None:
+    paper_db = tmp_path / "verified_paper_execution.db"
+    conn = sqlite3.connect(paper_db)
+    conn.execute("CREATE TABLE paper_account(id INTEGER PRIMARY KEY, last_bar INTEGER)")
+    conn.execute("INSERT INTO paper_account(id, last_bar) VALUES (1, 1000)")
+    conn.commit()
+    conn.close()
+
+    integ = PortfolioEngineIntegration()
+    integ.engine = type("_StubEng", (), {"db_path": "unused"})()  # type: ignore[assignment]
+    calls: list[int] = []
+
+    class _Paper:
+        path = paper_db
+
+        async def entries(self, bar: int, *_args: object, **_kwargs: object) -> bool:
+            calls.append(int(bar))
+            return True
+
+    monkeypatch.setattr(integ, "_verified_paper_account", _Paper)
+    integ._last_verified_alpha_bar_open = 0
+    assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=1_600)) is True
+    assert calls[0] == 1_060
+    assert calls[-1] == 1_600
+    assert 1_000 not in calls
+    assert integ._last_verified_alpha_bar_open == 1_600
+
+
 @pytest.mark.asyncio
 async def test_slow_verified_pass_does_not_cancel_a_durable_fill(monkeypatch):
     started = asyncio.Event()

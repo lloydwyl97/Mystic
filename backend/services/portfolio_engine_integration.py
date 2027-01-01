@@ -2449,6 +2449,14 @@ class PortfolioEngineIntegration:
                 await self._process_scalp_v2_verified_signals()
                 self._last_verified_alpha_bar_open = max(last_done, int(cur_bar))
                 return True
+            if int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0) <= 0:
+                paper_path = getattr(paper, "path", None)
+                if paper_path is not None:
+                    restored = await asyncio.to_thread(self._verified_paper_last_bar, paper_path)
+                    if restored > 0:
+                        self._last_verified_alpha_bar_open = restored
+            if int(cur_bar) <= int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0):
+                return False
             from backend.services.binance_scalp.config import get_scalp_config
 
             latest = int(cur_bar)
@@ -2483,6 +2491,23 @@ class PortfolioEngineIntegration:
                 if bar >= latest:
                     break
             return processed
+
+    @staticmethod
+    def _verified_paper_last_bar(paper_path) -> int:
+        import sqlite3
+        from pathlib import Path
+
+        path = Path(paper_path)
+        if not path.is_file():
+            return 0
+        conn = sqlite3.connect(f"{path.resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT last_bar FROM paper_account WHERE id=1").fetchone()
+            return int(row[0] or 0) if row and row[0] is not None else 0
+        except sqlite3.Error:
+            return 0
+        finally:
+            conn.close()
 
     @staticmethod
     def _verified_paper_open_count(paper_path) -> int:
