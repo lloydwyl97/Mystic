@@ -123,7 +123,7 @@ def qualified_metadata(raw, *, symbol, observed, age, last_id):
 def _connect(path):
     # Existing SQLite market file only; bounded busy time, no schema or PRAGMA
     # journal changes on the live writer. A busy sample remains missing.
-    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=2.0)
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=4.0)
 
 
 def ensure_capture_table(path):
@@ -207,17 +207,22 @@ def sample_once(path, redis, last_ids, *, clock=time.time):
             counts[reason] += 1
         else:
             samples.append(row)
-    try:
-        persist_samples(path, samples)
-    except sqlite3.OperationalError:
-        time.sleep(0.2)
+    last_error: Exception | None = None
+    for attempt in range(3):
         try:
             persist_samples(path, samples)
+            last_error = None
+            break
+        except sqlite3.OperationalError as exc:
+            last_error = exc
+            if attempt < 2:
+                time.sleep(0.2 * (attempt + 1))
+                continue
         except (sqlite3.Error, OSError) as exc:
             counts[f"storage_{type(exc).__name__}"] += len(samples)
             return dict(counts)
-    except (sqlite3.Error, OSError) as exc:
-        counts[f"storage_{type(exc).__name__}"] += len(samples)
+    if last_error is not None:
+        counts[f"storage_{type(last_error).__name__}"] += len(samples)
         return dict(counts)
     for row in samples:
         last_ids[row["symbol"]] = row["update"]

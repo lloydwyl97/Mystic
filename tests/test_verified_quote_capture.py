@@ -105,14 +105,14 @@ def test_storage_contention_retries_once_then_stores(monkeypatch, tmp_path):
 
     def flaky_persist(path, samples):
         calls["n"] += 1
-        if calls["n"] == 1:
+        if calls["n"] < 3:
             raise sqlite3.OperationalError("locked")
         return real(path, samples)
 
     monkeypatch.setattr(cap, "persist_samples", flaky_persist)
     last = {}
     out = cap.sample_once(db, Redis(), last, clock=lambda: 100.0)
-    assert calls["n"] == 2
+    assert calls["n"] == 3
     assert out.get("stored") == 4
     assert last == dict.fromkeys(cap.SYMBOLS, 7)
 

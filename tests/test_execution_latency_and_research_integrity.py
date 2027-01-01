@@ -258,6 +258,35 @@ def test_quote_and_checkpoint_windows_stay_off_the_minute_close() -> None:
     assert PortfolioEngineIntegration._wal_checkpoint_window_open(48.0) is False
 
 
+def test_truncate_checkpoint_shrinks_a_large_wal(tmp_path: Path) -> None:
+    db = tmp_path / "market.db"
+    writer = sqlite3.connect(db)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE t(x INTEGER)")
+    writer.executemany("INSERT INTO t VALUES (?)", [(i,) for i in range(4000)])
+    writer.commit()
+    wal = Path(str(db) + "-wal")
+    assert wal.is_file() and wal.stat().st_size > 0
+    before = wal.stat().st_size
+    writer.close()
+    PortfolioEngineIntegration._checkpoint_market_wal_if_large(str(db), max_wal_bytes=1)
+    after = wal.stat().st_size if wal.is_file() else 0
+    assert after < before
+
+
+def test_verified_paper_exit_stats_count_recent_hold_decisions(tmp_path: Path) -> None:
+    db = tmp_path / "paper.db"
+    now = time.time()
+    with sqlite3.connect(db) as conn:
+        conn.execute("CREATE TABLE paper_positions (opportunity TEXT, dust INTEGER)")
+        conn.execute("CREATE TABLE paper_position_decisions (opportunity TEXT, evaluated_at REAL)")
+        conn.execute("INSERT INTO paper_positions VALUES ('sol', 0), ('xrp', 0)")
+        conn.execute("INSERT INTO paper_position_decisions VALUES ('sol', ?), ('xrp', ?)", (now, now - 120.0))
+    active, evaluated = PortfolioEngineIntegration._verified_paper_exit_stats(db, max_age_sec=90.0)
+    assert active == 2
+    assert evaluated == 1
+
+
 @pytest.mark.asyncio
 async def test_slow_verified_pass_does_not_cancel_a_durable_fill(monkeypatch):
     started = asyncio.Event()

@@ -2522,6 +2522,30 @@ class PortfolioEngineIntegration:
             conn.close()
 
     @staticmethod
+    def _verified_paper_exit_stats(paper_path, *, max_age_sec: float = 90.0) -> tuple[int, int]:
+        """Open verified-paper lots and how many had an exit decision recently."""
+        import sqlite3
+        from pathlib import Path
+
+        conn = sqlite3.connect(f"{Path(paper_path).resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            opens = [str(row[0]) for row in conn.execute("SELECT opportunity FROM paper_positions WHERE COALESCE(dust,0)=0")]
+            if not opens:
+                return 0, 0
+            cutoff = time.time() - float(max_age_sec)
+            evaluated = 0
+            for opportunity in opens:
+                row = conn.execute(
+                    "SELECT 1 FROM paper_position_decisions WHERE opportunity=? AND evaluated_at>=? LIMIT 1",
+                    (opportunity, cutoff),
+                ).fetchone()
+                if row:
+                    evaluated += 1
+            return len(opens), evaluated
+        finally:
+            conn.close()
+
+    @staticmethod
     def _large_table_retention_window_open(second: float) -> bool:
         # An 8s retention pass that starts at second 40 still finishes before
         # the next 1m close. Starting at second 48 spilled into that close.
@@ -2536,7 +2560,7 @@ class PortfolioEngineIntegration:
 
     @staticmethod
     def _wal_checkpoint_window_open(second: float) -> bool:
-        # PASSIVE checkpoint uses an 8s busy timeout. Starting after second 40
+        # TRUNCATE checkpoint uses an 8s busy timeout. Starting after second 40
         # can spill into the next 1m close, same as retention.
         return 20.0 <= float(second) <= 40.0
 
@@ -2552,12 +2576,29 @@ class PortfolioEngineIntegration:
             return
         import sqlite3
 
+        wal_before = wal.stat().st_size
         conn = sqlite3.connect(str(market_path), timeout=8.0)
         try:
             conn.execute("PRAGMA busy_timeout=8000")
-            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+            # PASSIVE checkpoints frames but leaves a large WAL file in place.
+            # TRUNCATE is what actually returns that disk and keeps the 64MB gate honest.
+            busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            if busy:
+                busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         finally:
             conn.close()
+        try:
+            wal_after = wal.stat().st_size if wal.is_file() else 0
+        except OSError:
+            wal_after = -1
+        logger.info(
+            "MARKET_WAL_CHECKPOINT busy=%s log=%s checkpointed=%s wal_before=%s wal_after=%s",
+            busy,
+            log_frames,
+            checkpointed,
+            wal_before,
+            wal_after,
+        )
 
     def _verified_paper_account(self):
         from backend.services.verified_paper_execution import VerifiedPaper, decision_engine_enabled
@@ -2706,18 +2747,18 @@ class PortfolioEngineIntegration:
                             captured.clear()
                         now = time.time()
                         second = now % 60.0
+                        last_ckpt = float(getattr(self, "_last_market_wal_checkpoint", 0.0) or 0.0)
+                        if self._wal_checkpoint_window_open(second) and now - last_ckpt >= 60.0:
+                            await asyncio.to_thread(self._checkpoint_market_wal_if_large, str(paper.market))
+                            self._last_market_wal_checkpoint = now
+                        now = time.time()
+                        second = now % 60.0
                         if len(captured) != 4 and self._universe_quote_window_open(second):
                             await self._await_verified_pass(
                                 paper._record_universe_quotes(captured=captured, capture_minute=minute),
                                 timeout=20,
                                 warning="EXECUTABLE_QUOTE_SLOW",
                             )
-                        now = time.time()
-                        second = now % 60.0
-                        last_ckpt = float(getattr(self, "_last_market_wal_checkpoint", 0.0) or 0.0)
-                        if self._wal_checkpoint_window_open(second) and now - last_ckpt >= 60.0:
-                            await asyncio.to_thread(self._checkpoint_market_wal_if_large, str(paper.market))
-                            self._last_market_wal_checkpoint = now
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -4044,27 +4085,40 @@ class PortfolioEngineIntegration:
             root_level_name = logging.getLevelName(root_level) if root_level else "NOTSET"
             pass_stats = getattr(getattr(self, "engine", None), "_last_exit_pass_stats", None) or {}
             active_positions = len(filtered_positions)
+            evaluated = pass_stats.get("evaluated", 0)
+            failed = pass_stats.get("failed", 0)
             try:
                 from backend.services.verified_paper_execution import decision_engine_enabled
 
                 if decision_engine_enabled():
-                    paper = getattr(self, "_verified_paper", None)
+                    paper = await self._get_verified_paper_account()
                     paper_path = getattr(paper, "path", None)
                     if paper_path is not None:
-                        active_positions = await asyncio.to_thread(self._verified_paper_open_count, paper_path)
+                        active_positions, evaluated = await asyncio.to_thread(self._verified_paper_exit_stats, paper_path)
+                        failed = 0
             except Exception:
                 logger.debug("EXIT_CHECK_HEARTBEAT_VERIFIED_COUNT_FAILED", exc_info=True)
             logger.warning(
                 "EXIT_CHECK_HEARTBEAT active_positions=%d positions_evaluated=%s position_passes_failed=%s day_mode=%s root_loglevel=%s monitor_interval_sec=%s",
                 active_positions,
-                pass_stats.get("evaluated", 0),
-                pass_stats.get("failed", 0),
+                evaluated,
+                failed,
                 DAY_MODE_ENABLED,
                 root_level_name,
                 self._exit_monitor_interval,
             )
             with contextlib.suppress(Exception):
                 await self._log_signal_staleness_alerts()
+
+        try:
+            from backend.services.verified_paper_execution import decision_engine_enabled
+
+            if decision_engine_enabled():
+                # Verified paper owns live exits. The legacy monitor was counting
+                # those lots as active while evaluating none of them.
+                return []
+        except Exception:
+            logger.debug("VERIFIED_EXIT_MONITOR_GATE_FAILED", exc_info=True)
 
         try:
             current_bar = int(time.time() / self.bar_interval) * self.bar_interval
