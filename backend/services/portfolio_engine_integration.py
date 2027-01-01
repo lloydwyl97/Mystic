@@ -2522,6 +2522,12 @@ class PortfolioEngineIntegration:
             conn.close()
 
     @staticmethod
+    def _large_table_retention_window_open(second: float) -> bool:
+        # An 8s retention pass that starts at second 40 still finishes before
+        # the next 1m close. Starting at second 48 spilled into that close.
+        return 20.0 <= float(second) <= 40.0
+
+    @staticmethod
     def _checkpoint_market_wal_if_large(market_path: str, *, max_wal_bytes: int = 64 * 1024 * 1024) -> None:
         from pathlib import Path
 
@@ -2533,9 +2539,9 @@ class PortfolioEngineIntegration:
             return
         import sqlite3
 
-        conn = sqlite3.connect(str(market_path), timeout=2.0)
+        conn = sqlite3.connect(str(market_path), timeout=8.0)
         try:
-            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute("PRAGMA busy_timeout=8000")
             conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
         finally:
             conn.close()
@@ -5141,7 +5147,7 @@ class PortfolioEngineIntegration:
                     # Stay off the 1m close window. A 44s retention pass delayed
                     # the verified paper scan by locking the market database.
                     second = time.time() % 60.0
-                    if second < 20.0 or second > 48.0:
+                    if not self._large_table_retention_window_open(second):
                         retry_deferred = True
                         await asyncio.sleep(2.0)
                         continue

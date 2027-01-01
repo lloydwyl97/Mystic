@@ -1629,7 +1629,7 @@ class VerifiedPaper:
 
             ready = await asyncio.to_thread(synchronized_bar_ready, str(self.market), int(bar))
             if ready is False:
-                for _ in range(6):
+                for _ in range(20):
                     await asyncio.sleep(0.4)
                     ready = await asyncio.to_thread(synchronized_bar_ready, str(self.market), int(bar))
                     if ready is not False:

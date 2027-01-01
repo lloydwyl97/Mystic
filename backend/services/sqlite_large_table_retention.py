@@ -521,106 +521,130 @@ def run_large_table_retention(
     started = time.monotonic()
     summary: dict[str, Any] = {"tables": {}, "total_deleted": 0}
 
+    def _budget_exhausted() -> bool:
+        return time.monotonic() - started >= run_budget
+
+    def _interrupt_when_over_budget() -> int:
+        return 1 if _budget_exhausted() else 0
+
     def _run() -> None:
         with connect_rw(path) as conn:
             if cooperative:
                 # Background maintenance must yield quickly to execution writes.
                 conn.execute("PRAGMA busy_timeout=100")
-            for policy in RETENTION_POLICIES:
-                if time.monotonic() - started >= run_budget:
-                    summary.setdefault("stopped_early", "run_time_budget")
+            # A 12G tape scan can ignore the between-table budget and hold the
+            # market writer across the next 1m close. Abort the SQLite VM instead.
+            conn.set_progress_handler(_interrupt_when_over_budget, 1000)
+            try:
+                _run_policies(conn)
+            finally:
+                conn.set_progress_handler(None, 0)
+
+    def _run_policies(conn: sqlite3.Connection) -> None:
+        for policy in RETENTION_POLICIES:
+            if _budget_exhausted():
+                summary.setdefault("stopped_early", "run_time_budget")
+                break
+
+            entry: dict[str, Any] = {
+                "keep_days": policy.keep_days,
+                "ts_column": policy.ts_column,
+                "deleted": 0,
+                "batches": 0,
+            }
+            summary["tables"][policy.table] = entry
+
+            if not _table_exists(conn, policy.table):
+                entry["status"] = "skipped"
+                entry["reason"] = "table_missing"
+                logger.info("LARGE_TABLE_RETENTION: skip %s (table missing)", policy.table)
+                continue
+
+            if not _column_exists(conn, policy.table, policy.ts_column):
+                entry["status"] = "skipped"
+                entry["reason"] = f"timestamp_column_missing:{policy.ts_column}"
+                logger.warning(
+                    "LARGE_TABLE_RETENTION: skip %s (%s column missing)",
+                    policy.table,
+                    policy.ts_column,
+                )
+                continue
+
+            if policy.table in PROTECTED_TABLES:
+                entry["status"] = "skipped"
+                entry["reason"] = "protected_research_authority"
+                logger.info("LARGE_TABLE_RETENTION: skip %s (protected)", policy.table)
+                continue
+
+            cutoff, floor = effective_cutoff(conn, policy)
+            entry["cutoff"] = cutoff
+            if floor:
+                entry["lock_floor"] = floor
+            deleted_total = 0
+            batches = 0
+
+            while batches < max_batches and not _budget_exhausted():
+                try:
+                    conn.execute("BEGIN IMMEDIATE")
+                    n = _delete_one_batch(conn, policy, cutoff, batch_sz)
+                    conn.commit()
+                except sqlite3.OperationalError as exc:
+                    conn.rollback()
+                    message = str(exc).lower()
+                    if cooperative and "locked" in message:
+                        entry["deferred"] = "writer_busy"
+                        summary.setdefault("stopped_early", "writer_busy")
+                        break
+                    if "interrupt" in message:
+                        entry["deferred"] = "run_time_budget"
+                        summary.setdefault("stopped_early", "run_time_budget")
+                        break
+                    raise
+                except Exception:
+                    conn.rollback()
+                    raise
+
+                if n <= 0:
                     break
+                deleted_total += n
+                batches += 1
+                if n < batch_sz:
+                    break
+                time.sleep(0.05 if cooperative else 0.01)
 
-                entry: dict[str, Any] = {
-                    "keep_days": policy.keep_days,
-                    "ts_column": policy.ts_column,
-                    "deleted": 0,
-                    "batches": 0,
-                }
-                summary["tables"][policy.table] = entry
+            entry["deleted"] = deleted_total
+            entry["batches"] = batches
+            entry["status"] = "partial" if entry.get("deferred") else ("ok" if deleted_total or batches == 0 else "partial")
+            summary["total_deleted"] += deleted_total
 
-                if not _table_exists(conn, policy.table):
-                    entry["status"] = "skipped"
-                    entry["reason"] = "table_missing"
-                    logger.info("LARGE_TABLE_RETENTION: skip %s (table missing)", policy.table)
-                    continue
-
-                if not _column_exists(conn, policy.table, policy.ts_column):
-                    entry["status"] = "skipped"
-                    entry["reason"] = f"timestamp_column_missing:{policy.ts_column}"
-                    logger.warning(
-                        "LARGE_TABLE_RETENTION: skip %s (%s column missing)",
-                        policy.table,
-                        policy.ts_column,
-                    )
-                    continue
-
-                if policy.table in PROTECTED_TABLES:
-                    entry["status"] = "skipped"
-                    entry["reason"] = "protected_research_authority"
-                    logger.info("LARGE_TABLE_RETENTION: skip %s (protected)", policy.table)
-                    continue
-
-                cutoff, floor = effective_cutoff(conn, policy)
-                entry["cutoff"] = cutoff
-                if floor:
-                    entry["lock_floor"] = floor
-                deleted_total = 0
-                batches = 0
-
-                while batches < max_batches and time.monotonic() - started < run_budget:
-                    try:
-                        conn.execute("BEGIN IMMEDIATE")
-                        n = _delete_one_batch(conn, policy, cutoff, batch_sz)
-                        conn.commit()
-                    except sqlite3.OperationalError as exc:
-                        conn.rollback()
-                        if cooperative and "locked" in str(exc).lower():
-                            entry["deferred"] = "writer_busy"
-                            summary.setdefault("stopped_early", "writer_busy")
-                            break
-                        raise
-                    except Exception:
-                        conn.rollback()
-                        raise
-
-                    if n <= 0:
-                        break
-                    deleted_total += n
-                    batches += 1
-                    if n < batch_sz:
-                        break
-                    time.sleep(0.05 if cooperative else 0.01)
-
-                entry["deleted"] = deleted_total
-                entry["batches"] = batches
-                entry["status"] = "partial" if entry.get("deferred") else ("ok" if deleted_total or batches == 0 else "partial")
-                summary["total_deleted"] += deleted_total
-
-                if deleted_total:
-                    logger.info(
-                        "LARGE_TABLE_RETENTION: %s deleted=%d batches=%d cutoff=%s keep_days=%d",
-                        policy.table,
-                        deleted_total,
-                        batches,
-                        cutoff,
-                        policy.keep_days,
-                    )
-                else:
-                    logger.info(
-                        "LARGE_TABLE_RETENTION: %s nothing to delete (keep_days=%d cutoff=%s)",
-                        policy.table,
-                        policy.keep_days,
-                        cutoff,
-                    )
+            if deleted_total:
+                logger.info(
+                    "LARGE_TABLE_RETENTION: %s deleted=%d batches=%d cutoff=%s keep_days=%d",
+                    policy.table,
+                    deleted_total,
+                    batches,
+                    cutoff,
+                    policy.keep_days,
+                )
+            else:
+                logger.info(
+                    "LARGE_TABLE_RETENTION: %s nothing to delete (keep_days=%d cutoff=%s)",
+                    policy.table,
+                    policy.keep_days,
+                    cutoff,
+                )
 
     if cooperative:
         try:
             _run()
         except sqlite3.OperationalError as exc:
-            if "locked" not in str(exc).lower():
+            message = str(exc).lower()
+            if "interrupt" in message:
+                summary.setdefault("stopped_early", "run_time_budget")
+            elif "locked" not in message:
                 raise
-            summary.setdefault("stopped_early", "writer_busy")
+            else:
+                summary.setdefault("stopped_early", "writer_busy")
     else:
         run_locked_retry(_run)
     summary["elapsed_sec"] = round(time.monotonic() - started, 3)

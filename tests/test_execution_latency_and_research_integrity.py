@@ -237,6 +237,14 @@ def test_restart_restores_paper_last_bar_and_catches_up_the_gap(tmp_path, monkey
     assert integ._last_verified_alpha_bar_open == 1_600
 
 
+def test_retention_window_finishes_before_the_next_minute_close() -> None:
+    assert PortfolioEngineIntegration._large_table_retention_window_open(20.0) is True
+    assert PortfolioEngineIntegration._large_table_retention_window_open(40.0) is True
+    assert PortfolioEngineIntegration._large_table_retention_window_open(19.9) is False
+    assert PortfolioEngineIntegration._large_table_retention_window_open(40.1) is False
+    assert PortfolioEngineIntegration._large_table_retention_window_open(48.0) is False
+
+
 @pytest.mark.asyncio
 async def test_slow_verified_pass_does_not_cancel_a_durable_fill(monkeypatch):
     started = asyncio.Event()

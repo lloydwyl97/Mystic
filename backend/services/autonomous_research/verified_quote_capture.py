@@ -123,7 +123,7 @@ def qualified_metadata(raw, *, symbol, observed, age, last_id):
 def _connect(path):
     # Existing SQLite market file only; bounded busy time, no schema or PRAGMA
     # journal changes on the live writer. A busy sample remains missing.
-    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=0.4)
+    return sqlite3.connect(Path(path).resolve().as_uri() + "?mode=rw", uri=True, timeout=2.0)
 
 
 def ensure_capture_table(path):

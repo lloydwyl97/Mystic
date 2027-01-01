@@ -317,6 +317,25 @@ def test_dry_run_on_a_missing_database_is_not_an_exception(tmp_path):
     assert report["tables"] == {}
 
 
+def test_cooperative_retention_stops_a_long_tape_scan_at_the_budget(tmp_path):
+    db = tmp_path / "budget.db"
+    conn = sqlite3.connect(db)
+    conn.execute("CREATE TABLE decision_book_tape (ts_utc TEXT, book_source TEXT)")
+    conn.executemany(
+        "INSERT INTO decision_book_tape(ts_utc, book_source) VALUES (?, ?)",
+        [("2020-01-01T00:00:00+00:00", "research")] * 80_000,
+    )
+    conn.commit()
+    conn.close()
+
+    summary = run_large_table_retention(db, cooperative=True, max_run_seconds=5.0, batch_size=50, max_batches_per_table=10_000)
+    assert summary["elapsed_sec"] < 8.0
+    assert summary.get("stopped_early") in {None, "run_time_budget", "writer_busy"}
+    if summary.get("stopped_early") == "run_time_budget":
+        remaining = sqlite3.connect(db).execute("SELECT COUNT(*) FROM decision_book_tape").fetchone()[0]
+        assert remaining > 0
+
+
 # ------------------------------------------------------------------------------------
 # storage monitoring
 # ------------------------------------------------------------------------------------
