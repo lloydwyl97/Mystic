@@ -543,6 +543,8 @@ def _outcome_rows_to_xy_for_strategy(
 
     Returns X, y, symbols, exit_class_multipliers (aligned with y).
     """
+    from backend.services.ai_model_promotion_pac import _row_costs_applied
+
     want = (live_strategy_id or "day").strip().lower()
     empty = (np.array([]), np.array([]), np.array([]), np.array([]))
     if not outcome_rows:
@@ -561,6 +563,7 @@ def _outcome_rows_to_xy_for_strategy(
     skipped_feature_dim = 0
     skipped_missing_symbol = 0
     skipped_parse_error = 0
+    skipped_uncosted = 0
     for r in outcome_rows:
         try:
             tag = _live_strategy_from_outcome_row(r.get("strategy_id"), r.get("context_json"))
@@ -575,6 +578,9 @@ def _outcome_rows_to_xy_for_strategy(
                 fv_row = _infer_outcome_feature_version(r)
                 if fv_row < FEATURE_VERSION_DAY_HTF:
                     skipped_feature_version += 1
+                    continue
+                if not _row_costs_applied(r):
+                    skipped_uncosted += 1
                     continue
             fj = r.get("features_json")
             if not fj:
@@ -610,7 +616,7 @@ def _outcome_rows_to_xy_for_strategy(
         "OUTCOME_XY_FILTER strategy=%s total=%d eligible=%d "
         "skipped_strategy_mismatch=%d skipped_feature_version=%d "
         "skipped_missing_features=%d skipped_feature_dim=%d "
-        "skipped_missing_symbol=%d skipped_parse_error=%d target_dim=%d min_fv=%s",
+        "skipped_missing_symbol=%d skipped_parse_error=%d skipped_uncosted=%d target_dim=%d min_fv=%s",
         want,
         len(outcome_rows),
         len(Xs),
@@ -620,6 +626,7 @@ def _outcome_rows_to_xy_for_strategy(
         skipped_feature_dim,
         skipped_missing_symbol,
         skipped_parse_error,
+        skipped_uncosted,
         target_dim,
         FEATURE_VERSION_DAY_HTF if want == "day" else "n/a",
     )

@@ -209,6 +209,13 @@ def sample_once(path, redis, last_ids, *, clock=time.time):
             samples.append(row)
     try:
         persist_samples(path, samples)
+    except sqlite3.OperationalError:
+        time.sleep(0.2)
+        try:
+            persist_samples(path, samples)
+        except (sqlite3.Error, OSError) as exc:
+            counts[f"storage_{type(exc).__name__}"] += len(samples)
+            return dict(counts)
     except (sqlite3.Error, OSError) as exc:
         counts[f"storage_{type(exc).__name__}"] += len(samples)
         return dict(counts)

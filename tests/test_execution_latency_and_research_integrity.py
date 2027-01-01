@@ -245,6 +245,19 @@ def test_retention_window_finishes_before_the_next_minute_close() -> None:
     assert PortfolioEngineIntegration._large_table_retention_window_open(48.0) is False
 
 
+def test_quote_and_checkpoint_windows_stay_off_the_minute_close() -> None:
+    assert PortfolioEngineIntegration._universe_quote_window_open(0.0) is False
+    assert PortfolioEngineIntegration._universe_quote_window_open(7.9) is False
+    assert PortfolioEngineIntegration._universe_quote_window_open(8.0) is True
+    assert PortfolioEngineIntegration._universe_quote_window_open(28.0) is True
+    assert PortfolioEngineIntegration._universe_quote_window_open(28.1) is False
+    assert PortfolioEngineIntegration._universe_quote_window_open(40.0) is False
+    assert PortfolioEngineIntegration._wal_checkpoint_window_open(19.9) is False
+    assert PortfolioEngineIntegration._wal_checkpoint_window_open(20.0) is True
+    assert PortfolioEngineIntegration._wal_checkpoint_window_open(40.0) is True
+    assert PortfolioEngineIntegration._wal_checkpoint_window_open(48.0) is False
+
+
 @pytest.mark.asyncio
 async def test_slow_verified_pass_does_not_cancel_a_durable_fill(monkeypatch):
     started = asyncio.Event()

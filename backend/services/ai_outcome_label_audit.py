@@ -56,7 +56,7 @@ def build_outcome_label_audit(
                 """
                 SELECT symbol, strategy_id, outcome_class, good_bad_memory_class, churn_flag,
                        features_json, context_json, outcome_label, net_pnl_pct,
-                       actual_net_outcome, realized_pct, score_components_json
+                       actual_net_outcome, realized_pct, gross_pnl_pct, score_components_json
                 FROM ai_outcome_training_rows
                 WHERE strategy_id = ? AND symbol IN (?, ?)
                 ORDER BY id ASC

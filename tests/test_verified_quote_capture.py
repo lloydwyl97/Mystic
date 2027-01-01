@@ -91,6 +91,32 @@ def test_storage_contention_does_not_advance_provenance(monkeypatch, tmp_path):
     assert last == {}
 
 
+def test_storage_contention_retries_once_then_stores(monkeypatch, tmp_path):
+    class Redis:
+        def mget(self, keys):
+            return [json.dumps(payload(100.0, 7)) for _ in keys]
+
+    db = tmp_path / "quotes.db"
+    with sqlite3.connect(db):
+        pass
+    cap.ensure_capture_table(db)
+    calls = {"n": 0}
+    real = cap.persist_samples
+
+    def flaky_persist(path, samples):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise sqlite3.OperationalError("locked")
+        return real(path, samples)
+
+    monkeypatch.setattr(cap, "persist_samples", flaky_persist)
+    last = {}
+    out = cap.sample_once(db, Redis(), last, clock=lambda: 100.0)
+    assert calls["n"] == 2
+    assert out.get("stored") == 4
+    assert last == dict.fromkeys(cap.SYMBOLS, 7)
+
+
 @pytest.mark.parametrize("engine", ["DAY_V2", "SCALP_V2"])
 def test_independent_websocket_fills_quote_gap_not_fabricated_fills(engine):
     paper, market, base, stamp = _fixture(engine)

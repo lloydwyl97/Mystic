@@ -31,9 +31,18 @@ def _symbol_forms(symbol_bus: str) -> tuple[str, str]:
     return bus, ccxt
 
 
+def _row_value(row: sqlite3.Row | dict[str, Any], key: str) -> Any:
+    if isinstance(row, dict):
+        return row.get(key)
+    try:
+        return row[key]
+    except (KeyError, IndexError):
+        return None
+
+
 def _row_net_pnl(row: sqlite3.Row | dict[str, Any]) -> float | None:
     for key in ("net_pnl_pct", "actual_net_outcome", "realized_pct"):
-        raw = row[key] if isinstance(row, sqlite3.Row) else row.get(key)
+        raw = _row_value(row, key)
         if raw is None:
             continue
         try:
@@ -41,6 +50,25 @@ def _row_net_pnl(row: sqlite3.Row | dict[str, Any]) -> float | None:
         except (TypeError, ValueError):
             continue
     return None
+
+
+def _row_gross_pnl(row: sqlite3.Row | dict[str, Any]) -> float | None:
+    raw = _row_value(row, "gross_pnl_pct")
+    if raw is None:
+        return None
+    try:
+        return float(raw)
+    except (TypeError, ValueError):
+        return None
+
+
+def _row_costs_applied(row: sqlite3.Row | dict[str, Any]) -> bool:
+    """False when a stored label kept gross and net identical, so costs were omitted."""
+    gross = _row_gross_pnl(row)
+    net = _row_net_pnl(row)
+    if gross is None or net is None:
+        return True
+    return abs(float(gross) - float(net)) > 1e-12
 
 
 def _row_feature_version(row: sqlite3.Row | dict[str, Any]) -> int:
@@ -93,6 +121,8 @@ def _row_passes_filters(row: sqlite3.Row, *, symbol_bus: str, min_fv: int, min_d
         return False
     if _row_feature_version(row) < min_fv:
         return False
+    if not _row_costs_applied(row):
+        return False
     return _row_net_pnl(row) is not None
 
 
@@ -142,7 +172,8 @@ def build_pac_validation_metrics(
         rows = conn.execute(
             """
             SELECT symbol, strategy_id, outcome_class, good_bad_memory_class, churn_flag,
-                   features_json, context_json, net_pnl_pct, actual_net_outcome, realized_pct
+                   features_json, context_json, net_pnl_pct, actual_net_outcome, realized_pct,
+                   gross_pnl_pct
             FROM ai_outcome_training_rows
             WHERE strategy_id = ?
               AND symbol IN (?, ?)

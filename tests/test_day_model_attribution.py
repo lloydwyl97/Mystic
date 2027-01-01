@@ -160,8 +160,15 @@ def test_live_entry_stamps_attribution_and_outcome_persists_it(tmp_path):
     )
     assert rid
     with sqlite3.connect(db) as conn:
-        comps = json.loads(conn.execute("SELECT score_components_json FROM ai_outcome_training_rows WHERE id=?", (rid,)).fetchone()[0])
+        row = conn.execute(
+            "SELECT score_components_json, estimated_fee_pct, gross_pnl_pct, net_pnl_pct FROM ai_outcome_training_rows WHERE id=?",
+            (rid,),
+        ).fetchone()
+        comps = json.loads(row[0])
     assert comps[ATTRIBUTION_KEY]["attributable"] is False and comps[ATTRIBUTION_KEY]["model_version"] == "abc"
+    assert row[1] == pytest.approx(0.002)
+    assert row[2] == pytest.approx(0.012)
+    assert row[3] == pytest.approx(0.01)
 
 
 def test_auto_promotion_runs_safely_when_enabled(promoted):

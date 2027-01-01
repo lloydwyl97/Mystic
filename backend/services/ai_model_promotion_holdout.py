@@ -149,7 +149,8 @@ def _holdout_split(
             """
             SELECT id, symbol, strategy_id, outcome_class, good_bad_memory_class, churn_flag,
                    features_json, context_json, outcome_label, rank_snapshot_id,
-                   selected_net_expected_value, net_pnl_pct, actual_net_outcome, realized_pct, opened_at_utc, closed_at_utc
+                   selected_net_expected_value, net_pnl_pct, actual_net_outcome, realized_pct,
+                   gross_pnl_pct, opened_at_utc, closed_at_utc
             FROM ai_outcome_training_rows
             WHERE strategy_id = ?
               AND symbol IN (?, ?)
@@ -301,7 +302,8 @@ def load_forward_rows(
             """
             SELECT id, symbol, strategy_id, outcome_class, good_bad_memory_class, churn_flag,
                    features_json, context_json, outcome_label, rank_snapshot_id,
-                   selected_net_expected_value, net_pnl_pct, actual_net_outcome, realized_pct, opened_at_utc, closed_at_utc
+                   selected_net_expected_value, net_pnl_pct, actual_net_outcome, realized_pct,
+                   gross_pnl_pct, opened_at_utc, closed_at_utc
             FROM ai_outcome_training_rows
             WHERE strategy_id = ? AND symbol IN (?, ?) AND features_json IS NOT NULL
               AND julianday(opened_at_utc) > julianday(?)

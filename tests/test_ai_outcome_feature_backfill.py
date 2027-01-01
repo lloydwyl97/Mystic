@@ -174,3 +174,23 @@ def test_outcome_xy_filter_accepts_backfilled_rows():
     assert len(X) == 1
     assert len(w_mult) == 1
     assert syms in (["ETHUSDT"], ["ETH/USDT"])
+
+
+def test_outcome_xy_filter_skips_uncosted_day_rows():
+    feats = [0.2] * 145
+    outcome_rows = [
+        {
+            "symbol": "ETH/USDT",
+            "strategy_id": "day",
+            "features_json": json.dumps(feats),
+            "context_json": json.dumps({"feature_version": 5, "_live_ai_strategy": "day"}),
+            "outcome_label": 1,
+            "good_bad_memory_class": "GOOD",
+            "gross_pnl_pct": 0.01,
+            "net_pnl_pct": 0.01,
+            "selected_net_expected_value": None,
+            "rank_snapshot_id": None,
+        }
+    ]
+    X, _y, _syms, _w = _outcome_rows_to_xy_for_strategy(outcome_rows, "day", 145)
+    assert len(X) == 0

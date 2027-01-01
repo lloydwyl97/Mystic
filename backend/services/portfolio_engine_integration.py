@@ -2528,6 +2528,19 @@ class PortfolioEngineIntegration:
         return 20.0 <= float(second) <= 40.0
 
     @staticmethod
+    def _universe_quote_window_open(second: float) -> bool:
+        # Minute-boundary quote capture was starting at the 1m close and
+        # delaying verified paper scans by ~20-28s. Four 4s book reads can
+        # take 16s, so a pass that starts by second 28 still finishes before 48.
+        return 8.0 <= float(second) <= 28.0
+
+    @staticmethod
+    def _wal_checkpoint_window_open(second: float) -> bool:
+        # PASSIVE checkpoint uses an 8s busy timeout. Starting after second 40
+        # can spill into the next 1m close, same as retention.
+        return 20.0 <= float(second) <= 40.0
+
+    @staticmethod
     def _checkpoint_market_wal_if_large(market_path: str, *, max_wal_bytes: int = 64 * 1024 * 1024) -> None:
         from pathlib import Path
 
@@ -2691,7 +2704,9 @@ class PortfolioEngineIntegration:
                         if current_minute != minute:
                             minute = current_minute
                             captured.clear()
-                        if len(captured) != 4:
+                        now = time.time()
+                        second = now % 60.0
+                        if len(captured) != 4 and self._universe_quote_window_open(second):
                             await self._await_verified_pass(
                                 paper._record_universe_quotes(captured=captured, capture_minute=minute),
                                 timeout=20,
@@ -2700,7 +2715,7 @@ class PortfolioEngineIntegration:
                         now = time.time()
                         second = now % 60.0
                         last_ckpt = float(getattr(self, "_last_market_wal_checkpoint", 0.0) or 0.0)
-                        if 20.0 <= second <= 48.0 and now - last_ckpt >= 60.0:
+                        if self._wal_checkpoint_window_open(second) and now - last_ckpt >= 60.0:
                             await asyncio.to_thread(self._checkpoint_market_wal_if_large, str(paper.market))
                             self._last_market_wal_checkpoint = now
             except asyncio.CancelledError:

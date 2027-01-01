@@ -267,6 +267,7 @@ def record_outcome_training_row(
             "good_bad_memory_class": gb,
             "gross_pnl_pct": gross_pnl_pct,
             "net_pnl_pct": net_profit_pct,
+            "estimated_fee_pct": (max(0.0, float(gross_pnl_pct) - float(net_profit_pct)) if gross_pnl_pct is not None and net_profit_pct is not None else None),
             "trade_was_worth_taking": 1 if ol == 1 else 0,
             "ingested_at_utc": ingested,
             "score_components_json": json.dumps(score_components, separators=(",", ":")),
