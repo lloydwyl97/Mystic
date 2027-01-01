@@ -108,6 +108,8 @@ class PaperPolicyComparison:
         self.baseline.background_quote_capture = primary.background_quote_capture
         self.baseline.last_exit_check = primary.last_exit_check.copy()
         self._baseline_exit_task: asyncio.Task | None = None
+        self._baseline_entry_lock = asyncio.Lock()
+        self._baseline_entry_tasks: set[asyncio.Task] = set()
 
     async def _paired(self, primary_call, baseline_call):
         shared = SharedMarketInputs()
@@ -124,10 +126,39 @@ class PaperPolicyComparison:
 
     async def entries(self, bar, resolve_ask, cfg, blocked, candidates, *, evaluated_at=None):
         inputs = blocked, candidates
+        if self.primary.background_quote_capture:
+            # Production bars must finish on the authoritative book. The
+            # research arm and checkpoint stay ordered, but they cannot hold
+            # the 1m paper scan.
+            await self.primary._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at)
+            task = asyncio.create_task(self._baseline_entries(bar, resolve_ask, cfg, inputs, evaluated_at, candidates))
+            self._baseline_entry_tasks.add(task)
+            task.add_done_callback(self._baseline_entry_tasks.discard)
+            task.add_done_callback(self._report_baseline_entries)
+            return
         await self._paired(
             self.primary._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at),
             self.baseline._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at),
         )
+        await self._checkpoint_bar(bar, candidates)
+
+    async def _baseline_entries(self, bar, resolve_ask, cfg, inputs, evaluated_at, candidates):
+        async with self._baseline_entry_lock:
+            try:
+                await self.baseline._entries(bar, resolve_ask, cfg, inputs=inputs, evaluated_at=evaluated_at)
+            except Exception:
+                log.exception("PAPER_STRUCTURAL_ARM_FAILED")
+            await self._checkpoint_bar(bar, candidates)
+
+    @staticmethod
+    def _report_baseline_entries(task):
+        if task.cancelled():
+            return
+        exc = task.exception()
+        if exc is not None:
+            log.error("PAPER_STRUCTURAL_ENTRY_FAILED", exc_info=(type(exc), exc, exc.__traceback__))
+
+    async def _checkpoint_bar(self, bar, candidates):
         try:
             # Only the structural account is written by the checkpoint.
             # Serialize its short write phase with that account's execution;

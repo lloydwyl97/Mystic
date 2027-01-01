@@ -505,6 +505,11 @@ def structure_learned_exit_terminal(lifecycle: str, age_sec: float, terminal: fl
     return terminal
 
 
+def structure_catastrophic_exit_allowed(lifecycle: str, age_sec: float) -> bool:
+    """Keep the DAY structure catastrophic stop off the first hour of a day trade."""
+    return not (str(lifecycle or "") == LIFECYCLE_DAY_STRUCTURE and float(age_sec) < DAY_STRUCTURE_LEARNED_EXIT_MIN_SEC)
+
+
 def structure_intact_hold_terminal(
     lifecycle: str,
     *,

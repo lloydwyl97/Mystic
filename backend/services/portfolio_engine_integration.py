@@ -2453,8 +2453,12 @@ class PortfolioEngineIntegration:
 
             latest = int(cur_bar)
             processed = False
-            for _ in range(4):
-                bar = next_verified_bar(int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0), latest)
+            for _ in range(16):
+                bar = next_verified_bar(
+                    int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0),
+                    latest,
+                    max_gap=900,
+                )
                 if bar <= int(getattr(self, "_last_verified_alpha_bar_open", 0) or 0):
                     break
                 # A diagnostic timeout must not cancel a partially completed
@@ -2479,6 +2483,37 @@ class PortfolioEngineIntegration:
                 if bar >= latest:
                     break
             return processed
+
+    @staticmethod
+    def _verified_paper_open_count(paper_path) -> int:
+        import sqlite3
+        from pathlib import Path
+
+        conn = sqlite3.connect(f"{Path(paper_path).resolve().as_uri()}?mode=ro", uri=True, timeout=2.0)
+        try:
+            row = conn.execute("SELECT COUNT(*) FROM paper_positions WHERE COALESCE(dust,0)=0").fetchone()
+            return int(row[0] or 0) if row else 0
+        finally:
+            conn.close()
+
+    @staticmethod
+    def _checkpoint_market_wal_if_large(market_path: str, *, max_wal_bytes: int = 64 * 1024 * 1024) -> None:
+        from pathlib import Path
+
+        wal = Path(str(market_path) + "-wal")
+        try:
+            if not wal.is_file() or wal.stat().st_size < int(max_wal_bytes):
+                return
+        except OSError:
+            return
+        import sqlite3
+
+        conn = sqlite3.connect(str(market_path), timeout=2.0)
+        try:
+            conn.execute("PRAGMA busy_timeout=2000")
+            conn.execute("PRAGMA wal_checkpoint(PASSIVE)")
+        finally:
+            conn.close()
 
     def _verified_paper_account(self):
         from backend.services.verified_paper_execution import VerifiedPaper, decision_engine_enabled
@@ -2631,6 +2666,12 @@ class PortfolioEngineIntegration:
                                 timeout=20,
                                 warning="EXECUTABLE_QUOTE_SLOW",
                             )
+                        now = time.time()
+                        second = now % 60.0
+                        last_ckpt = float(getattr(self, "_last_market_wal_checkpoint", 0.0) or 0.0)
+                        if 20.0 <= second <= 48.0 and now - last_ckpt >= 60.0:
+                            await asyncio.to_thread(self._checkpoint_market_wal_if_large, str(paper.market))
+                            self._last_market_wal_checkpoint = now
             except asyncio.CancelledError:
                 break
             except Exception:
@@ -3956,9 +3997,20 @@ class PortfolioEngineIntegration:
             root_level = logging.getLogger().level
             root_level_name = logging.getLevelName(root_level) if root_level else "NOTSET"
             pass_stats = getattr(getattr(self, "engine", None), "_last_exit_pass_stats", None) or {}
+            active_positions = len(filtered_positions)
+            try:
+                from backend.services.verified_paper_execution import decision_engine_enabled
+
+                if decision_engine_enabled():
+                    paper = getattr(self, "_verified_paper", None)
+                    paper_path = getattr(paper, "path", None)
+                    if paper_path is not None:
+                        active_positions = await asyncio.to_thread(self._verified_paper_open_count, paper_path)
+            except Exception:
+                logger.debug("EXIT_CHECK_HEARTBEAT_VERIFIED_COUNT_FAILED", exc_info=True)
             logger.warning(
                 "EXIT_CHECK_HEARTBEAT active_positions=%d positions_evaluated=%s position_passes_failed=%s day_mode=%s root_loglevel=%s monitor_interval_sec=%s",
-                len(filtered_positions),
+                active_positions,
                 pass_stats.get("evaluated", 0),
                 pass_stats.get("failed", 0),
                 DAY_MODE_ENABLED,

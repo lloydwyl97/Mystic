@@ -18,6 +18,7 @@ from backend.services.paper_position_management import (
     managed_opportunities,
     record_managed_outcome,
     stamp_position,
+    structure_catastrophic_exit_allowed,
 )
 from backend.services.scalp_v2.exit_evaluator import evaluate_scalp_v2_exit
 from backend.services.verified_alpha_signals import (
@@ -679,6 +680,11 @@ def test_day_structure_learned_exit_waits_for_one_hour() -> None:
     assert structure_learned_exit_terminal(LIFECYCLE_DAY_STRUCTURE, 3600.0, -0.01) == -0.01
     assert structure_learned_exit_terminal(LIFECYCLE_DAY_VERIFIED, 15.0, -0.01) == -0.01
     assert structure_learned_exit_terminal(LIFECYCLE_SCALP, 15.0, -0.01) == -0.01
+    assert structure_catastrophic_exit_allowed(LIFECYCLE_DAY_STRUCTURE, 28.0 * 60.0) is False
+    assert structure_catastrophic_exit_allowed(LIFECYCLE_DAY_STRUCTURE, 3599.0) is False
+    assert structure_catastrophic_exit_allowed(LIFECYCLE_DAY_STRUCTURE, 3600.0) is True
+    assert structure_catastrophic_exit_allowed(LIFECYCLE_DAY_VERIFIED, 15.0) is True
+    assert structure_catastrophic_exit_allowed(LIFECYCLE_SCALP, 15.0) is True
     assert (
         structure_intact_hold_terminal(
             LIFECYCLE_DAY_STRUCTURE,

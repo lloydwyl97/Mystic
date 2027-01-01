@@ -236,3 +236,42 @@ def test_partial_episode_scores_the_candidates_both_arms_recorded(tmp_path):
     assert delta is None
     adaptive.close()
     structural.close()
+
+
+@pytest.mark.asyncio
+async def test_production_comparison_does_not_hold_the_primary_bar(tmp_path, monkeypatch):
+    monkeypatch.setattr(paper, "enabled", lambda: True)
+    monkeypatch.setattr(paper, "decision_engine_enabled", lambda: True)
+    market = tmp_path / "market.db"
+    market.touch()
+    bar = int(time.time()) // 60 * 60 - 60
+    runner = paper.VerifiedPaper(market, cash=960, latency={"BUY": 0.0, "SELL": 0.0}, compare=True)
+    runner.background_quote_capture = True
+    with paper._connect(runner.path) as db, db:
+        db.execute("UPDATE paper_account SET started=?,last_bar=?", (bar - 120, bar - 60))
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def slow_baseline(self, *_args, **_kwargs):
+        started.set()
+        await release.wait()
+
+    monkeypatch.setattr(paper.VerifiedPaper, "_entry_inputs", lambda _self, _at: asyncio.sleep(0, result=(False, {paper.DAY: [], paper.SCALP: []})))
+    await runner._comparison_runner()
+    runner.comparison.baseline.background_quote_capture = True
+    monkeypatch.setattr(paper.VerifiedPaper, "_entries", slow_baseline)
+    primary_done = asyncio.Event()
+
+    async def fast_primary(self, *args, **kwargs):
+        if self is runner:
+            primary_done.set()
+            return
+        await slow_baseline(self, *args, **kwargs)
+
+    monkeypatch.setattr(paper.VerifiedPaper, "_entries", fast_primary)
+    await runner.entries(bar, None, None)
+    assert primary_done.is_set()
+    await asyncio.wait_for(started.wait(), timeout=1)
+    release.set()
+    if runner.comparison._baseline_entry_tasks:
+        await asyncio.gather(*runner.comparison._baseline_entry_tasks)

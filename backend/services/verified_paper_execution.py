@@ -2305,6 +2305,7 @@ class VerifiedPaper:
             continuation_terminal,
             load_state,
             record_decision,
+            structure_catastrophic_exit_allowed,
             structure_intact_hold_terminal,
             structure_learned_exit_terminal,
             update_excursion,
@@ -2420,6 +2421,15 @@ class VerifiedPaper:
                 ),
                 now=now,
             )
+            if (
+                outcome
+                and outcome.get("reason") == "DAY_V2_CATASTROPHIC_PROTECTION"
+                and not structure_catastrophic_exit_allowed(
+                    str((state or {}).get("lifecycle") or ""),
+                    max(0.0, now - float(p["opened"] or now)),
+                )
+            ):
+                outcome = None
         else:
             pos = SimpleNamespace(engine_id=engine, entry_price=price, entry_thesis=exit_setup, highest_price=highest)
             outcome = evaluate_scalp_v2_exit(

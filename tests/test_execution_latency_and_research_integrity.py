@@ -204,7 +204,7 @@ def test_timeout_missing_data_restart_and_outage_do_not_replay_orders(monkeypatc
 
     integ._last_verified_alpha_bar_open = 1_000
     assert asyncio.run(integ._run_verified_alpha_bar_pass(bar_open_hint=5_000)) is True
-    assert calls[3] == 5_000 - 180
+    assert calls[3] == 5_000 - 900
     assert 1_060 not in calls
     assert integ._last_verified_alpha_bar_open == 5_000
 
