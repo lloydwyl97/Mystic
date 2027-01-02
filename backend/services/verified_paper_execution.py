@@ -1077,7 +1077,14 @@ def _stored_adaptive_expected_net(path, engine: str, sig) -> float | None:
     return net if math.isfinite(net) else None
 
 
-def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None, residual=None):
+def _ranking_budget_sec(decision: float, *, now: float | None = None) -> float:
+    """Keep ranking inside the 180s order window, with time left to submit fills."""
+    stamp = time.time() if now is None else float(now)
+    remaining = float(decision) + 180.0 - stamp
+    return min(40.0, max(8.0, remaining - 35.0))
+
+
+def _paper_priority(path, signals, decision, *, market_path: Path | None = None, paper_path: Path | None = None, residual=None, deadline: float | None = None):
     """Score and order every paper candidate. The score is an input, not a buy or hold veto."""
     if not signals:
         return "ADAPTIVE_PAPER_PRIORITY", signals, {}
@@ -1085,7 +1092,7 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
     sealed_rows: dict[str, tuple[float, str, dict, dict]] = {}
     if path is not None and Path(path).is_file():
         try:
-            with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=0)) as db:
+            with closing(sqlite3.connect(f"{Path(path).resolve().as_uri()}?mode=ro", uri=True, timeout=5)) as db:
                 for sig in signals:
                     strategy = PAPER_SERIES.get(sig.setup)
                     symbol = sig.symbol.upper().replace("/", "").replace("-", "").removesuffix("USDT")
@@ -1123,6 +1130,9 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         except Exception:
             market_mtf_map = {}
 
+    if deadline is not None and time.time() >= float(deadline):
+        return "ADAPTIVE_PAPER_PRIORITY", list(signals), {}
+
     closed_rts = _closed_paper_roundtrips(
         Path(paper_path) if paper_path is not None else None,
         float(decision),
@@ -1140,6 +1150,8 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
         if missing_sigs
         else {}
     )
+    if deadline is not None and time.time() >= float(deadline):
+        return "ADAPTIVE_PAPER_PRIORITY", list(signals), {}
 
     from backend.services.autonomous_research.counterfactual_learning import (
         _adjustment_meta,
@@ -1151,9 +1163,12 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
     mkt_ready = market_path is not None and Path(market_path).is_file() and Path(market_path).stat().st_size > 0
     pap_ready = paper_path is not None and Path(paper_path).is_file() and Path(paper_path).stat().st_size > 0
     regime_cache: dict[str, object] = {}
+    day_context_cache: dict[str, object] = {}
     role_dbs = [p for p in (paper_path, market_path) if p is not None]
     audit = {}
     for sig in signals:
+        if deadline is not None and time.time() >= float(deadline):
+            return "ADAPTIVE_PAPER_PRIORITY", list(signals), audit
         strategy = str(PAPER_SERIES.get(sig.setup) or sig.setup)
         eng_id = str(getattr(sig, "engine_id", "") or (DAY if "DAY" in strategy else SCALP))
         eng_family = "day" if ("DAY" in strategy or eng_id == DAY) else "scalp"
@@ -1234,7 +1249,9 @@ def _paper_priority(path, signals, decision, *, market_path: Path | None = None,
                 read_day_intraday_context,
             )
 
-            day_context = read_day_intraday_context(str(market_path), sig.symbol, as_of=float(decision))
+            if sig.symbol not in day_context_cache:
+                day_context_cache[sig.symbol] = read_day_intraday_context(str(market_path), sig.symbol, as_of=float(decision))
+            day_context = day_context_cache[sig.symbol]
             context_tilt = day_context_rank_tilt(day_context)
             # Confirmed forecast error is already in counterfactual_adjustment.
             expected_net = float(expected_net) + float(context_tilt)
@@ -1855,25 +1872,30 @@ class VerifiedPaper:
         if not all(hasattr(sig, "opportunity_id") and hasattr(sig, "symbol") and hasattr(sig, "setup") for sig in signals):
             return signals
         ids = [sig.opportunity_id for sig in signals]
-        with _connect(self.path) as db, db:
+        with _connect(self.path, read_only=True) as db:
             previous = db.execute("SELECT chosen_json FROM paper_entry_priority WHERE engine_id=? AND decision_at=?", (engine, decision)).fetchone()
-            if previous:
-                remaining = {sig.opportunity_id: sig for sig in signals}
-                ordered = [remaining.pop(key) for key in json.loads(previous[0]) if key in remaining]
-                return ordered + list(remaining.values())
-            try:
-                mode, ordered, forecasts = _paper_priority(
-                    self.learning,
-                    signals,
-                    decision,
-                    market_path=self.market,
-                    paper_path=self.path,
-                    residual=self.residual,
-                )
-            except TypeError:
-                mode, ordered, forecasts = _paper_priority(self.learning, signals, decision)
+        if previous:
+            remaining = {sig.opportunity_id: sig for sig in signals}
+            ordered = [remaining.pop(key) for key in json.loads(previous[0]) if key in remaining]
+            return ordered + list(remaining.values())
+        deadline = time.time() + _ranking_budget_sec(float(decision))
+        try:
+            mode, ordered, forecasts = _paper_priority(
+                self.learning,
+                signals,
+                decision,
+                market_path=self.market,
+                paper_path=self.path,
+                residual=self.residual,
+                deadline=deadline,
+            )
+        except TypeError:
+            mode, ordered, forecasts = _paper_priority(self.learning, signals, decision)
+        if time.time() >= deadline:
+            ordered = list(signals)
+        with _connect(self.path) as db, db:
             db.execute(
-                "INSERT INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
+                "INSERT OR IGNORE INTO paper_entry_priority VALUES (?,?,?,?,?,?,?)",
                 (engine, decision, time.time(), mode, json.dumps(ids), json.dumps([sig.opportunity_id for sig in ordered]), json.dumps(forecasts)),
             )
         return ordered

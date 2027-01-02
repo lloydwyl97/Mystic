@@ -2582,7 +2582,12 @@ class PortfolioEngineIntegration:
             conn.execute("PRAGMA busy_timeout=8000")
             # PASSIVE checkpoints frames but leaves a large WAL file in place.
             # TRUNCATE is what actually returns that disk and keeps the 64MB gate honest.
-            busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+            busy, log_frames, checkpointed = 1, 0, 0
+            for _attempt in range(3):
+                busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if not busy:
+                    break
+                time.sleep(0.4)
             if busy:
                 busy, log_frames, checkpointed = conn.execute("PRAGMA wal_checkpoint(PASSIVE)").fetchone()
         finally:

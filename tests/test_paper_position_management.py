@@ -565,6 +565,8 @@ def test_discovery_day_signals_rejects_pending_reclaim_and_falling_knife(tmp_pat
     # Same 15m close produces a deterministic opportunity_id
     same_bucket = discovery_day_signals(str(market2), reclaim_bar, now_ts=reclaim_bar + 90)
     assert same_bucket[0].opportunity_id == emitted[0].opportunity_id
+    # A completed 15m reclaim is executable only while that close is still fresh.
+    assert discovery_day_signals(str(market2), reclaim_bar, now_ts=reclaim_bar + 250) == []
 
 
 def test_early_trend_requires_green_reclaim_bar(tmp_path) -> None:

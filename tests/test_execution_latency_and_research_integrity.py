@@ -274,6 +274,43 @@ def test_truncate_checkpoint_shrinks_a_large_wal(tmp_path: Path) -> None:
     assert after < before
 
 
+def test_truncate_checkpoint_retries_while_busy(tmp_path: Path, monkeypatch) -> None:
+    db = tmp_path / "busy-market.db"
+    writer = sqlite3.connect(db)
+    writer.execute("PRAGMA journal_mode=WAL")
+    writer.execute("CREATE TABLE t(x INTEGER)")
+    writer.execute("INSERT INTO t VALUES (1)")
+    writer.commit()
+    calls = {"n": 0}
+    real_connect = sqlite3.connect
+
+    class BusyThenOk:
+        def __init__(self, conn):
+            self._conn = conn
+
+        def execute(self, sql, *args):
+            if "wal_checkpoint(TRUNCATE)" in str(sql):
+                calls["n"] += 1
+                if calls["n"] < 3:
+                    return _Row((1, 4, 0))
+            return self._conn.execute(sql, *args)
+
+        def close(self):
+            self._conn.close()
+
+    class _Row:
+        def __init__(self, row):
+            self._row = row
+
+        def fetchone(self):
+            return self._row
+
+    monkeypatch.setattr(sqlite3, "connect", lambda *a, **k: BusyThenOk(real_connect(*a, **k)))
+    PortfolioEngineIntegration._checkpoint_market_wal_if_large(str(db), max_wal_bytes=1)
+    writer.close()
+    assert calls["n"] == 3
+
+
 def test_verified_paper_exit_stats_count_recent_hold_decisions(tmp_path: Path) -> None:
     db = tmp_path / "paper.db"
     now = time.time()

@@ -21,6 +21,7 @@ from backend.services.verified_alpha_signals import (
     VerifiedAlphaSignal,
     _day_closed_15m_bars,
     _parse_ts_epoch,
+    htf_series_is_current,
 )
 
 LIFECYCLE_FIXED = "fixed_horizon_v1"
@@ -558,6 +559,11 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
             bars_4h = _resample_closed_bars(htf_source, bar_sec=14400, as_of=moment)
         if len(bars_15) < 5:
             continue
+        last_open = float(bars_15[-1].get("ts_epoch") or 0.0)
+        if last_open <= 0.0 or (moment - (last_open + 900.0)) > STRUCTURE_SIGNAL_MAX_AGE_SEC:
+            continue
+        if not htf_series_is_current(last_open, moment, 900):
+            continue
         last_15, prev_15 = bars_15[-1], bars_15[-2]
         price = float(last_15["close"])
         width = float(atr_from_bars(bars_15) or 0.0)
@@ -571,19 +577,27 @@ def discovery_day_signals(market_path: str, minute_bar_open: int, *, now_ts: flo
         if bars_1h:
             high_60 = max(high_60, float(bars_1h[-1]["high"]))
         low_15 = float(last_15["low"])
-        low_240 = min((float(b["low"]) for b in (bars_4h or bars_15[-16:])), default=low_15)
-        high_240 = max((float(b["high"]) for b in (bars_4h or bars_15[-16:])), default=float(last_15["high"]))
+        # Four hours is 16 closed 15m bars, or the latest closed 4h candle.
+        # Twelve stored 4h bars is a 48h window and rejects valid 4h pullbacks.
+        if len(bars_15) >= 16:
+            window_4h = bars_15[-16:]
+        elif bars_4h:
+            window_4h = bars_4h[-1:]
+        else:
+            window_4h = bars_15
+        low_240 = min((float(b["low"]) for b in window_4h), default=low_15)
+        high_240 = max((float(b["high"]) for b in window_4h), default=float(last_15["high"]))
         dist_high_60 = ((high_60 / price) - 1.0) * 1e4 if price > 0.0 and high_60 > 0.0 else 0.0
         dist_low_15 = ((price / low_15) - 1.0) * 1e4 if low_15 > 0.0 else 0.0
         range_4h = max(high_240 - low_240, width, 1e-12)
         range_4h_pct = (price - low_240) / range_4h if low_240 > 0.0 else 0.0
-        if len(bars_1h) >= 2 and float(bars_1h[-2]["close"]) > 0.0:
-            ret_60 = price / float(bars_1h[-2]["close"]) - 1.0
+        if bars_1h and float(bars_1h[-1]["close"]) > 0.0:
+            ret_60 = price / float(bars_1h[-1]["close"]) - 1.0
         elif len(bars_15) >= 5 and float(bars_15[-5]["close"]) > 0.0:
             ret_60 = price / float(bars_15[-5]["close"]) - 1.0
         else:
             ret_60 = 0.0
-        ret_240 = (price / float(bars_4h[-2]["close"]) - 1.0) if len(bars_4h) >= 2 and float(bars_4h[-2]["close"]) > 0.0 else 0.0
+        ret_240 = (price / float(bars_4h[-1]["close"]) - 1.0) if bars_4h and float(bars_4h[-1]["close"]) > 0.0 else 0.0
         pullback_req = pullback_bps_required(symbol, width, price)
         reclaim_req = reclaim_bps_required(symbol, width, price)
         pulled = dist_high_60 >= pullback_req

@@ -150,6 +150,22 @@ def test_paper_priority_uses_causal_scores_without_structural_fallback_and_survi
     assert snap["engines"][paper.DAY]["adaptive_reorders"] == 1
 
 
+def test_ranking_budget_leaves_time_for_order_submission():
+    close = 1_800_000_000.0
+    assert paper._ranking_budget_sec(close, now=close + 2.0) == 40.0
+    assert paper._ranking_budget_sec(close, now=close + 140.0) == 8.0
+    assert paper._ranking_budget_sec(close, now=close + 200.0) == 8.0
+
+
+def test_paper_priority_deadline_keeps_original_order(tmp_path):
+    eth = SimpleNamespace(symbol="ETHUSDT", opportunity_id="eth", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, score=0.0)
+    sol = SimpleNamespace(symbol="SOLUSDT", opportunity_id="sol", setup=signals.DAY_VERIFIED_LEAD_LAG_SETUP, score=0.0)
+    policy, order, audit = paper._paper_priority(tmp_path / "missing.db", [eth, sol], 1_800_000_000, deadline=time.time() - 1.0)
+    assert policy == "ADAPTIVE_PAPER_PRIORITY"
+    assert order == [eth, sol]
+    assert audit == {}
+
+
 def test_continuation_is_recorded_without_being_added_to_the_posterior(tmp_path, monkeypatch):
     learning = tmp_path / "learning.db"
     decision = 1796000100
