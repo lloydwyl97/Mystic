@@ -6,6 +6,8 @@ import sqlite3
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from backend.services.day_v2.config import DAY_V2_MAX_HOLD_MINUTES
 from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
 from backend.services.day_v2.live_signal import ENABLED_SETUPS, SETUP_REVERSAL_BREAKOUT
@@ -774,3 +776,83 @@ def test_structure_day_signals_resample_1m_when_stored_15m_lags(tmp_path) -> Non
     assert bars
     assert htf_series_is_current(bars[-1]["ts_epoch"], close_as_of + 4, 900)
     assert isinstance(structure_day_signals(str(market), int(close_as_of) - 60, now_ts=close_as_of + 4), list)
+
+
+def test_paper_hold_extremes_fold_closed_1m_high_into_winner_water(tmp_path) -> None:
+    from datetime import datetime, timezone
+
+    from backend.services.day_v2.live_exit_evaluator import evaluate_day_v2_exit
+    from backend.services.paper_position_management import paper_hold_extremes, stamp_position, update_excursion
+
+    market = tmp_path / "hw.db"
+    opened = 1_700_000_012.0
+    peak_open = 1_700_000_120.0
+    now = peak_open + 60.0
+    with sqlite3.connect(market) as conn:
+        conn.execute("CREATE TABLE feature_ohlcv (ts TEXT, symbol TEXT, interval TEXT, open REAL, high REAL, low REAL, close REAL, volume REAL)")
+        rows = []
+        for ts, high, low, close in (
+            (1_700_000_000.0, 110.0, 90.0, 100.0),
+            (peak_open, 105.0, 100.2, 101.0),
+        ):
+            iso = datetime.fromtimestamp(ts, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+            rows.append((iso, "BTC-USDT", "1m", 100.0, high, low, close, 2.0))
+        conn.executemany("INSERT INTO feature_ohlcv VALUES (?,?,?,?,?,?,?,?)", rows)
+        stamp_position(
+            conn,
+            opportunity="HW1",
+            engine_id="DAY_V2",
+            symbol="BTCUSDT",
+            setup="BREAKOUT_CONTINUATION",
+            entry_price=100.0,
+            opened=opened,
+            atr_15m=1.2,
+            frozen={"pm_lifecycle": LIFECYCLE_DAY_STRUCTURE, "pm_atr": 1.2, "pm_atr_1h": 3.0, "pm_anchor": 98.0, "pm_objective": 110.0},
+        )
+        high, low = paper_hold_extremes(str(market), "BTCUSDT", opened=opened, now=now, mark=101.0, high_water=100.0, low_water=100.0)
+        assert high == pytest.approx(105.0)
+        assert low == pytest.approx(100.0)
+        state = update_excursion(conn, "HW1", 101.0, 100.0, 0.0006, observed_high=high, observed_low=low)
+        assert state is not None
+        assert float(state["high_water"]) == pytest.approx(105.0)
+        sold = evaluate_day_v2_exit(
+            engine_id="DAY_V2",
+            entry_price=100.0,
+            current_price=100.4,
+            bar_low=100.4,
+            highest_price=float(state["high_water"]),
+            atr_at_entry=1.2,
+            structural_anchor=98.0,
+            target_price=110.0,
+            entry_time=now - 3600.0,
+            estimated_roundtrip_cost=0.0006,
+            atr_1h_at_entry=3.0,
+            now=now,
+        )
+        missed = evaluate_day_v2_exit(
+            engine_id="DAY_V2",
+            entry_price=100.0,
+            current_price=100.4,
+            bar_low=100.4,
+            highest_price=101.0,
+            atr_at_entry=1.2,
+            structural_anchor=98.0,
+            target_price=110.0,
+            entry_time=now - 3600.0,
+            estimated_roundtrip_cost=0.0006,
+            atr_1h_at_entry=3.0,
+            now=now,
+        )
+    assert sold is not None and sold["reason"] == "DAY_V2_WINNER_PROTECTION"
+    assert missed is None
+
+
+def test_verified_paper_exit_folds_1m_hold_extremes() -> None:
+    import inspect
+
+    from backend.services.verified_paper_execution import VerifiedPaper
+
+    body = inspect.getsource(VerifiedPaper._exit)
+    assert "paper_hold_extremes" in body
+    assert "observed_high" in body
+    assert "observed_low" in body

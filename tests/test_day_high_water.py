@@ -14,7 +14,9 @@ from backend.services.day_controlled_exits import apply_break_even_and_mfe_trail
 from backend.services.day_high_water import (
     first_full_minute_epoch,
     fold_high_water,
+    fold_low_water,
     max_post_entry_1m_high,
+    min_post_entry_1m_low,
     usable_kline_high,
 )
 from backend.services.portfolio_engine import OpenPosition, PortfolioEngine
@@ -38,6 +40,22 @@ def test_fold_high_water_is_monotonic():
     assert fold_high_water(80428.975, 80399.41) == pytest.approx(80428.975)
     assert fold_high_water(80428.975, 80399.41, 80435.11) == pytest.approx(80435.11)
     assert fold_high_water(80435.11, 80200.0, None, 0.0) == pytest.approx(80435.11)
+
+
+def test_fold_low_water_is_monotonic():
+    assert fold_low_water(100.0, 101.0) == pytest.approx(100.0)
+    assert fold_low_water(100.0, 99.4, 99.1) == pytest.approx(99.1)
+    assert fold_low_water(99.1, 102.0, None, 0.0) == pytest.approx(99.1)
+
+
+def test_min_post_entry_1m_low_ignores_pre_entry_and_keeps_wick():
+    entry = datetime_epoch("2026-08-27T21:00:12Z")
+    candles = [
+        {"open_time": datetime_epoch("2026-08-27T21:00:00Z") * 1000, "low": 90.0},
+        {"open_time": datetime_epoch("2026-08-27T22:18:00Z") * 1000, "low": 97.4},
+        {"open_time": datetime_epoch("2026-08-27T22:20:00Z") * 1000, "low": 97.8},
+    ]
+    assert min_post_entry_1m_low(entry, candles) == pytest.approx(97.4)
 
 
 def test_first_full_minute_skips_entry_candle():

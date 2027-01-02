@@ -171,6 +171,58 @@ def max_post_entry_1m_high(
     return best
 
 
+def fold_low_water(previous: float, *candidates: float | None) -> float:
+    """Return min of previous and all positive candidates. Never raises a stored low."""
+    best = float(previous or 0.0)
+    for raw in candidates:
+        if raw is None:
+            continue
+        try:
+            px = float(raw)
+        except (TypeError, ValueError):
+            continue
+        if px <= 0:
+            continue
+        best = px if best <= 0 else min(best, px)
+    return best
+
+
+def min_post_entry_1m_low(
+    entry_epoch: float,
+    candles: list[dict[str, Any]] | None,
+    exit_epoch: float | None = None,
+) -> float:
+    """Min 1m low from candles proven free of pre-entry (and, if closed, post-exit) prints."""
+    full_min = first_full_minute_epoch(entry_epoch)
+    persist_cutoff = full_min + 60.0 if full_min > 0 else 0.0
+    exit_lim = float(exit_epoch) if (exit_epoch is not None and float(exit_epoch) > 0) else None
+    best = 0.0
+    for candle in candles or []:
+        if not isinstance(candle, dict):
+            continue
+        has_open = candle.get("open_time") is not None
+        if has_open:
+            ts = _candle_open_epoch({"open_time": candle.get("open_time")})
+            cutoff = full_min
+            bar_close_ts = ts + 60.0
+        else:
+            ts = _candle_open_epoch(candle)
+            cutoff = persist_cutoff
+            is_minute_aligned = ts > 0 and abs(ts - round(ts / 60.0) * 60.0) < 1e-6
+            bar_close_ts = (ts + 60.0) if is_minute_aligned else float((int(ts) // 60) * 60)
+        if cutoff > 0 and ts + 1e-9 < cutoff:
+            continue
+        if exit_lim is not None and bar_close_ts > exit_lim + 1e-9:
+            continue
+        try:
+            low = float(candle.get("low") or 0.0)
+        except (TypeError, ValueError):
+            continue
+        if low > 0 and (best <= 0 or low < best):
+            best = low
+    return best
+
+
 def load_feature_1m_candles(symbol: str, start_epoch: float, end_epoch: float | None = None) -> list[dict[str, Any]]:
     """Read persisted live 1m bars (feature_ohlcv) if present. Never raises to caller."""
     try:

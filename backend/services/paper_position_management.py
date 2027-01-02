@@ -294,12 +294,23 @@ def load_state(conn: sqlite3.Connection, opportunity: str) -> dict[str, Any] | N
     return dict(row) if row else None
 
 
-def update_excursion(conn: sqlite3.Connection, opportunity: str, mark: float, entry_price: float, cost: float) -> dict[str, Any] | None:
+def update_excursion(
+    conn: sqlite3.Connection,
+    opportunity: str,
+    mark: float,
+    entry_price: float,
+    cost: float,
+    *,
+    observed_high: float | None = None,
+    observed_low: float | None = None,
+) -> dict[str, Any] | None:
     state = load_state(conn, opportunity)
     if state is None or mark <= 0 or entry_price <= 0:
         return state
-    high = max(float(state["high_water"] or entry_price), mark)
-    low = min(float(state["low_water"] or entry_price), mark)
+    from backend.services.day_high_water import fold_high_water, fold_low_water
+
+    high = fold_high_water(float(state["high_water"] or entry_price), mark, observed_high)
+    low = fold_low_water(float(state["low_water"] or entry_price), mark, observed_low)
     gross = (mark - entry_price) / entry_price
     mfe = max(float(state["mfe"] or 0.0), high / entry_price - 1.0, 0.0)
     mae = max(float(state["mae"] or 0.0), 1.0 - low / entry_price, 0.0)
@@ -314,6 +325,29 @@ def update_excursion(conn: sqlite3.Connection, opportunity: str, mark: float, en
     )
     state.update(high_water=high, low_water=low, mfe=mfe, mae=mae, unrealized_net=unrealized)
     return state
+
+
+def paper_hold_extremes(
+    market_path: str,
+    symbol: str,
+    *,
+    opened: float,
+    now: float,
+    mark: float,
+    high_water: float,
+    low_water: float,
+) -> tuple[float, float]:
+    """Fold closed post-entry 1m highs/lows into the paper hold watermarks."""
+    from backend.services.day_high_water import fold_high_water, fold_low_water, max_post_entry_1m_high, min_post_entry_1m_low
+
+    limit = min(2000, max(8, int(max(0.0, float(now) - float(opened or 0.0)) / 60.0) + 8))
+    bars = _interval_bars(str(market_path), str(symbol), "1m", 60, float(now), limit)
+    candles = [{"ts": float(bar["ts_epoch"]), "high": float(bar["high"]), "low": float(bar["low"])} for bar in bars]
+    hist_high = max_post_entry_1m_high(float(opened or 0.0), candles)
+    hist_low = min_post_entry_1m_low(float(opened or 0.0), candles)
+    high = fold_high_water(float(high_water or 0.0), mark, hist_high)
+    low = fold_low_water(float(low_water or 0.0), mark, hist_low)
+    return high, low
 
 
 def record_decision(

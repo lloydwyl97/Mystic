@@ -2326,6 +2326,7 @@ class VerifiedPaper:
             MANAGED_LIFECYCLES,
             continuation_terminal,
             load_state,
+            paper_hold_extremes,
             record_decision,
             structure_catastrophic_exit_allowed,
             structure_intact_hold_terminal,
@@ -2337,9 +2338,31 @@ class VerifiedPaper:
         exit_setup = BTC_PAPER_EXIT_SETUP.get(setup, setup)
         cost = 2 * taker_fee_for(symbol, now)
         prior_net = None
+        observed_high, observed_low = mark, low
+        prior_state = await _paper_transaction(self.path, lambda db: load_state(db, p["opportunity"]))
+        if prior_state:
+            observed_high, observed_low = await asyncio.to_thread(
+                paper_hold_extremes,
+                str(self.market),
+                symbol,
+                opened=float(p["opened"] or now),
+                now=float(now),
+                mark=float(mark),
+                high_water=float(prior_state.get("high_water") or price),
+                low_water=float(prior_state.get("low_water") or price),
+            )
+            low = min(float(low), float(observed_low)) if float(observed_low or 0.0) > 0 else low
 
         def _touch(db):
-            touched = update_excursion(db, p["opportunity"], mark, price, cost)
+            touched = update_excursion(
+                db,
+                p["opportunity"],
+                mark,
+                price,
+                cost,
+                observed_high=observed_high,
+                observed_low=observed_low,
+            )
             prev = db.execute(
                 "SELECT unrealized_net FROM paper_position_decisions WHERE opportunity=? AND evaluated_at<=? ORDER BY evaluated_at DESC LIMIT 1",
                 (p["opportunity"], float(now) - 4.0),
